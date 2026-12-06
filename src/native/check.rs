@@ -259,7 +259,7 @@ fn scalar_collection_lanes(
 }
 
 fn scalar_collection_supported(ty: &Type, layouts: &HashMap<String, StructLayout>) -> bool {
-    matches!(ty, Type::I32 | Type::I64 | Type::Named(_))
+    matches!(ty, Type::I32 | Type::I64 | Type::Bool | Type::Named(_))
         && scalar_collection_lanes(ty, layouts)
             .is_some_and(|lanes| !lanes.is_empty() && lanes.len() <= 8)
 }
@@ -279,6 +279,27 @@ fn map_collection_supported(ty: &Type, layouts: &HashMap<String, StructLayout>) 
         }
     }
     matches!(ty, Type::Named(_)) && lanes(ty, layouts).is_some_and(|count| count > 0 && count <= 8)
+}
+
+fn callback_collection_supported(ty: &Type, layouts: &HashMap<String, StructLayout>) -> bool {
+    fn lanes(ty: &Type, layouts: &HashMap<String, StructLayout>) -> Option<usize> {
+        match ty {
+            Type::I32 | Type::I64 | Type::Bool => Some(1),
+            Type::String | Type::Function(_, _) => Some(2),
+            Type::Bytes | Type::List(_) | Type::Map(_, _) => Some(1),
+            Type::Tuple(items) => items
+                .iter()
+                .try_fold(0usize, |sum, item| Some(sum + lanes(item, layouts)?)),
+            Type::Named(name) => layouts.get(name).and_then(|layout| {
+                layout
+                    .fields
+                    .iter()
+                    .try_fold(0usize, |sum, (_, field)| Some(sum + lanes(field, layouts)?))
+            }),
+            Type::Float | Type::Null | Type::Generic(_) => None,
+        }
+    }
+    lanes(ty, layouts).is_some_and(|count| count > 0 && count <= 8)
 }
 
 fn infer_generic_expr(
@@ -2781,17 +2802,12 @@ fn expr(
                             span: None,
                         });
                     }
-                    if !matches!(
-                        (&*element, &*result),
-                        (Type::I32, Type::I32)
-                            | (Type::I64, Type::I64)
-                            | (Type::String, Type::String)
-                    ) && !(map_collection_supported(&element, layouts)
-                        && matches!(&*result, Type::I32 | Type::I64 | Type::String))
-                        && !(matches!(&*result, Type::Named(_))
-                            && map_collection_supported(&result, layouts))
+                    if !callback_collection_supported(&element, layouts)
+                        || !(matches!(&*result, Type::I32 | Type::I64 | Type::String)
+                            || (matches!(&*result, Type::Named(_))
+                                && map_collection_supported(&result, layouts)))
                     {
-                        errors.push(Diagnostic { message: "map supports scalar i32/i64, string, and struct or enum inputs with at most eight managed lanes mapped to i32, i64, or string".into(), span: None });
+                        errors.push(Diagnostic { message: "map supports callback-compatible list elements mapped to i32, i64, string, or a supported struct or enum".into(), span: None });
                     }
                     return Some(Type::List(result));
                 }
@@ -2832,11 +2848,14 @@ fn expr(
                 {
                     if parameters != vec![*element.clone()]
                         || *result != Type::Bool
-                        || (!scalar_collection_supported(&element, layouts)
-                            && !map_collection_supported(&element, layouts)
-                            && *element != Type::String)
+                        || !callback_collection_supported(&element, layouts)
                     {
-                        errors.push(Diagnostic { message: "filter supports i32, i64, string, and struct or enum elements with at most eight managed lanes".into(), span: None });
+                        errors.push(Diagnostic {
+                            message:
+                                "filter requires a predicate for a callback-compatible list element"
+                                    .into(),
+                            span: None,
+                        });
                     }
                     return Some(Type::List(element));
                 }
@@ -2877,11 +2896,14 @@ fn expr(
                 {
                     if parameters != vec![*element.clone()]
                         || *result != Type::Bool
-                        || (!scalar_collection_supported(&element, layouts)
-                            && !map_collection_supported(&element, layouts)
-                            && *element != Type::String)
+                        || !callback_collection_supported(&element, layouts)
                     {
-                        errors.push(Diagnostic { message: "find supports i32, i64, string, and struct or enum elements with at most eight managed lanes".into(), span: None });
+                        errors.push(Diagnostic {
+                            message:
+                                "find requires a predicate for a callback-compatible list element"
+                                    .into(),
+                            span: None,
+                        });
                     }
                     return Some(Type::I32);
                 }
@@ -2908,12 +2930,12 @@ fn expr(
                     Some(Type::Function(parameters, result)),
                 ) = (list_type, initial_type, callback_type)
                 {
-                    if !matches!(initial, Type::I32 | Type::I64)
+                    if !matches!(initial, Type::Bool | Type::I32 | Type::I64)
                         || *element != initial
                         || parameters != vec![initial.clone(), initial.clone()]
                         || *result != initial
                     {
-                        errors.push(Diagnostic { message: "reduce currently supports matching i32 or i64 values and accumulator callbacks".into(), span: None });
+                        errors.push(Diagnostic { message: "reduce requires a list and matching bool, i32, or i64 accumulator callback types".into(), span: None });
                     }
                     return Some(initial);
                 }

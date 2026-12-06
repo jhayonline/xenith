@@ -5375,7 +5375,7 @@ fn lower(
                     release_owned_temporary(b, &arguments[1], &callback, &callback_type, m);
                     return (mapped, Type::List(Box::new(Type::String)));
                 }
-                if matches!(*element, Type::Named(_))
+                if callback_collection_supported_type(&element, l)
                     && parameters.len() == 1
                     && parameters[0] == *element
                     && matches!(*result, Type::I32 | Type::I64)
@@ -5412,7 +5412,7 @@ fn lower(
                     release_owned_temporary(b, &arguments[1], &callback, &callback_type, m);
                     return (mapped, Type::List(result));
                 }
-                if matches!(*element, Type::Named(_))
+                if callback_collection_supported_type(&element, l)
                     && matches!(*result, Type::Named(_))
                     && parameters.len() == 1
                     && parameters[0] == *element
@@ -5454,7 +5454,7 @@ fn lower(
                     release_owned_temporary(b, &arguments[1], &callback, &callback_type, m);
                     return (mapped, Type::List(result));
                 }
-                if matches!(*element, Type::Named(_))
+                if callback_collection_supported_type(&element, l)
                     && parameters.len() == 1
                     && parameters[0] == *element
                     && *result == Type::String
@@ -5591,7 +5591,7 @@ fn lower(
                     release_owned_temporary(b, &arguments[1], &callback, &callback_type, m);
                     return (filtered, Type::List(Box::new(Type::String)));
                 }
-                if matches!(*element, Type::Named(_))
+                if callback_collection_supported_type(&element, l)
                     && parameters.len() == 1
                     && parameters[0] == *element
                     && *result == Type::Bool
@@ -5728,7 +5728,7 @@ fn lower(
                     release_owned_temporary(b, &arguments[1], &callback, &callback_type, m);
                     return (found, Type::I32);
                 }
-                if matches!(*element, Type::Named(_))
+                if callback_collection_supported_type(&element, l)
                     && parameters.len() == 1
                     && parameters[0] == *element
                     && *result == Type::Bool
@@ -5772,6 +5772,27 @@ fn lower(
                 else {
                     unreachable!()
                 };
+                if *element == Type::Bool
+                    && parameters == vec![Type::Bool, Type::Bool]
+                    && *result == Type::Bool
+                {
+                    return (
+                        runtime_call(
+                            b,
+                            m,
+                            "xenith_list_reduce_bool",
+                            vec![
+                                AbiParam::new(types::I64),
+                                AbiParam::new(types::I8),
+                                AbiParam::new(types::I64),
+                                AbiParam::new(types::I64),
+                            ],
+                            vec![AbiParam::new(types::I8)],
+                            &[list[0], initial, callback[0], callback[1]],
+                        ),
+                        Type::Bool,
+                    );
+                }
                 if *element == Type::I32
                     && parameters == vec![Type::I32, Type::I32]
                     && *result == Type::I32
@@ -5841,6 +5862,18 @@ fn lower(
                         unreachable!()
                     };
                     let list_type = Type::List(element.clone());
+                    if *element == Type::Bool {
+                        let found = runtime_call(
+                            b,
+                            m,
+                            "xenith_list_contains_bool",
+                            vec![AbiParam::new(types::I64), AbiParam::new(types::I8)],
+                            vec![AbiParam::new(types::I8)],
+                            &[collection[0], key[0]],
+                        );
+                        release_owned_temporary(b, &arguments[0], &collection, &list_type, m);
+                        return (found, Type::Bool);
+                    }
                     if *element == Type::I64 {
                         let found = runtime_call(
                             b,
@@ -6238,6 +6271,15 @@ fn aggregate_collection_supported_type(ty: &Type, layouts: &HashMap<String, Stru
         && !flat(ty, layouts).is_empty()
         && flat(ty, layouts).len() <= 8
         && flat(ty, layouts)
+            .iter()
+            .all(|lane| *lane == types::I8 || *lane == types::I32 || *lane == types::I64)
+}
+
+fn callback_collection_supported_type(ty: &Type, layouts: &HashMap<String, StructLayout>) -> bool {
+    let lanes = flat(ty, layouts);
+    !lanes.is_empty()
+        && lanes.len() <= 8
+        && lanes
             .iter()
             .all(|lane| *lane == types::I8 || *lane == types::I32 || *lane == types::I64)
 }
