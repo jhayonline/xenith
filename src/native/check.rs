@@ -2345,9 +2345,12 @@ fn expr(
         Expr::Interpolated(parts, _) => {
             for part in parts {
                 if let InterpolationPart::Name(name) = part {
-                    if names.get(name).map(|(ty, _)| ty) != Some(&Type::String) {
+                    if !matches!(
+                        names.get(name).map(|(ty, _)| ty),
+                        Some(Type::String | Type::I64)
+                    ) {
                         errors.push(Diagnostic {
-                            message: format!("interpolation `{name}` requires a string"),
+                            message: format!("interpolation `{name}` requires a string or i64"),
                             span: None,
                         });
                     }

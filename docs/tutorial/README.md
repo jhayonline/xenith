@@ -42,6 +42,10 @@ if count > 0 {
 }
 ```
 
+Strings support `\"`, `\\`, `\n`, `\r`, and `\t` escapes. Interpolate a
+string or `i64` variable with `{name}`. Write `{{` and `}}` for literal braces
+inside a string.
+
 Functions, records, and enums use declarations:
 
 ```xenith

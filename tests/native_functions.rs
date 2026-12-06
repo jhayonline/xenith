@@ -154,6 +154,23 @@ fn compiles_closure_capturing_an_interpolated_name() {
 }
 
 #[test]
+fn string_literals_escape_quotes_and_braces() {
+    let source = r#"fn main() -> i32 {
+        let value = "quote: \"x\", braces: {{name}}"
+        if (value == "quote: \"x\", braces: {{name}}") { return 42 }
+        return 1
+    }"#;
+    let program = parse(Path::new("main.xen"), source).unwrap();
+    let checked = check(&program).unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let object = directory.path().join("main.o");
+    let executable = directory.path().join("main");
+    emit_object(&checked, &object).unwrap();
+    link_host(&object, &executable).unwrap();
+    assert_eq!(Command::new(executable).status().unwrap().code(), Some(42));
+}
+
+#[test]
 fn compiles_closure_capturing_a_for_in_binding() {
     let source = "fn main() -> i32 { for (item in [\"ready\"]) { let get: fn() -> string = fn() -> string => item echo(get()) } return 42 }";
     let program = parse(Path::new("main.xen"), source).unwrap();

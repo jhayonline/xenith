@@ -15,8 +15,8 @@ are implemented in the generated native runtime.
 
 ## Data and storage
 
-- **`std::json`** validates JSON, escapes strings, decodes objects, and converts
-  string, integer, and boolean scalar values.
+- **`std::json`** validates JSON, returns a quoted JSON string from `escape`,
+  decodes objects, and converts string, integer, and boolean scalar values.
 - **`std::db`** works with SQLite connections, SQL execution, transactions,
   table queries, and typed row helpers. Create schemas and migrations with SQL.
 - **`std::config`** reads application configuration.

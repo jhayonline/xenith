@@ -232,10 +232,15 @@ fn lex(source: &str) -> Vec<Token> {
     let mut word_start = 0;
     let mut in_comment = false;
     let mut in_string = false;
+    let mut escaped = false;
     for (index, c) in source.char_indices() {
         if in_string {
             word.push(c);
-            if c == '"' {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
                 out.push(Token {
                     text: std::mem::take(&mut word),
                     span: Span::new(word_start, index + c.len_utf8()),
@@ -1295,34 +1300,77 @@ impl Parser {
             return Ok(Expr::Null);
         }
         if s.starts_with('"') && s.ends_with('"') && s.len() >= 2 {
-            let value = s[1..s.len() - 1].to_owned();
-            if value.contains('{') {
-                let mut parts = Vec::new();
-                let mut rest = value.as_str();
-                while let Some(start) = rest.find('{') {
-                    if start > 0 {
-                        parts.push(InterpolationPart::Text(rest[..start].into()));
+            let value = &s[1..s.len() - 1];
+            let mut characters = value.chars().peekable();
+            let mut text = String::new();
+            let mut parts = Vec::new();
+            let mut interpolated = false;
+            while let Some(character) = characters.next() {
+                match character {
+                    '\\' => {
+                        let Some(escaped) = characters.next() else {
+                            return Err(vec![Diagnostic::at("incomplete string escape", span)]);
+                        };
+                        text.push(match escaped {
+                            '"' => '"',
+                            '\\' => '\\',
+                            'n' => '\n',
+                            'r' => '\r',
+                            't' => '\t',
+                            '0' => '\0',
+                            '{' => '{',
+                            '}' => '}',
+                            _ => {
+                                return Err(vec![Diagnostic::at(
+                                    "unsupported string escape",
+                                    span,
+                                )]);
+                            }
+                        });
                     }
-                    let Some(end) = rest[start + 1..].find('}') else {
-                        return Err(vec![Diagnostic::at("unclosed interpolation", span)]);
-                    };
-                    let end = start + 1 + end;
-                    let name = &rest[start + 1..end];
-                    if !is_identifier(name) {
-                        return Err(vec![Diagnostic::at(
-                            "interpolation expects an identifier",
-                            span,
-                        )]);
+                    '{' if characters.peek() == Some(&'{') => {
+                        characters.next();
+                        text.push('{');
                     }
-                    parts.push(InterpolationPart::Name(name.into()));
-                    rest = &rest[end + 1..];
+                    '{' => {
+                        interpolated = true;
+                        if !text.is_empty() {
+                            parts.push(InterpolationPart::Text(std::mem::take(&mut text)));
+                        }
+                        let mut name = String::new();
+                        let mut closed = false;
+                        for character in characters.by_ref() {
+                            if character == '}' {
+                                closed = true;
+                                break;
+                            }
+                            name.push(character);
+                        }
+                        if !closed {
+                            return Err(vec![Diagnostic::at("unclosed interpolation", span)]);
+                        }
+                        if !is_identifier(&name) {
+                            return Err(vec![Diagnostic::at(
+                                "interpolation expects an identifier",
+                                span,
+                            )]);
+                        }
+                        parts.push(InterpolationPart::Name(name));
+                    }
+                    '}' if characters.peek() == Some(&'}') => {
+                        characters.next();
+                        text.push('}');
+                    }
+                    character => text.push(character),
                 }
-                if !rest.is_empty() {
-                    parts.push(InterpolationPart::Text(rest.into()));
-                }
-                return Ok(Expr::Interpolated(parts, span));
             }
-            return Ok(Expr::String(value));
+            if !interpolated {
+                return Ok(Expr::String(text));
+            }
+            if !text.is_empty() {
+                parts.push(InterpolationPart::Text(text));
+            }
+            return Ok(Expr::Interpolated(parts, span));
         }
         if let Some(literal) = non_decimal_integer_literal(&s, span) {
             return literal;

@@ -309,7 +309,7 @@ fn standard_native_source(name: &str) -> Option<&'static str> {
              export function object(value: string) -> tuple<map<string, string>, string> { return json_object(value) }\n\
              export function string(value: string) -> tuple<string, string> { return json_string(value) }\n\
              export function i64(value: string) -> tuple<i64, string> { return json_i64(value) }\n\
-             export function bool(value: string) -> tuple<bool, string> { return json_bool(value) }",
+             export function boolean(value: string) -> tuple<bool, string> { return json_bool(value) }",
         ),
         "time" => Some(
             "export function unix_seconds() -> i64 { return time_unix_seconds() }\n\

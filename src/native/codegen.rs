@@ -2431,7 +2431,35 @@ fn lower_inner(
                         lower(b, &Expr::String(text.clone()), v, ids, m, l).0
                     }
                     InterpolationPart::Name(name) => {
-                        lower(b, &Expr::Name(name.clone()), v, ids, m, l).0
+                        let (value, value_type) = lower(b, &Expr::Name(name.clone()), v, ids, m, l);
+                        if value_type == Type::I64 {
+                            let pointer_slot = b.create_sized_stack_slot(StackSlotData::new(
+                                StackSlotKind::ExplicitSlot,
+                                32,
+                                3,
+                            ));
+                            let length_slot = b.create_sized_stack_slot(StackSlotData::new(
+                                StackSlotKind::ExplicitSlot,
+                                8,
+                                3,
+                            ));
+                            let output_buffer = b.ins().stack_addr(types::I64, pointer_slot, 0);
+                            let length_out = b.ins().stack_addr(types::I64, length_slot, 0);
+                            let _ = runtime_call(
+                                b,
+                                m,
+                                "xenith_format_i64",
+                                vec![AbiParam::new(types::I64); 3],
+                                vec![],
+                                &[value[0], output_buffer, length_out],
+                            );
+                            vec![
+                                output_buffer,
+                                b.ins().load(types::I64, MemFlags::new(), length_out, 0),
+                            ]
+                        } else {
+                            value
+                        }
                     }
                 };
                 let ptr_slot = b.create_sized_stack_slot(StackSlotData::new(
