@@ -277,25 +277,11 @@ fn standard_native_source(name: &str) -> Option<&'static str> {
         ),
         "db" => Some(
             "export function open(path: string) -> i64 { return db_open(path) }\n\
-             export function pool_new(path: string, minimum: i64, maximum: i64) -> i64 { return db_pool_new(path, minimum, maximum) }\n\
-             export function pool_acquire(pool: i64) -> i64 { return db_pool_acquire(pool) }\n\
-             export function pool_release(pool: i64, handle: i64) -> null { return db_pool_release(pool, handle) }\n\
-             export function pool_close(pool: i64) -> null { return db_pool_close(pool) }\n\
-             export function schema(table: string) -> i64 { return db_schema(table) }\n\
-             export function field(schema: i64, name: string, kind: string) -> string { return db_field(schema, name, kind) }\n\
-             export function nullable(schema: i64, name: string) -> string { return db_nullable(schema, name) }\n\
-             export function default_value(schema: i64, name: string, value: string) -> string { return db_default(schema, name, value) }\n\
-             export function unique(schema: i64, name: string) -> string { return db_unique(schema, name) }\n\
-             export function index(schema: i64, name: string) -> string { return db_index(schema, name) }\n\
-             export function migrate(handle: i64, name: string, schema: i64) -> string { return db_migrate(handle, name, schema) }\n\
-             export function schema_close(schema: i64) -> null { return db_schema_close(schema) }\n\
              export function execute(handle: i64, sql: string) -> string { return db_exec(handle, sql) }\n\
              export function error_detail(error: string) -> tuple<string, string> { return db_error_detail(error) }\n\
              export function store(handle: i64, table: string) -> i64 { return db_store(handle, table) }\n\
              export function find(store: i64, id: i64) -> tuple<string, string> { return db_find(store, id) }\n\
              export function find_map(store: i64, id: i64) -> map<string, string> { return db_find_map(store, id) }\n\
-             export function find_model(store: i64, id: i64, model: map<string, string>) -> map<string, string> { return db_find_model(store, id, model) }\n\
-             export function related(store: i64, foreign_key: string, id: i64) -> list<map<string, string>> { return db_related(store, foreign_key, id) }\n\
              export function as_i64(row: map<string, string>, key: string) -> i64 { return db_map_i64(row, key) }\n\
              export function as_i32(row: map<string, string>, key: string) -> i32 { return db_map_i32(row, key) }\n\
              export function as_bool(row: map<string, string>, key: string) -> bool { return db_map_bool(row, key) }\n\
@@ -304,11 +290,6 @@ fn standard_native_source(name: &str) -> Option<&'static str> {
              export function set_i64(row: map<string, string>, key: string, value: i64) -> null { return db_set_i64(row, key, value) }\n\
              export function set_bool(row: map<string, string>, key: string, value: bool) -> null { return db_set_bool(row, key, value) }\n\
              export function set_string(row: map<string, string>, key: string, value: string) -> null { return db_set_string(row, key, value) }\n\
-             export function validate(schema: map<string, string>, row: map<string, string>) -> string { return db_validate(schema, row) }\n\
-             export function insert_validated(store: i64, schema: map<string, string>, row: map<string, string>) -> i64 { return db_insert_validated(store, schema, row) }\n\
-             export function insert_model(store: i64, model: map<string, string>, row: map<string, string>) -> i64 { return db_insert_model(store, model, row) }\n\
-             export function update_validated(store: i64, id: i64, schema: map<string, string>, row: map<string, string>) -> string { return db_update_validated(store, id, schema, row) }\n\
-             export function update_model(store: i64, id: i64, model: map<string, string>, row: map<string, string>) -> string { return db_update_model(store, id, model, row) }\n\
              export function insert(store: i64, row: map<string, string>) -> i64 { return db_insert(store, row) }\n\
              export function delete(store: i64, id: i64) -> string { return db_delete(store, id) }\n\
              export function update(store: i64, id: i64, row: map<string, string>) -> string { return db_update(store, id, row) }\n\

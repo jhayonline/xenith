@@ -2,7 +2,6 @@ pub mod cache;
 pub mod check;
 pub mod codegen;
 pub mod error;
-pub mod orm;
 pub mod project;
 pub mod runtime;
 pub mod syntax;

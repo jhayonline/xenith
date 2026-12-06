@@ -13,7 +13,6 @@ The frontend and backend live in `src/native/`:
 - `codegen.rs` lowers checked programs to native object code.
 - `runtime.rs` emits the C runtime used by generated programs.
 - `project.rs` loads modules, exposes standard modules, and manages projects.
-- `orm.rs` contains SQLite schema and query support.
 
 `src/main.rs` implements `new`, `check`, `build`, and `run`. The LSP calls the
 same parser and checker. There is no interpreter fallback or alternate runtime.

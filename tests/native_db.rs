@@ -49,34 +49,6 @@ function main() -> i32 {
 }
 
 #[test]
-fn std_db_validated_writes_accept_valid_rows() {
-    let directory = tempfile::tempdir().unwrap();
-    let source = r#"
-grab { open, execute, store, insert_validated, close } from "std::db"
-function main() -> i32 {
-    let handle: i64 = open(":memory:")
-    let setup: string = execute(handle, "CREATE TABLE users (id INTEGER PRIMARY KEY AUTOINCREMENT, age INTEGER)")
-    let users: i64 = store(handle, "users")
-    let schema: map<string, string> = {"age": "i32"}
-    let valid: map<string, string> = {"age": "36"}
-    let id: i64 = insert_validated(users, schema, valid)
-    close(handle)
-    if (id == 1i64) { return 0 }
-    return 1
-}
-"#;
-    let main = directory.path().join("main.xen");
-    std::fs::write(&main, source).unwrap();
-    let (program, _) = xenith::native::project::load_program(&main).unwrap();
-    let typed = check(&program).unwrap();
-    let object = directory.path().join("main.o");
-    let executable = directory.path().join("main");
-    emit_object(&typed, &object).unwrap();
-    link_host(&object, &executable).unwrap();
-    assert_eq!(Command::new(executable).status().unwrap().code(), Some(0));
-}
-
-#[test]
 fn std_db_module_exposes_native_database_functions() {
     let directory = tempfile::tempdir().unwrap();
     let source = r#"
@@ -101,72 +73,40 @@ function main() -> i32 {
 }
 
 #[test]
-fn std_db_schema_builder_applies_idempotent_migrations_without_sql() {
+fn std_db_no_longer_exports_framework_helpers() {
     let directory = tempfile::tempdir().unwrap();
-    let source = r#"
-grab { open, schema, field, migrate, store, insert, close, schema_close } from "std::db"
-function main() -> i32 {
-    let handle: i64 = open(":memory:")
-    let definition: i64 = schema("users")
-    let first: string = field(definition, "name", "string")
-    let second: string = field(definition, "age", "i32")
-    let applied: string = migrate(handle, "create_users", definition)
-    let repeated: string = migrate(handle, "create_users", definition)
-    let users: i64 = store(handle, "users")
-    let row: map<string, string> = {"name": "Ada", "age": "36"}
-    let id: i64 = insert(users, row)
-    schema_close(definition)
-    close(handle)
-    if (first == "" && second == "" && applied == "" && repeated == "" && id == 1i64) { return 0 }
-    return 1
-}
-"#;
     let main = directory.path().join("main.xen");
-    std::fs::write(&main, source).unwrap();
-    let (program, _) = xenith::native::project::load_program(&main).unwrap();
-    let typed = check(&program).unwrap();
-    let object = directory.path().join("main.o");
-    let executable = directory.path().join("main");
-    emit_object(&typed, &object).unwrap();
-    link_host(&object, &executable).unwrap();
-    assert_eq!(Command::new(executable).status().unwrap().code(), Some(0));
-}
-
-#[test]
-fn std_db_schema_builder_applies_constraints_defaults_and_indexes() {
-    let directory = tempfile::tempdir().unwrap();
-    let source = r#"
-grab { open, schema, field, nullable, default_value, unique, index, migrate, store, insert, find_map, as_string, close, schema_close } from "std::db"
-function main() -> i32 {
-    let handle: i64 = open(":memory:")
-    let definition: i64 = schema("users")
-    let first: string = field(definition, "email", "string")
-    let second: string = field(definition, "name", "string")
-    let third: string = nullable(definition, "bio")
-    let fourth: string = default_value(definition, "name", "Guest")
-    let fifth: string = unique(definition, "email")
-    let sixth: string = index(definition, "name")
-    let applied: string = migrate(handle, "create_users_constraints", definition)
-    let users: i64 = store(handle, "users")
-    let row: map<string, string> = {"email": "ada@example.com"}
-    let id: i64 = insert(users, row)
-    let found: map<string, string> = find_map(users, id)
-    let name: string = as_string(found, "name")
-    schema_close(definition)
-    close(handle)
-    if (name == "Guest") { return 0 }
-    return 1
-}
-"#;
-    let main = directory.path().join("main.xen");
-    std::fs::write(&main, source).unwrap();
-    let (program, _) = xenith::native::project::load_program(&main).unwrap();
-    let typed = check(&program).unwrap();
-    let object = directory.path().join("main.o");
-    let executable = directory.path().join("main");
-    emit_object(&typed, &object).unwrap();
-    link_host(&object, &executable).unwrap();
-    assert_eq!(Command::new(executable).status().unwrap().code(), Some(0));
+    for name in [
+        "pool_new",
+        "pool_acquire",
+        "pool_release",
+        "pool_close",
+        "schema",
+        "field",
+        "nullable",
+        "default_value",
+        "unique",
+        "index",
+        "migrate",
+        "schema_close",
+        "find_model",
+        "related",
+        "validate",
+        "insert_validated",
+        "insert_model",
+        "update_validated",
+        "update_model",
+    ] {
+        fs::write(
+            &main,
+            format!("grab {{ {name} }} from \"std::db\"\nfunction main() -> i32 {{ return 0 }}"),
+        )
+        .unwrap();
+        assert!(
+            xenith::native::project::load_program(&main).is_err(),
+            "std::db still exports `{name}`"
+        );
+    }
 }
 
 #[test]
@@ -226,35 +166,6 @@ function main() -> i32 {
     let id: i64 = as_i64(row, "id")
     close(handle)
     if (id == 7i64) { return 0 }
-    return 1
-}
-"#;
-    let main = directory.path().join("main.xen");
-    std::fs::write(&main, source).unwrap();
-    let (program, _) = xenith::native::project::load_program(&main).unwrap();
-    let typed = check(&program).unwrap();
-    let object = directory.path().join("main.o");
-    let executable = directory.path().join("main");
-    emit_object(&typed, &object).unwrap();
-    link_host(&object, &executable).unwrap();
-    assert_eq!(Command::new(executable).status().unwrap().code(), Some(0));
-}
-
-#[test]
-fn std_db_related_returns_rows_for_a_model_relation() {
-    let directory = tempfile::tempdir().unwrap();
-    let source = r#"
-grab { open, execute, store, related, as_string, close } from "std::db"
-struct Post { user_id: i64, title: string }
-function main() -> i32 {
-    let handle: i64 = open(":memory:")
-    let setup: string = execute(handle, "CREATE TABLE posts (id INTEGER PRIMARY KEY, user_id INTEGER, title TEXT); INSERT INTO posts (user_id, title) VALUES (7, 'Welcome'); INSERT INTO posts (user_id, title) VALUES (8, 'Other')")
-    let posts: i64 = store(handle, "posts")
-    let rows: list<map<string, string>> = related(posts, "user_id", 7i64)
-    let first: map<string, string> = rows[0]
-    let title: string = as_string(first, "title")
-    close(handle)
-    if (len(title) == 7 && len(rows) == 1) { return 0 }
     return 1
 }
 "#;
@@ -604,32 +515,6 @@ function main() -> i32 {
     let after_commit: list<map<string, string>> = all(users)
     close(handle)
     if (len(started) == 0 && len(undone) == 0 && len(started_again) == 0 && len(saved) == 0 && len(after_rollback) == 0 && len(after_commit) == 1) { return 0 }
-    return 1
-}
-"#;
-    let main = directory.path().join("main.xen");
-    std::fs::write(&main, source).unwrap();
-    let (program, _) = xenith::native::project::load_program(&main).unwrap();
-    let typed = check(&program).unwrap();
-    let object = directory.path().join("main.o");
-    let executable = directory.path().join("main");
-    emit_object(&typed, &object).unwrap();
-    link_host(&object, &executable).unwrap();
-    assert_eq!(Command::new(executable).status().unwrap().code(), Some(0));
-}
-
-#[test]
-fn std_db_validates_model_rows_against_a_schema_map() {
-    let directory = tempfile::tempdir().unwrap();
-    let source = r#"
-grab { validate } from "std::db"
-function main() -> i32 {
-    let schema: map<string, string> = {"age": "i32", "name": "string"}
-    let valid: map<string, string> = {"age": "36", "name": "Ada"}
-    let invalid: map<string, string> = {"age": "not-a-number", "name": "Ada", "extra": "x"}
-    let valid_error: string = validate(schema, valid)
-    let invalid_error: string = validate(schema, invalid)
-    if (len(valid_error) == 0 && len(invalid_error) > 0) { return 0 }
     return 1
 }
 "#;

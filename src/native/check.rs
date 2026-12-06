@@ -1378,34 +1378,6 @@ fn signatures(
         ),
         ("config_close", vec![Type::I64], Type::Null),
         ("db_open", vec![Type::String], Type::I64),
-        (
-            "db_pool_new",
-            vec![Type::String, Type::I64, Type::I64],
-            Type::I64,
-        ),
-        ("db_pool_acquire", vec![Type::I64], Type::I64),
-        ("db_pool_release", vec![Type::I64, Type::I64], Type::Null),
-        ("db_pool_close", vec![Type::I64], Type::Null),
-        ("db_schema", vec![Type::String], Type::I64),
-        (
-            "db_field",
-            vec![Type::I64, Type::String, Type::String],
-            Type::String,
-        ),
-        ("db_nullable", vec![Type::I64, Type::String], Type::String),
-        (
-            "db_default",
-            vec![Type::I64, Type::String, Type::String],
-            Type::String,
-        ),
-        ("db_unique", vec![Type::I64, Type::String], Type::String),
-        ("db_index", vec![Type::I64, Type::String], Type::String),
-        (
-            "db_migrate",
-            vec![Type::I64, Type::String, Type::I64],
-            Type::String,
-        ),
-        ("db_schema_close", vec![Type::I64], Type::Null),
         ("db_exec", vec![Type::I64, Type::String], Type::String),
         (
             "db_error_detail",
@@ -1423,23 +1395,6 @@ fn signatures(
             "db_find_map",
             vec![Type::I64, Type::I64],
             Type::Map(Box::new(Type::String), Box::new(Type::String)),
-        ),
-        (
-            "db_find_model",
-            vec![
-                Type::I64,
-                Type::I64,
-                Type::Map(Box::new(Type::String), Box::new(Type::String)),
-            ],
-            Type::Map(Box::new(Type::String), Box::new(Type::String)),
-        ),
-        (
-            "db_related",
-            vec![Type::I64, Type::String, Type::I64],
-            Type::List(Box::new(Type::Map(
-                Box::new(Type::String),
-                Box::new(Type::String),
-            ))),
         ),
         (
             "db_map_i64",
@@ -1508,52 +1463,6 @@ fn signatures(
                 Type::String,
             ],
             Type::Null,
-        ),
-        (
-            "db_validate",
-            vec![
-                Type::Map(Box::new(Type::String), Box::new(Type::String)),
-                Type::Map(Box::new(Type::String), Box::new(Type::String)),
-            ],
-            Type::String,
-        ),
-        (
-            "db_insert_validated",
-            vec![
-                Type::I64,
-                Type::Map(Box::new(Type::String), Box::new(Type::String)),
-                Type::Map(Box::new(Type::String), Box::new(Type::String)),
-            ],
-            Type::I64,
-        ),
-        (
-            "db_insert_model",
-            vec![
-                Type::I64,
-                Type::Map(Box::new(Type::String), Box::new(Type::String)),
-                Type::Map(Box::new(Type::String), Box::new(Type::String)),
-            ],
-            Type::I64,
-        ),
-        (
-            "db_update_validated",
-            vec![
-                Type::I64,
-                Type::I64,
-                Type::Map(Box::new(Type::String), Box::new(Type::String)),
-                Type::Map(Box::new(Type::String), Box::new(Type::String)),
-            ],
-            Type::String,
-        ),
-        (
-            "db_update_model",
-            vec![
-                Type::I64,
-                Type::I64,
-                Type::Map(Box::new(Type::String), Box::new(Type::String)),
-                Type::Map(Box::new(Type::String), Box::new(Type::String)),
-            ],
-            Type::String,
         ),
         (
             "db_insert",
@@ -3054,42 +2963,6 @@ fn expr(
                         });
                     }
                     return Some(Type::Bool);
-                }
-                if let Some((receiver, method)) = name.split_once("__") {
-                    if (method == "find"
-                        || method == "all"
-                        || method == "filter"
-                        || method == "related"
-                        || method == "order"
-                        || method == "page"
-                        || method == "query")
-                        && layouts.contains_key(receiver)
-                    {
-                        let expected = if method == "find" {
-                            2
-                        } else if method == "all" {
-                            1
-                        } else if method == "query" {
-                            7
-                        } else {
-                            3
-                        };
-                        if arguments.len() != expected {
-                            errors.push(Diagnostic {
-                                message: format!(
-                                    "model `{receiver}.{method}` expects {expected} arguments"
-                                ),
-                                span: None,
-                            });
-                        }
-                        for argument in arguments {
-                            expr(argument, names, signatures, layouts, errors);
-                        }
-                        if method == "find" {
-                            return Some(Type::Named(receiver.to_string()));
-                        }
-                        return Some(Type::List(Box::new(Type::Named(receiver.to_string()))));
-                    }
                 }
                 let Some(signature) = signatures.get(name) else {
                     if let Some((receiver, method)) = name.split_once("__") {
