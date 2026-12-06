@@ -238,15 +238,21 @@ fn type_key(ty: &Type) -> String {
     }
 }
 
-fn scalar_collection_lanes(ty: &Type, layouts: &HashMap<String, StructLayout>) -> Option<Vec<Type>> {
+fn scalar_collection_lanes(
+    ty: &Type,
+    layouts: &HashMap<String, StructLayout>,
+) -> Option<Vec<Type>> {
     match ty {
         Type::I32 | Type::I64 | Type::Bool => Some(vec![ty.clone()]),
         Type::Named(name) => layouts.get(name).and_then(|layout| {
-            layout.fields.iter().try_fold(Vec::new(), |mut lanes, (_, field)| {
-                let field_lanes = scalar_collection_lanes(field, layouts)?;
-                lanes.extend(field_lanes);
-                Some(lanes)
-            })
+            layout
+                .fields
+                .iter()
+                .try_fold(Vec::new(), |mut lanes, (_, field)| {
+                    let field_lanes = scalar_collection_lanes(field, layouts)?;
+                    lanes.extend(field_lanes);
+                    Some(lanes)
+                })
         }),
         _ => None,
     }
@@ -254,7 +260,8 @@ fn scalar_collection_lanes(ty: &Type, layouts: &HashMap<String, StructLayout>) -
 
 fn scalar_collection_supported(ty: &Type, layouts: &HashMap<String, StructLayout>) -> bool {
     matches!(ty, Type::I32 | Type::I64 | Type::Named(_))
-        && scalar_collection_lanes(ty, layouts).is_some_and(|lanes| !lanes.is_empty() && lanes.len() <= 8)
+        && scalar_collection_lanes(ty, layouts)
+            .is_some_and(|lanes| !lanes.is_empty() && lanes.len() <= 8)
 }
 
 fn map_collection_supported(ty: &Type, layouts: &HashMap<String, StructLayout>) -> bool {
@@ -419,36 +426,64 @@ fn specialize_function_value(
 ) -> Option<String> {
     let template = generic.get(name)?;
     let Type::Function(parameters, result) = expected else {
-        errors.push(Diagnostic { message: format!("generic function `{name}` needs a concrete function type"), span: None });
+        errors.push(Diagnostic {
+            message: format!("generic function `{name}` needs a concrete function type"),
+            span: None,
+        });
         return None;
     };
     if parameters.len() != template.params.len() {
-        errors.push(Diagnostic { message: format!("function value `{name}` has the wrong number of parameters"), span: None });
+        errors.push(Diagnostic {
+            message: format!("function value `{name}` has the wrong number of parameters"),
+            span: None,
+        });
         return None;
     }
     let mut substitutions = HashMap::new();
     for (parameter, actual) in template.params.iter().zip(parameters) {
         if !unify_generic(&parameter.ty, actual, &mut substitutions) {
-            errors.push(Diagnostic { message: format!("cannot infer generic type parameters for `{name}`"), span: None });
+            errors.push(Diagnostic {
+                message: format!("cannot infer generic type parameters for `{name}`"),
+                span: None,
+            });
             return None;
         }
     }
     if !unify_generic(&template.result, result, &mut substitutions) {
-        errors.push(Diagnostic { message: format!("generic result type for `{name}` does not match the expected function type"), span: None });
+        errors.push(Diagnostic {
+            message: format!(
+                "generic result type for `{name}` does not match the expected function type"
+            ),
+            span: None,
+        });
         return None;
     }
-    let concrete: Vec<_> = template.type_params.iter().map(|n| substitutions.get(n).cloned()).collect::<Option<Vec<_>>>()?;
+    let concrete: Vec<_> = template
+        .type_params
+        .iter()
+        .map(|n| substitutions.get(n).cloned())
+        .collect::<Option<Vec<_>>>()?;
     let key_text = concrete.iter().map(type_key).collect::<Vec<_>>().join("_");
     let key = (name.to_owned(), key_text.clone());
-    if let Some(existing) = cache.get(&key) { return Some(existing.clone()); }
+    if let Some(existing) = cache.get(&key) {
+        return Some(existing.clone());
+    }
     let mangled = format!("{}__generic__{}", name, key_text);
     cache.insert(key, mangled.clone());
     let mut specialized = template.clone();
     specialized.name = mangled.clone();
     specialized.type_params.clear();
-    for parameter in &mut specialized.params { parameter.ty = substitute_type(&parameter.ty, &substitutions); }
+    for parameter in &mut specialized.params {
+        parameter.ty = substitute_type(&parameter.ty, &substitutions);
+    }
     specialized.result = substitute_type(&specialized.result, &substitutions);
-    signatures.insert(mangled.clone(), FunctionSignature { parameters: specialized.params.iter().map(|p| p.ty.clone()).collect(), result: specialized.result.clone() });
+    signatures.insert(
+        mangled.clone(),
+        FunctionSignature {
+            parameters: specialized.params.iter().map(|p| p.ty.clone()).collect(),
+            result: specialized.result.clone(),
+        },
+    );
     substitute_statements(&mut specialized.body, &substitutions);
     generated.push(specialized);
     Some(mangled)
@@ -765,19 +800,31 @@ fn specialize_expr(
             arguments,
             span,
         } => {
-            let expected_parameters = signatures.get(name).map(|signature| signature.parameters.clone());
-            let arguments: Vec<_> = arguments.iter().enumerate().map(|(index, expression)| {
-                if let (Expr::Name(value), Some(parameters)) = (expression, &expected_parameters) {
-                    if let Some(expected) = parameters.get(index) {
-                        if generic.contains_key(value) {
-                            if let Some(mangled) = specialize_function_value(value, expected, generic, signatures, cache, generated, errors) {
-                                return Expr::Name(mangled);
+            let expected_parameters = signatures
+                .get(name)
+                .map(|signature| signature.parameters.clone());
+            let arguments: Vec<_> = arguments
+                .iter()
+                .enumerate()
+                .map(|(index, expression)| {
+                    if let (Expr::Name(value), Some(parameters)) =
+                        (expression, &expected_parameters)
+                    {
+                        if let Some(expected) = parameters.get(index) {
+                            if generic.contains_key(value) {
+                                if let Some(mangled) = specialize_function_value(
+                                    value, expected, generic, signatures, cache, generated, errors,
+                                ) {
+                                    return Expr::Name(mangled);
+                                }
                             }
                         }
                     }
-                }
-                specialize_expr(expression, env, generic, signatures, cache, generated, errors)
-            }).collect();
+                    specialize_expr(
+                        expression, env, generic, signatures, cache, generated, errors,
+                    )
+                })
+                .collect();
             let name = if generic.contains_key(name) {
                 specialize_call(
                     name, &arguments, env, generic, signatures, cache, generated, errors,
@@ -788,7 +835,14 @@ fn specialize_expr(
                     method_arguments.push(Expr::Name(receiver.to_owned()));
                     method_arguments.extend(arguments.iter().cloned());
                     let specialized = specialize_call(
-                        method, &method_arguments, env, generic, signatures, cache, generated, errors,
+                        method,
+                        &method_arguments,
+                        env,
+                        generic,
+                        signatures,
+                        cache,
+                        generated,
+                        errors,
                     );
                     format!("{receiver}__{specialized}")
                 } else {
@@ -1027,21 +1081,45 @@ fn layouts(program: &Program, errors: &mut Vec<Diagnostic>) -> HashMap<String, S
         ("string", Type::String),
         ("bool", Type::Bool),
     ];
-    let mut concrete_types: Vec<(String, Type)> = primitive_types.iter().map(|(key, ty)| ((*key).into(), ty.clone())).collect();
+    let mut concrete_types: Vec<(String, Type)> = primitive_types
+        .iter()
+        .map(|(key, ty)| ((*key).into(), ty.clone()))
+        .collect();
     for (key, ty) in &primitive_types {
         concrete_types.push((format!("list_{key}"), Type::List(Box::new(ty.clone()))));
     }
     for structure in &program.structs {
-        if structure.type_params.is_empty() { continue; }
+        if structure.type_params.is_empty() {
+            continue;
+        }
         let combinations = concrete_combinations(&concrete_types, structure.type_params.len());
         for (keys, types) in combinations {
             let name = format!("{}__{}", structure.name, keys.join("__"));
-            if layouts.contains_key(&name) { continue; }
-            let substitutions = structure.type_params.iter().cloned().zip(types).collect::<HashMap<_, _>>();
-            layouts.insert(name, StructLayout {
-                fields: structure.fields.iter().map(|field| (field.name.clone(), substitute_type(&field.ty, &substitutions))).collect(),
-                variants: None,
-            });
+            if layouts.contains_key(&name) {
+                continue;
+            }
+            let substitutions = structure
+                .type_params
+                .iter()
+                .cloned()
+                .zip(types)
+                .collect::<HashMap<_, _>>();
+            layouts.insert(
+                name,
+                StructLayout {
+                    fields: structure
+                        .fields
+                        .iter()
+                        .map(|field| {
+                            (
+                                field.name.clone(),
+                                substitute_type(&field.ty, &substitutions),
+                            )
+                        })
+                        .collect(),
+                    variants: None,
+                },
+            );
         }
     }
     for enumeration in &program.enums {
@@ -1080,16 +1158,49 @@ fn layouts(program: &Program, errors: &mut Vec<Diagnostic>) -> HashMap<String, S
         }
     }
     for enumeration in &program.enums {
-        if enumeration.type_params.len() != 1 { continue; }
+        if enumeration.type_params.len() != 1 {
+            continue;
+        }
         for (key, concrete) in &concrete_types {
             let name = format!("{}__{}", enumeration.name, key);
-            if layouts.contains_key(&name) { continue; }
-            let substitutions = HashMap::from([(enumeration.type_params[0].clone(), concrete.clone())]);
-            let variants: Vec<_> = enumeration.variants.iter().map(|variant| (variant.name.clone(), variant.payload.iter().map(|ty| substitute_type(ty, &substitutions)).collect::<Vec<_>>())).collect();
-            let max_payload = variants.iter().max_by_key(|(_, payload)| payload.len()).map(|(_, payload)| payload.clone()).unwrap_or_default();
+            if layouts.contains_key(&name) {
+                continue;
+            }
+            let substitutions =
+                HashMap::from([(enumeration.type_params[0].clone(), concrete.clone())]);
+            let variants: Vec<_> = enumeration
+                .variants
+                .iter()
+                .map(|variant| {
+                    (
+                        variant.name.clone(),
+                        variant
+                            .payload
+                            .iter()
+                            .map(|ty| substitute_type(ty, &substitutions))
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .collect();
+            let max_payload = variants
+                .iter()
+                .max_by_key(|(_, payload)| payload.len())
+                .map(|(_, payload)| payload.clone())
+                .unwrap_or_default();
             let mut fields = vec![("__tag".into(), Type::I32)];
-            fields.extend(max_payload.into_iter().enumerate().map(|(index, ty)| (format!("__payload{index}"), ty)));
-            layouts.insert(name, StructLayout { fields, variants: Some(variants) });
+            fields.extend(
+                max_payload
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, ty)| (format!("__payload{index}"), ty)),
+            );
+            layouts.insert(
+                name,
+                StructLayout {
+                    fields,
+                    variants: Some(variants),
+                },
+            );
         }
     }
     let mut states = HashMap::new();
@@ -1100,7 +1211,9 @@ fn layouts(program: &Program, errors: &mut Vec<Diagnostic>) -> HashMap<String, S
 }
 
 fn concrete_combinations(values: &[(String, Type)], count: usize) -> Vec<(Vec<String>, Vec<Type>)> {
-    if count == 0 { return vec![(Vec::new(), Vec::new())]; }
+    if count == 0 {
+        return vec![(Vec::new(), Vec::new())];
+    }
     let mut output = Vec::new();
     for (key, ty) in values {
         for (mut keys, mut types) in concrete_combinations(values, count - 1) {
@@ -1165,68 +1278,6 @@ fn signatures(
         },
     );
     for (name, parameters, result) in [
-        ("auth_hash_password", vec![Type::String], Type::String),
-        (
-            "auth_verify_password",
-            vec![Type::String, Type::String],
-            Type::Bool,
-        ),
-        ("auth_session_open", vec![Type::I64], Type::String),
-        (
-            "auth_session_create",
-            vec![Type::I64, Type::I64, Type::I64],
-            Type::String,
-        ),
-        (
-            "auth_session_user",
-            vec![Type::I64, Type::String],
-            Type::I64,
-        ),
-        (
-            "auth_session_revoke",
-            vec![Type::I64, Type::String],
-            Type::String,
-        ),
-        (
-            "auth_session_cookie_create",
-            vec![Type::I64, Type::I64, Type::I64, Type::String],
-            Type::String,
-        ),
-        (
-            "auth_session_cookie_user",
-            vec![Type::I64, Type::String, Type::String],
-            Type::I64,
-        ),
-        (
-            "auth_session_request_user",
-            vec![Type::I64, Type::I64, Type::String],
-            Type::I64,
-        ),
-        (
-            "auth_role_grant",
-            vec![Type::I64, Type::I64, Type::String],
-            Type::String,
-        ),
-        (
-            "auth_role_revoke",
-            vec![Type::I64, Type::I64, Type::String],
-            Type::String,
-        ),
-        (
-            "auth_user_has_role",
-            vec![Type::I64, Type::I64, Type::String],
-            Type::Bool,
-        ),
-        (
-            "auth_csrf_token",
-            vec![Type::I64, Type::I64, Type::I64],
-            Type::String,
-        ),
-        (
-            "auth_csrf_verify",
-            vec![Type::I64, Type::I64, Type::String],
-            Type::Bool,
-        ),
         ("fs_append", vec![Type::String, Type::String], Type::String),
         (
             "fs_write_bytes",
@@ -1340,7 +1391,6 @@ fn signatures(
             vec![Type::String],
             Type::Tuple(vec![Type::String, Type::String]),
         ),
-        ("db_error_status", vec![Type::String], Type::I32),
         ("db_close", vec![Type::I64], Type::Null),
         ("db_store", vec![Type::I64, Type::String], Type::I64),
         (
@@ -1553,11 +1603,13 @@ fn signatures(
         ("db_begin", vec![Type::I64], Type::String),
         ("db_commit", vec![Type::I64], Type::String),
         ("db_rollback", vec![Type::I64], Type::String),
-        ("http_bind", vec![Type::String], Type::I64),
-        ("http_accept", vec![Type::I64], Type::I64),
         ("tcp_bind", vec![Type::String, Type::I64], Type::I64),
         ("tcp_accept", vec![Type::I64], Type::I64),
-        ("tcp_read", vec![Type::I64, Type::I64], Type::Tuple(vec![Type::Bytes, Type::String])),
+        (
+            "tcp_read",
+            vec![Type::I64, Type::I64],
+            Type::Tuple(vec![Type::Bytes, Type::String]),
+        ),
         ("tcp_write", vec![Type::I64, Type::Bytes], Type::String),
         ("tcp_close", vec![Type::I64], Type::Null),
         ("tcp_connect", vec![Type::String], Type::I64),
@@ -1568,363 +1620,10 @@ fn signatures(
         ),
         ("tcp_local", vec![Type::I64], Type::String),
         ("tcp_peer", vec![Type::I64], Type::String),
+        ("json_validate", vec![Type::String], Type::String),
+        ("json_escape", vec![Type::String], Type::String),
         (
-            "http_client_request",
-            vec![Type::String, Type::String, Type::String, Type::String, Type::I64],
-            Type::Tuple(vec![Type::I64, Type::String, Type::String]),
-        ),
-        (
-            "https_client_request",
-            vec![Type::String, Type::String, Type::String, Type::String, Type::I64],
-            Type::Tuple(vec![Type::I64, Type::String, Type::String]),
-        ),
-        ("http_client_pool_new", vec![Type::I64, Type::I64], Type::I64),
-        (
-            "http_client_pool_request",
-            vec![Type::I64, Type::String, Type::String, Type::String, Type::String],
-            Type::Tuple(vec![Type::I64, Type::String, Type::String]),
-        ),
-        ("http_client_pool_close", vec![Type::I64], Type::Null),
-        (
-            "http_stream_open",
-            vec![Type::String, Type::String, Type::String, Type::String, Type::I64],
-            Type::I64,
-        ),
-        (
-            "http_stream_read",
-            vec![Type::I64, Type::I64],
-            Type::Tuple(vec![Type::Bytes, Type::String, Type::Bool]),
-        ),
-            ("http_stream_close", vec![Type::I64], Type::Null),
-            ("https_stream_open", vec![Type::String, Type::String, Type::String, Type::String, Type::I64], Type::I64),
-            ("https_stream_read", vec![Type::I64, Type::I64], Type::Tuple(vec![Type::Bytes, Type::String, Type::Bool])),
-            ("https_stream_close", vec![Type::I64], Type::Null),
-            ("https_client_pool_new", vec![Type::I64, Type::I64], Type::I64),
-            ("https_client_pool_request", vec![Type::I64, Type::String, Type::String, Type::String, Type::String], Type::Tuple(vec![Type::I64, Type::String, Type::String])),
-            ("https_client_pool_close", vec![Type::I64], Type::Null),
-        ("http_stream_status", vec![Type::I64], Type::I64),
-        ("http_stream_header", vec![Type::I64, Type::String], Type::String),
-        ("http_stream_trailer", vec![Type::I64, Type::String], Type::String),
-        ("http_stream_cancel", vec![Type::I64], Type::Null),
-        (
-            "http_read",
-            vec![Type::I64],
-            Type::Tuple(vec![Type::String, Type::String]),
-        ),
-        (
-            "http_write",
-            vec![Type::I64, Type::I32, Type::String],
-            Type::String,
-        ),
-        ("http_close", vec![Type::I64], Type::Null),
-        ("http_router_new", vec![], Type::I64),
-        (
-            "http_router_get",
-            vec![
-                Type::I64,
-                Type::String,
-                Type::Function(
-                    vec![Type::String, Type::String, Type::String],
-                    Box::new(Type::Tuple(vec![Type::I32, Type::String])),
-                ),
-            ],
-            Type::String,
-        ),
-        (
-            "http_router_post",
-            vec![
-                Type::I64,
-                Type::String,
-                Type::Function(
-                    vec![Type::String, Type::String, Type::String],
-                    Box::new(Type::Tuple(vec![Type::I32, Type::String])),
-                ),
-            ],
-            Type::String,
-        ),
-        (
-            "http_router_use",
-            vec![
-                Type::I64,
-                Type::Function(
-                    vec![Type::String, Type::String, Type::String],
-                    Box::new(Type::Tuple(vec![Type::I32, Type::String])),
-                ),
-            ],
-            Type::String,
-        ),
-        (
-            "http_router_get_request",
-            vec![
-                Type::I64,
-                Type::String,
-                Type::Function(
-                    vec![Type::I64],
-                    Box::new(Type::Tuple(vec![Type::I32, Type::String])),
-                ),
-            ],
-            Type::String,
-        ),
-        (
-            "http_router_post_request",
-            vec![
-                Type::I64,
-                Type::String,
-                Type::Function(
-                    vec![Type::I64],
-                    Box::new(Type::Tuple(vec![Type::I32, Type::String])),
-                ),
-            ],
-            Type::String,
-        ),
-        (
-            "http_router_get_response",
-            vec![
-                Type::I64,
-                Type::String,
-                Type::Function(vec![Type::I64], Box::new(Type::I64)),
-            ],
-            Type::String,
-        ),
-        (
-            "http_router_post_response",
-            vec![
-                Type::I64,
-                Type::String,
-                Type::Function(vec![Type::I64], Box::new(Type::I64)),
-            ],
-            Type::String,
-        ),
-        (
-            "http_router_use_request",
-            vec![
-                Type::I64,
-                Type::Function(vec![Type::I64], Box::new(Type::I64)),
-            ],
-            Type::String,
-        ),
-        (
-            "http_router_use_validation",
-            vec![
-                Type::I64,
-                Type::String,
-                Type::String,
-                Type::Map(Box::new(Type::String), Box::new(Type::I64)),
-            ],
-            Type::String,
-        ),
-        (
-            "http_router_use_session",
-            vec![Type::I64, Type::I64, Type::String],
-            Type::String,
-        ),
-        (
-            "http_router_use_role",
-            vec![Type::I64, Type::I64, Type::String, Type::String],
-            Type::String,
-        ),
-        (
-            "http_router_use_csrf",
-            vec![Type::I64, Type::I64, Type::String],
-            Type::String,
-        ),
-        (
-            "http_router_dispatch_request",
-            vec![Type::I64, Type::String],
-            Type::Tuple(vec![Type::I32, Type::String]),
-        ),
-        (
-            "http_router_dispatch_request_pool",
-            vec![Type::I64, Type::I64, Type::String],
-            Type::Tuple(vec![Type::I32, Type::String]),
-        ),
-        (
-            "http_router_dispatch_response",
-            vec![Type::I64, Type::String],
-            Type::I64,
-        ),
-        ("http_request_db", vec![], Type::I64),
-        ("http_request_begin", vec![], Type::String),
-        ("http_request_commit", vec![], Type::String),
-        ("http_request_rollback", vec![], Type::String),
-        ("http_request_method", vec![Type::I64], Type::String),
-        ("http_request_path", vec![Type::I64], Type::String),
-        ("http_request_body", vec![Type::I64], Type::String),
-        (
-            "http_request_header",
-            vec![Type::I64, Type::String],
-            Type::String,
-        ),
-        (
-            "http_request_cookie",
-            vec![Type::I64, Type::String],
-            Type::String,
-        ),
-        (
-            "http_request_query",
-            vec![Type::I64, Type::String],
-            Type::String,
-        ),
-        (
-            "http_request_param",
-            vec![Type::I64, Type::String, Type::String],
-            Type::String,
-        ),
-        (
-            "http_require_header",
-            vec![Type::I64, Type::String],
-            Type::Tuple(vec![Type::String, Type::String]),
-        ),
-        (
-            "http_require_query",
-            vec![Type::I64, Type::String],
-            Type::Tuple(vec![Type::String, Type::String]),
-        ),
-        (
-            "http_require_param",
-            vec![Type::I64, Type::String, Type::String],
-            Type::Tuple(vec![Type::String, Type::String]),
-        ),
-        (
-            "http_json_validate_schema",
-            vec![
-                Type::String,
-                Type::Map(Box::new(Type::String), Box::new(Type::String)),
-            ],
-            Type::String,
-        ),
-        (
-            "http_validate",
-            vec![
-                Type::Map(Box::new(Type::String), Box::new(Type::String)),
-                Type::Map(Box::new(Type::String), Box::new(Type::I64)),
-            ],
-            Type::Map(Box::new(Type::String), Box::new(Type::String)),
-        ),
-        (
-            "http_validate_json",
-            vec![
-                Type::String,
-                Type::Map(Box::new(Type::String), Box::new(Type::I64)),
-            ],
-            Type::Map(Box::new(Type::String), Box::new(Type::String)),
-        ),
-        (
-            "http_validate_query",
-            vec![
-                Type::I64,
-                Type::Map(Box::new(Type::String), Box::new(Type::I64)),
-            ],
-            Type::Map(Box::new(Type::String), Box::new(Type::String)),
-        ),
-        (
-            "http_validate_params",
-            vec![
-                Type::I64,
-                Type::String,
-                Type::Map(Box::new(Type::String), Box::new(Type::I64)),
-            ],
-            Type::Map(Box::new(Type::String), Box::new(Type::String)),
-        ),
-        (
-            "http_validate_form",
-            vec![
-                Type::I64,
-                Type::Map(Box::new(Type::String), Box::new(Type::I64)),
-            ],
-            Type::Map(Box::new(Type::String), Box::new(Type::String)),
-        ),
-        (
-            "http_validate_form_body",
-            vec![
-                Type::String,
-                Type::Map(Box::new(Type::String), Box::new(Type::I64)),
-            ],
-            Type::Map(Box::new(Type::String), Box::new(Type::String)),
-        ),
-        (
-            "http_validate_status",
-            vec![Type::Map(Box::new(Type::String), Box::new(Type::String))],
-            Type::I32,
-        ),
-        (
-            "http_validation_error",
-            vec![
-                Type::Map(Box::new(Type::String), Box::new(Type::String)),
-                Type::String,
-            ],
-            Type::Tuple(vec![Type::String, Type::String]),
-        ),
-        (
-            "http_error_response",
-            vec![Type::String, Type::String, Type::I32, Type::String],
-            Type::I64,
-        ),
-        (
-            "http_validation_response",
-            vec![Type::Map(Box::new(Type::String), Box::new(Type::String))],
-            Type::I64,
-        ),
-        ("http_rule_required", vec![], Type::I64),
-        ("http_rule_optional", vec![], Type::I64),
-        ("http_rule_string", vec![], Type::I64),
-        ("http_rule_i64", vec![], Type::I64),
-        ("http_rule_email", vec![], Type::I64),
-        ("http_rule_min", vec![Type::I64], Type::I64),
-        ("http_rule_max", vec![Type::I64], Type::I64),
-        ("http_rules", vec![Type::I64], Type::I64),
-        (
-            "http_response_new",
-            vec![Type::I32, Type::String],
-            Type::I64,
-        ),
-        (
-            "http_response_header",
-            vec![Type::I64, Type::String, Type::String],
-            Type::String,
-        ),
-        (
-            "http_response_cookie",
-            vec![
-                Type::I64,
-                Type::String,
-                Type::String,
-                Type::I64,
-                Type::Bool,
-                Type::Bool,
-            ],
-            Type::String,
-        ),
-        ("http_response_status", vec![Type::I64], Type::I32),
-        ("http_response_body", vec![Type::I64], Type::String),
-        (
-            "http_response_header_value",
-            vec![Type::I64, Type::String],
-            Type::String,
-        ),
-        ("http_response_close", vec![Type::I64], Type::Null),
-        (
-            "http_router_dispatch",
-            vec![Type::I64, Type::String, Type::String, Type::String],
-            Type::Tuple(vec![Type::I32, Type::String]),
-        ),
-        ("http_router_close", vec![Type::I64], Type::Null),
-        ("http_serve", vec![Type::I64, Type::String], Type::String),
-        ("http_query", vec![Type::String, Type::String], Type::String),
-        (
-            "http_json",
-            vec![Type::I32, Type::String],
-            Type::Tuple(vec![Type::I32, Type::String]),
-        ),
-        (
-            "http_json_body",
-            vec![Type::String],
-            Type::Tuple(vec![Type::String, Type::String]),
-        ),
-        ("http_json_validate", vec![Type::String], Type::String),
-        ("http_json_escape", vec![Type::String], Type::String),
-        (
-            "http_json_object",
+            "json_object",
             vec![Type::String],
             Type::Tuple(vec![
                 Type::Map(Box::new(Type::String), Box::new(Type::String)),
@@ -1932,77 +1631,19 @@ fn signatures(
             ]),
         ),
         (
-            "http_json_string",
+            "json_string",
             vec![Type::String],
             Type::Tuple(vec![Type::String, Type::String]),
         ),
         (
-            "http_json_i64",
+            "json_i64",
             vec![Type::String],
             Type::Tuple(vec![Type::I64, Type::String]),
         ),
         (
-            "http_json_bool",
+            "json_bool",
             vec![Type::String],
             Type::Tuple(vec![Type::Bool, Type::String]),
-        ),
-        (
-            "http_header",
-            vec![Type::String, Type::String],
-            Type::String,
-        ),
-        (
-            "http_param",
-            vec![Type::String, Type::String, Type::String],
-            Type::String,
-        ),
-        ("http_server_bind", vec![Type::String], Type::I64),
-        (
-            "http_server_bind_config",
-            vec![Type::String, Type::I64, Type::I64, Type::I64, Type::I64],
-            Type::I64,
-        ),
-        (
-            "https_server_bind_config",
-            vec![Type::String, Type::String, Type::String, Type::I64, Type::I64, Type::I64, Type::I64],
-            Type::I64,
-        ),
-        ("http_server_shutdown", vec![Type::I64], Type::Null),
-        ("http_server_run", vec![Type::I64, Type::I64], Type::String),
-        (
-            "http_server_run_pool",
-            vec![Type::I64, Type::I64, Type::I64],
-            Type::String,
-        ),
-        (
-            "http_server_run_for",
-            vec![Type::I64, Type::I64, Type::I64],
-            Type::String,
-        ),
-        (
-            "http_server_run_for_pool",
-            vec![Type::I64, Type::I64, Type::I64, Type::I64],
-            Type::String,
-        ),
-        (
-            "http_server_run_workers_for",
-            vec![Type::I64, Type::I64, Type::I64, Type::I64],
-            Type::String,
-        ),
-        (
-            "http_server_run_workers",
-            vec![Type::I64, Type::I64, Type::I64],
-            Type::String,
-        ),
-        (
-            "http_server_run_workers_pool",
-            vec![Type::I64, Type::I64, Type::I64, Type::I64],
-            Type::String,
-        ),
-        (
-            "http_server_run_workers_for_pool",
-            vec![Type::I64, Type::I64, Type::I64, Type::I64, Type::I64],
-            Type::String,
         ),
     ] {
         signatures.insert(name.into(), FunctionSignature { parameters, result });
@@ -2989,14 +2630,28 @@ fn expr(
                 }
                 return Some((**result).clone());
             }
-            if matches!(name.as_str(), "map" | "filter" | "find" | "contains" | "validate") {
+            if matches!(
+                name.as_str(),
+                "map" | "filter" | "find" | "contains" | "validate"
+            ) {
                 if let Some(signature) = signatures.get(name) {
                     if arguments.len() != signature.parameters.len() {
-                        errors.push(Diagnostic { message: format!("function `{name}` expects {} arguments", signature.parameters.len()), span: None });
+                        errors.push(Diagnostic {
+                            message: format!(
+                                "function `{name}` expects {} arguments",
+                                signature.parameters.len()
+                            ),
+                            span: None,
+                        });
                     }
                     for (argument, expected) in arguments.iter().zip(&signature.parameters) {
-                        if expr(argument, names, signatures, layouts, errors) != Some(expected.clone()) {
-                            errors.push(Diagnostic { message: format!("function `{name}` argument type mismatch"), span: None });
+                        if expr(argument, names, signatures, layouts, errors)
+                            != Some(expected.clone())
+                        {
+                            errors.push(Diagnostic {
+                                message: format!("function `{name}` argument type mismatch"),
+                                span: None,
+                            });
                         }
                     }
                     for argument in arguments.iter().skip(signature.parameters.len()) {
@@ -3093,81 +2748,180 @@ fn expr(
             }
             if name == "map" {
                 if arguments.len() != 2 {
-                    errors.push(Diagnostic { message: "map expects a list and a callback".into(), span: None });
+                    errors.push(Diagnostic {
+                        message: "map expects a list and a callback".into(),
+                        span: None,
+                    });
                     return None;
                 }
                 let list_type = expr(&arguments[0], names, signatures, layouts, errors);
                 let callback_type = expr(&arguments[1], names, signatures, layouts, errors);
                 if matches!(&list_type, Some(Type::Bytes)) {
                     if let Some(Type::Function(parameters, result)) = callback_type {
-                        if parameters != vec![Type::I32] || *result != Type::I32 { errors.push(Diagnostic { message: "map on bytes expects an i32 -> i32 callback".into(), span: None }); }
+                        if parameters != vec![Type::I32] || *result != Type::I32 {
+                            errors.push(Diagnostic {
+                                message: "map on bytes expects an i32 -> i32 callback".into(),
+                                span: None,
+                            });
+                        }
                         return Some(Type::Bytes);
                     }
-                    errors.push(Diagnostic { message: "map on bytes expects an i32 -> i32 callback".into(), span: None });
+                    errors.push(Diagnostic {
+                        message: "map on bytes expects an i32 -> i32 callback".into(),
+                        span: None,
+                    });
                     return Some(Type::Bytes);
                 }
-                if let (Some(Type::List(element)), Some(Type::Function(parameters, result))) = (list_type, callback_type) {
+                if let (Some(Type::List(element)), Some(Type::Function(parameters, result))) =
+                    (list_type, callback_type)
+                {
                     if parameters.len() != 1 || parameters[0] != *element {
-                        errors.push(Diagnostic { message: "map callback must accept the list element type".into(), span: None });
+                        errors.push(Diagnostic {
+                            message: "map callback must accept the list element type".into(),
+                            span: None,
+                        });
                     }
-                    if !matches!((&*element, &*result), (Type::I32, Type::I32) | (Type::I64, Type::I64) | (Type::String, Type::String))
-                        && !(map_collection_supported(&element, layouts) && matches!(&*result, Type::I32 | Type::I64 | Type::String))
-                        && !(matches!(&*result, Type::Named(_)) && map_collection_supported(&result, layouts))
+                    if !matches!(
+                        (&*element, &*result),
+                        (Type::I32, Type::I32)
+                            | (Type::I64, Type::I64)
+                            | (Type::String, Type::String)
+                    ) && !(map_collection_supported(&element, layouts)
+                        && matches!(&*result, Type::I32 | Type::I64 | Type::String))
+                        && !(matches!(&*result, Type::Named(_))
+                            && map_collection_supported(&result, layouts))
                     {
                         errors.push(Diagnostic { message: "map supports scalar i32/i64, string, and struct or enum inputs with at most eight managed lanes mapped to i32, i64, or string".into(), span: None });
                     }
                     return Some(Type::List(result));
                 }
-                errors.push(Diagnostic { message: "map expects a typed list and callback".into(), span: None });
+                errors.push(Diagnostic {
+                    message: "map expects a typed list and callback".into(),
+                    span: None,
+                });
                 return None;
             }
             if name == "filter" {
-                if arguments.len() != 2 { errors.push(Diagnostic { message: "filter expects a list and a predicate".into(), span: None }); return None; }
+                if arguments.len() != 2 {
+                    errors.push(Diagnostic {
+                        message: "filter expects a list and a predicate".into(),
+                        span: None,
+                    });
+                    return None;
+                }
                 let list_type = expr(&arguments[0], names, signatures, layouts, errors);
                 let callback_type = expr(&arguments[1], names, signatures, layouts, errors);
                 if matches!(&list_type, Some(Type::Bytes)) {
                     if let Some(Type::Function(parameters, result)) = callback_type {
-                        if parameters != vec![Type::I32] || *result != Type::Bool { errors.push(Diagnostic { message: "filter on bytes expects an i32 -> bool predicate".into(), span: None }); }
+                        if parameters != vec![Type::I32] || *result != Type::Bool {
+                            errors.push(Diagnostic {
+                                message: "filter on bytes expects an i32 -> bool predicate".into(),
+                                span: None,
+                            });
+                        }
                         return Some(Type::Bytes);
                     }
-                    errors.push(Diagnostic { message: "filter on bytes expects an i32 -> bool predicate".into(), span: None });
+                    errors.push(Diagnostic {
+                        message: "filter on bytes expects an i32 -> bool predicate".into(),
+                        span: None,
+                    });
                     return Some(Type::Bytes);
                 }
-                if let (Some(Type::List(element)), Some(Type::Function(parameters, result))) = (list_type, callback_type) {
-                    if parameters != vec![*element.clone()] || *result != Type::Bool || (!scalar_collection_supported(&element, layouts) && !map_collection_supported(&element, layouts) && *element != Type::String) { errors.push(Diagnostic { message: "filter supports i32, i64, string, and struct or enum elements with at most eight managed lanes".into(), span: None }); }
+                if let (Some(Type::List(element)), Some(Type::Function(parameters, result))) =
+                    (list_type, callback_type)
+                {
+                    if parameters != vec![*element.clone()]
+                        || *result != Type::Bool
+                        || (!scalar_collection_supported(&element, layouts)
+                            && !map_collection_supported(&element, layouts)
+                            && *element != Type::String)
+                    {
+                        errors.push(Diagnostic { message: "filter supports i32, i64, string, and struct or enum elements with at most eight managed lanes".into(), span: None });
+                    }
                     return Some(Type::List(element));
                 }
-                errors.push(Diagnostic { message: "filter expects a typed list and predicate".into(), span: None });
+                errors.push(Diagnostic {
+                    message: "filter expects a typed list and predicate".into(),
+                    span: None,
+                });
                 return None;
             }
             if name == "find" {
-                if arguments.len() != 2 { errors.push(Diagnostic { message: "find expects a list and a predicate".into(), span: None }); return None; }
+                if arguments.len() != 2 {
+                    errors.push(Diagnostic {
+                        message: "find expects a list and a predicate".into(),
+                        span: None,
+                    });
+                    return None;
+                }
                 let list_type = expr(&arguments[0], names, signatures, layouts, errors);
                 let callback_type = expr(&arguments[1], names, signatures, layouts, errors);
                 if matches!(&list_type, Some(Type::Bytes)) {
                     if let Some(Type::Function(parameters, result)) = callback_type {
-                        if parameters != vec![Type::I32] || *result != Type::Bool { errors.push(Diagnostic { message: "find on bytes expects an i32 -> bool predicate".into(), span: None }); }
+                        if parameters != vec![Type::I32] || *result != Type::Bool {
+                            errors.push(Diagnostic {
+                                message: "find on bytes expects an i32 -> bool predicate".into(),
+                                span: None,
+                            });
+                        }
                         return Some(Type::I32);
                     }
-                    errors.push(Diagnostic { message: "find on bytes expects an i32 -> bool predicate".into(), span: None });
+                    errors.push(Diagnostic {
+                        message: "find on bytes expects an i32 -> bool predicate".into(),
+                        span: None,
+                    });
                     return Some(Type::I32);
                 }
-                if let (Some(Type::List(element)), Some(Type::Function(parameters, result))) = (list_type, callback_type) {
-                    if parameters != vec![*element.clone()] || *result != Type::Bool || (!scalar_collection_supported(&element, layouts) && !map_collection_supported(&element, layouts) && *element != Type::String) { errors.push(Diagnostic { message: "find supports i32, i64, string, and struct or enum elements with at most eight managed lanes".into(), span: None }); }
+                if let (Some(Type::List(element)), Some(Type::Function(parameters, result))) =
+                    (list_type, callback_type)
+                {
+                    if parameters != vec![*element.clone()]
+                        || *result != Type::Bool
+                        || (!scalar_collection_supported(&element, layouts)
+                            && !map_collection_supported(&element, layouts)
+                            && *element != Type::String)
+                    {
+                        errors.push(Diagnostic { message: "find supports i32, i64, string, and struct or enum elements with at most eight managed lanes".into(), span: None });
+                    }
                     return Some(Type::I32);
                 }
-                errors.push(Diagnostic { message: "find expects a typed list and predicate".into(), span: None }); return None;
+                errors.push(Diagnostic {
+                    message: "find expects a typed list and predicate".into(),
+                    span: None,
+                });
+                return None;
             }
             if name == "reduce" {
-                if arguments.len() != 3 { errors.push(Diagnostic { message: "reduce expects a list, initial value, and callback".into(), span: None }); return None; }
+                if arguments.len() != 3 {
+                    errors.push(Diagnostic {
+                        message: "reduce expects a list, initial value, and callback".into(),
+                        span: None,
+                    });
+                    return None;
+                }
                 let list_type = expr(&arguments[0], names, signatures, layouts, errors);
                 let initial_type = expr(&arguments[1], names, signatures, layouts, errors);
                 let callback_type = expr(&arguments[2], names, signatures, layouts, errors);
-                if let (Some(Type::List(element)), Some(initial), Some(Type::Function(parameters, result))) = (list_type, initial_type, callback_type) {
-                    if !matches!(initial, Type::I32 | Type::I64) || *element != initial || parameters != vec![initial.clone(), initial.clone()] || *result != initial { errors.push(Diagnostic { message: "reduce currently supports matching i32 or i64 values and accumulator callbacks".into(), span: None }); }
+                if let (
+                    Some(Type::List(element)),
+                    Some(initial),
+                    Some(Type::Function(parameters, result)),
+                ) = (list_type, initial_type, callback_type)
+                {
+                    if !matches!(initial, Type::I32 | Type::I64)
+                        || *element != initial
+                        || parameters != vec![initial.clone(), initial.clone()]
+                        || *result != initial
+                    {
+                        errors.push(Diagnostic { message: "reduce currently supports matching i32 or i64 values and accumulator callbacks".into(), span: None });
+                    }
                     return Some(initial);
                 }
-                errors.push(Diagnostic { message: "reduce expects a typed list, accumulator, and callback".into(), span: None }); return None;
+                errors.push(Diagnostic {
+                    message: "reduce expects a typed list, accumulator, and callback".into(),
+                    span: None,
+                });
+                return None;
             }
             // A program function of the same name, such as std::fs append,
             // takes precedence over the intrinsic, as it does in codegen.
@@ -3236,12 +2990,27 @@ fn expr(
                     let map_type = expr(&arguments[0], names, signatures, layouts, errors);
                     let key_type = expr(&arguments[1], names, signatures, layouts, errors);
                     if let Some(Type::List(element)) = map_type.clone() {
-                        if key_type != Some(*element.clone()) { errors.push(Diagnostic { message: "contains value must match the list element type".into(), span: None }); }
-                        if !scalar_collection_supported(&element, layouts) && !map_collection_supported(&element, layouts) && *element != Type::String { errors.push(Diagnostic { message: "contains supports scalar lists and struct or enum elements with at most eight managed lanes".into(), span: None }); }
+                        if key_type != Some(*element.clone()) {
+                            errors.push(Diagnostic {
+                                message: "contains value must match the list element type".into(),
+                                span: None,
+                            });
+                        }
+                        if !scalar_collection_supported(&element, layouts)
+                            && !map_collection_supported(&element, layouts)
+                            && *element != Type::String
+                        {
+                            errors.push(Diagnostic { message: "contains supports scalar lists and struct or enum elements with at most eight managed lanes".into(), span: None });
+                        }
                         return Some(Type::Bool);
                     }
                     if matches!(&map_type, Some(Type::Bytes)) {
-                        if key_type != Some(Type::I32) { errors.push(Diagnostic { message: "contains on bytes expects an i32 value".into(), span: None }); }
+                        if key_type != Some(Type::I32) {
+                            errors.push(Diagnostic {
+                                message: "contains on bytes expects an i32 value".into(),
+                                span: None,
+                            });
+                        }
                         return Some(Type::Bool);
                     }
                     if !matches!(map_type, Some(Type::Map(_, _))) {

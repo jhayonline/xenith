@@ -4,18 +4,10 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-# Diagnostics
-strsim = "0.11.1"
-colored = "2.1"
-
-# REPL
-rustyline = "14.0"
-dirs = "6.0.0"
 
 # Language server (xenith-lsp binary only)
 tokio = { version = "1.52.2", features = ["full"] }
 tower-lsp = "0.20.0"
-dashmap = "6.1.0"
 cranelift-codegen = "0.116"
 cranelift-frontend = "0.116"
 cranelift-module = "0.116"
@@ -35,7 +27,3 @@ panic = "abort"
 [[bin]]
 name = "xenith"
 path = "src/main.rs"
-
-[[bin]]
-name = "xenith-legacy"
-path = "src/bin/xenith-legacy.rs"

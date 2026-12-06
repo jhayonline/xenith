@@ -338,7 +338,9 @@ fn native_runtime_releases_managed_map_values() {
     let directory = tempfile::tempdir().unwrap();
     let runtime = xenith::native::runtime::write_source(directory.path()).unwrap();
     let harness = directory.path().join("harness.c");
-    fs::write(&harness, r#"#include <stdint.h>
+    fs::write(
+        &harness,
+        r#"#include <stdint.h>
         void *xenith_rc_alloc(int64_t); void xenith_retain(void *); void xenith_release(void *);
         void *xenith_map_new(int64_t, int64_t);
         void xenith_map_put(void *, int64_t, const unsigned char *, int64_t, const void *);
@@ -350,11 +352,20 @@ fn native_runtime_releases_managed_map_values() {
             xenith_map_set_managed_descriptor(map, 1, offsets, kinds);
             if (xenith_rc_live() != 2) return 1; xenith_release(map);
             return xenith_rc_live() == 1 ? 0 : 2; }
-        "#).unwrap();
+        "#,
+    )
+    .unwrap();
     let executable = directory.path().join("harness");
-    let status = Command::new("cc").args([runtime.as_os_str(), harness.as_os_str(), "-o".as_ref(), executable.as_os_str()])
+    let status = Command::new("cc")
+        .args([
+            runtime.as_os_str(),
+            harness.as_os_str(),
+            "-o".as_ref(),
+            executable.as_os_str(),
+        ])
         .args(xenith::native::runtime::host_link_args())
-        .status().unwrap();
+        .status()
+        .unwrap();
     assert!(status.success());
     assert!(Command::new(executable).status().unwrap().success());
 }
@@ -380,9 +391,16 @@ fn native_runtime_map_assignment_releases_old_and_retains_new_value() {
             return xenith_rc_live() == 0 ? 0 : 2; }
         "#).unwrap();
     let executable = directory.path().join("harness");
-    let status = Command::new("cc").args([runtime.as_os_str(), harness.as_os_str(), "-o".as_ref(), executable.as_os_str()])
+    let status = Command::new("cc")
+        .args([
+            runtime.as_os_str(),
+            harness.as_os_str(),
+            "-o".as_ref(),
+            executable.as_os_str(),
+        ])
         .args(xenith::native::runtime::host_link_args())
-        .status().unwrap();
+        .status()
+        .unwrap();
     assert!(status.success());
     assert!(Command::new(executable).status().unwrap().success());
 }
@@ -392,7 +410,9 @@ fn native_runtime_tcp_bind_reports_invalid_configuration_recoverably() {
     let directory = tempfile::tempdir().unwrap();
     let runtime = xenith::native::runtime::write_source(directory.path()).unwrap();
     let harness = directory.path().join("harness.c");
-    fs::write(&harness, r#"#include <stdint.h>
+    fs::write(
+        &harness,
+        r#"#include <stdint.h>
         int64_t xenith_tcp_bind(const unsigned char *, int64_t, int64_t);
         int8_t xenith_error_pending(void); int64_t xenith_error_code_len(void);
         const unsigned char *xenith_error_code(void); void xenith_error_clear(void);
@@ -400,11 +420,20 @@ fn native_runtime_tcp_bind_reports_invalid_configuration_recoverably() {
             xenith_tcp_bind(address, 14, 128);
             if (!xenith_error_pending() || xenith_error_code_len() != 6) return 1;
             xenith_error_clear(); return 0; }
-        "#).unwrap();
+        "#,
+    )
+    .unwrap();
     let executable = directory.path().join("harness");
-    let status = Command::new("cc").args([runtime.as_os_str(), harness.as_os_str(), "-o".as_ref(), executable.as_os_str()])
+    let status = Command::new("cc")
+        .args([
+            runtime.as_os_str(),
+            harness.as_os_str(),
+            "-o".as_ref(),
+            executable.as_os_str(),
+        ])
         .args(xenith::native::runtime::host_link_args())
-        .status().unwrap();
+        .status()
+        .unwrap();
     assert!(status.success());
     assert!(Command::new(executable).status().unwrap().success());
 }
@@ -414,7 +443,9 @@ fn native_runtime_append_retains_managed_elements() {
     let directory = tempfile::tempdir().unwrap();
     let runtime = xenith::native::runtime::write_source(directory.path()).unwrap();
     let harness = directory.path().join("harness.c");
-    fs::write(&harness, r#"#include <stdint.h>
+    fs::write(
+        &harness,
+        r#"#include <stdint.h>
         void *xenith_rc_alloc(int64_t); void xenith_retain(void *); void xenith_release(void *);
         void *xenith_list_new(int64_t, int64_t); void *xenith_list_at(void *, int64_t);
         void xenith_list_set_managed_descriptor(void *, int64_t, const int64_t *, const int64_t *);
@@ -427,11 +458,20 @@ fn native_runtime_append_retains_managed_elements() {
             if (xenith_rc_live() != 4) return 1; xenith_release(list); xenith_release(new_value);
             if (xenith_rc_live() != 3) return 2; xenith_release(grown);
             return xenith_rc_live() == 0 ? 0 : 3; }
-        "#).unwrap();
+        "#,
+    )
+    .unwrap();
     let executable = directory.path().join("harness");
-    let status = Command::new("cc").args([runtime.as_os_str(), harness.as_os_str(), "-o".as_ref(), executable.as_os_str()])
+    let status = Command::new("cc")
+        .args([
+            runtime.as_os_str(),
+            harness.as_os_str(),
+            "-o".as_ref(),
+            executable.as_os_str(),
+        ])
         .args(xenith::native::runtime::host_link_args())
-        .status().unwrap();
+        .status()
+        .unwrap();
     assert!(status.success());
     assert!(Command::new(executable).status().unwrap().success());
 }
@@ -496,9 +536,11 @@ function main() -> i32 {
     emit_object(&typed, &object).unwrap();
     link_host(&object, &executable).unwrap();
     let bytes = fs::read(object).unwrap();
-    assert!(bytes
-        .windows(b"xenith_release".len())
-        .any(|window| window == b"xenith_release"));
+    assert!(
+        bytes
+            .windows(b"xenith_release".len())
+            .any(|window| window == b"xenith_release")
+    );
     assert_eq!(Command::new(executable).status().unwrap().code(), Some(0));
 }
 
@@ -561,9 +603,11 @@ function main() -> i32 {
     let object = directory.path().join("main.o");
     emit_object(&typed, &object).unwrap();
     let bytes = fs::read(object).unwrap();
-    assert!(bytes
-        .windows(b"xenith_release".len())
-        .any(|window| window == b"xenith_release"));
+    assert!(
+        bytes
+            .windows(b"xenith_release".len())
+            .any(|window| window == b"xenith_release")
+    );
 }
 
 #[test]
@@ -584,9 +628,11 @@ function main() -> i32 {
     let object = directory.path().join("main.o");
     emit_object(&typed, &object).unwrap();
     let bytes = fs::read(object).unwrap();
-    assert!(bytes
-        .windows(b"xenith_release".len())
-        .any(|window| window == b"xenith_release"));
+    assert!(
+        bytes
+            .windows(b"xenith_release".len())
+            .any(|window| window == b"xenith_release")
+    );
 }
 
 #[test]
@@ -608,9 +654,11 @@ function main() -> i32 {
     let object = directory.path().join("main.o");
     emit_object(&typed, &object).unwrap();
     let bytes = fs::read(object).unwrap();
-    assert!(bytes
-        .windows(b"xenith_release".len())
-        .any(|window| window == b"xenith_release"));
+    assert!(
+        bytes
+            .windows(b"xenith_release".len())
+            .any(|window| window == b"xenith_release")
+    );
 }
 
 #[test]
@@ -722,7 +770,9 @@ fn native_filesystem_append_and_byte_io_round_trip() {
     let path = directory.path().join("payload.bin");
     let source = format!(
         "fn main() -> i32 {{ let first = fs_write_bytes(\"{}\", bytes(\"ab\")) let second = fs_append_bytes(\"{}\", bytes(\"cd\")) let result = fs_read_bytes(\"{}\") if (len(first) == 0 && len(second) == 0 && len(result[1]) == 0 && len(result[0]) == 4 && result[0][0] == 97 && result[0][3] == 100) {{ return 42 }} else {{ return 1 }} }}",
-        path.display(), path.display(), path.display()
+        path.display(),
+        path.display(),
+        path.display()
     );
     let program = parse(Path::new("main.xen"), &source).unwrap();
     let typed = check(&program).unwrap();
@@ -739,7 +789,9 @@ fn native_filesystem_append_text_round_trip() {
     let path = directory.path().join("message.txt");
     let source = format!(
         "fn main() -> i32 {{ let first = fs_write(\"{}\", \"hello\") let second = fs_append(\"{}\", \" world\") let result = fs_read(\"{}\") if (len(first) == 0 && len(second) == 0 && len(result[1]) == 0 && result[0] == \"hello world\") {{ return 42 }} else {{ return 1 }} }}",
-        path.display(), path.display(), path.display()
+        path.display(),
+        path.display(),
+        path.display()
     );
     let program = parse(Path::new("main.xen"), &source).unwrap();
     let typed = check(&program).unwrap();
@@ -756,7 +808,12 @@ fn native_filesystem_metadata_and_remove_work() {
     let path = directory.path().join("metadata.txt");
     let source = format!(
         "fn main() -> i32 {{ let write_error = fs_write(\"{}\", \"hello\") let size = fs_size(\"{}\") let file = fs_is_file(\"{}\") let exists = fs_exists(\"{}\") let remove_error = fs_remove(\"{}\") let gone = fs_exists(\"{}\") if (len(write_error) == 0 && size[0] == 5i64 && len(size[1]) == 0 && file && exists && len(remove_error) == 0 && !gone) {{ return 42 }} else {{ return 1 }} }}",
-        path.display(), path.display(), path.display(), path.display(), path.display(), path.display()
+        path.display(),
+        path.display(),
+        path.display(),
+        path.display(),
+        path.display(),
+        path.display()
     );
     let program = parse(Path::new("main.xen"), &source).unwrap();
     let typed = check(&program).unwrap();
@@ -795,7 +852,11 @@ fn native_filesystem_directory_operations_work() {
     let file = child.join("entry.txt");
     let source = format!(
         "fn main() -> i32 {{ let made = fs_create_dir(\"{}\") let wrote = fs_write(\"{}\", \"x\") let listed = fs_list(\"{}\") let removed = fs_remove(\"{}\") let removed_dir = fs_remove_dir(\"{}\") if (len(made) == 0 && len(wrote) == 0 && len(listed[1]) == 0 && len(listed[0]) == 1 && listed[0][0] == \"entry.txt\" && len(removed) == 0 && len(removed_dir) == 0) {{ return 42 }} else {{ return 1 }} }}",
-        child.display(), file.display(), child.display(), file.display(), child.display()
+        child.display(),
+        file.display(),
+        child.display(),
+        file.display(),
+        child.display()
     );
     let program = parse(Path::new("main.xen"), &source).unwrap();
     let typed = check(&program).unwrap();
@@ -1114,8 +1175,14 @@ fn an_uncaught_error_from_a_called_function_ends_the_program_at_once() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_ne!(output.status.code(), Some(0));
-    assert!(stdout.is_empty(), "statements ran after the error: {stdout}");
-    assert!(stderr.contains("XEN300") && stderr.contains("lookup"), "{stderr}");
+    assert!(
+        stdout.is_empty(),
+        "statements ran after the error: {stdout}"
+    );
+    assert!(
+        stderr.contains("XEN300") && stderr.contains("lookup"),
+        "{stderr}"
+    );
 }
 
 #[test]
@@ -1150,5 +1217,8 @@ fn a_catch_can_read_the_error_message() {
     link_host(&object, &executable).unwrap();
     let output = Command::new(executable).output().unwrap();
     assert_eq!(output.status.code(), Some(0));
-    assert_eq!(String::from_utf8_lossy(&output.stdout), "disk is full\nsecond failure\n");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "disk is full\nsecond failure\n"
+    );
 }

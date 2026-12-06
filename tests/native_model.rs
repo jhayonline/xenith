@@ -16,7 +16,8 @@ fn compile(source: &str, directory: &tempfile::TempDir) -> std::path::PathBuf {
 #[test]
 fn std_db_model_find_hydrates_an_ordinary_struct() {
     let directory = tempfile::tempdir().unwrap();
-    let executable = compile(r#"
+    let executable = compile(
+        r#"
 grab { open, store, execute, close } from "std::db"
 struct User { id: i64, name: string, age: i64 }
 function main() -> i32 {
@@ -28,14 +29,17 @@ function main() -> i32 {
     if (user.id == 1i64 && user.name == "Ada" && user.age == 36i64) { return 0 }
     return 1
 }
-"#, &directory);
+"#,
+        &directory,
+    );
     assert_eq!(Command::new(executable).status().unwrap().code(), Some(0));
 }
 
 #[test]
 fn std_db_model_find_hydrates_bytes_fields() {
     let directory = tempfile::tempdir().unwrap();
-    let executable = compile(r#"
+    let executable = compile(
+        r#"
 grab { open, store, execute, close } from "std::db"
 struct Asset { id: i64, payload: bytes }
 function main() -> i32 {
@@ -48,14 +52,17 @@ function main() -> i32 {
     if (len(found.payload) != 3) { return 20 }
     return 0
 }
-"#, &directory);
+"#,
+        &directory,
+    );
     assert_eq!(Command::new(executable).status().unwrap().code(), Some(0));
 }
 
 #[test]
 fn std_db_model_all_and_filter_hydrate_struct_lists() {
     let directory = tempfile::tempdir().unwrap();
-    let executable = compile(r#"
+    let executable = compile(
+        r#"
 grab { open, store, execute, close } from "std::db"
 struct User { id: i64, name: string, age: i64 }
 function main() -> i32 {
@@ -70,14 +77,17 @@ function main() -> i32 {
     if (all[0].id != 1i64) { return 25 }
     return 0
 }
-"#, &directory);
+"#,
+        &directory,
+    );
     assert_eq!(Command::new(executable).status().unwrap().code(), Some(0));
 }
 
 #[test]
 fn std_db_model_related_hydrates_struct_lists() {
     let directory = tempfile::tempdir().unwrap();
-    let executable = compile(r#"
+    let executable = compile(
+        r#"
 grab { open, store, execute, close } from "std::db"
 struct Post { id: i64, user_id: i64, title: string }
 function main() -> i32 {
@@ -89,14 +99,17 @@ function main() -> i32 {
     if (len(mine) != 1) { return 10 }
     return 0
 }
-"#, &directory);
+"#,
+        &directory,
+    );
     assert_eq!(Command::new(executable).status().unwrap().code(), Some(0));
 }
 
 #[test]
 fn std_db_typed_model_helpers_validate_and_map_rows() {
     let directory = tempfile::tempdir().unwrap();
-    let executable = compile(r#"
+    let executable = compile(
+        r#"
 grab { open, store, schema, field, migrate, insert_model, find_model, update_model, close, schema_close } from "std::db"
 function main() -> i32 {
     let database: i64 = open(":memory:")
@@ -114,7 +127,9 @@ function main() -> i32 {
     if (len(update_error) == 0 && row["name"] == "Ada" && row["age"] == "36") { return 0 }
     return 1
 }
-"#, &directory);
+"#,
+        &directory,
+    );
     assert_eq!(Command::new(executable).status().unwrap().code(), Some(0));
 }
 
@@ -124,7 +139,8 @@ fn std_db_model_hydration_fills_every_field() {
     // read them one byte apart, so only the first field was decoded. The rest
     // came back zeroed, or raised when stray stack bytes looked like a kind.
     let directory = tempfile::tempdir().unwrap();
-    let executable = compile(r#"
+    let executable = compile(
+        r#"
 grab { open, store, execute, close } from "std::db"
 struct Post { id: i64, user_id: i64, title: string, score: i32, published: bool }
 function main() -> i32 {
@@ -142,6 +158,8 @@ function main() -> i32 {
     if (post.published) { } else { return 15 }
     return 0
 }
-"#, &directory);
+"#,
+        &directory,
+    );
     assert_eq!(Command::new(executable).status().unwrap().code(), Some(0));
 }

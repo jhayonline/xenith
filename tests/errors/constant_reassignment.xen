@@ -1,2 +1,0 @@
-const let C: int = 1
-C = 2

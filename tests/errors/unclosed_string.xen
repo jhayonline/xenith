@@ -1,2 +1,0 @@
-# A string that is never closed.
-let greeting: string = "hello

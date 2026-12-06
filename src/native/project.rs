@@ -1,6 +1,6 @@
 use super::{
-    syntax::{self, Diagnostic, Program},
     NativeError,
+    syntax::{self, Diagnostic, Program},
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -55,7 +55,10 @@ fn load_module(
         return Ok(program.clone());
     }
     if !visiting.insert(path.clone()) {
-        let mut chain: Vec<String> = stack.iter().map(|item| item.display().to_string()).collect();
+        let mut chain: Vec<String> = stack
+            .iter()
+            .map(|item| item.display().to_string())
+            .collect();
         chain.push(path.display().to_string());
         return Err(NativeError::diagnostics(
             path,
@@ -71,7 +74,9 @@ fn load_module(
         let path_name = path.to_string_lossy();
         let name = path_name.trim_start_matches("std::");
         standard_native_source(name)
-            .ok_or_else(|| NativeError::NotImplemented(format!("unknown standard module `{name}`")))?
+            .ok_or_else(|| {
+                NativeError::NotImplemented(format!("unknown standard module `{name}`"))
+            })?
             .to_string()
     } else {
         fs::read_to_string(&path).map_err(NativeError::io)?
@@ -102,15 +107,7 @@ fn load_module(
                 }],
             ));
         }
-        let dependency = load_module(
-            &imported_path,
-            false,
-            visiting,
-            loaded,
-            cache,
-            stack,
-            paths,
-        )?;
+        let dependency = load_module(&imported_path, false, visiting, loaded, cache, stack, paths)?;
         if let Some(namespace) = &import.namespace {
             if !imported_namespaces.insert(namespace.clone()) {
                 return Err(NativeError::diagnostics(
@@ -189,7 +186,7 @@ fn load_module(
                             ),
                             span: None,
                         }],
-                    ))
+                    ));
                 }
             }
         }
@@ -294,7 +291,6 @@ fn standard_native_source(name: &str) -> Option<&'static str> {
              export function schema_close(schema: i64) -> null { return db_schema_close(schema) }\n\
              export function execute(handle: i64, sql: string) -> string { return db_exec(handle, sql) }\n\
              export function error_detail(error: string) -> tuple<string, string> { return db_error_detail(error) }\n\
-             export function error_status(error: string) -> i32 { return db_error_status(error) }\n\
              export function store(handle: i64, table: string) -> i64 { return db_store(handle, table) }\n\
              export function find(store: i64, id: i64) -> tuple<string, string> { return db_find(store, id) }\n\
              export function find_map(store: i64, id: i64) -> map<string, string> { return db_find_map(store, id) }\n\
@@ -326,112 +322,13 @@ fn standard_native_source(name: &str) -> Option<&'static str> {
              export function rollback(handle: i64) -> string { return db_rollback(handle) }\n\
              export function close(handle: i64) -> null { return db_close(handle) }",
         ),
-        "http" => Some(
-            "export function request(address: string, method: string, path: string, body: string, timeout_ms: i64) -> tuple<i64, string, string> { return http_client_request(address, method, path, body, timeout_ms) }\n\
-             export function client_pool(max_connections: i64, timeout_ms: i64) -> i64 { return http_client_pool_new(max_connections, timeout_ms) }\n\
-             export function pool_request(pool: i64, address: string, method: string, path: string, body: string) -> tuple<i64, string, string> { return http_client_pool_request(pool, address, method, path, body) }\n\
-             export function pool_close(pool: i64) -> null { return http_client_pool_close(pool) }\n\
-             export function secure_client_pool(max_connections: i64, timeout_ms: i64) -> i64 { return https_client_pool_new(max_connections, timeout_ms) }\n\
-             export function secure_pool_request(pool: i64, address: string, method: string, path: string, body: string) -> tuple<i64, string, string> { return https_client_pool_request(pool, address, method, path, body) }\n\
-             export function secure_pool_close(pool: i64) -> null { return https_client_pool_close(pool) }\n\
-             export function stream_open(address: string, method: string, path: string, body: string, timeout_ms: i64) -> i64 { return http_stream_open(address, method, path, body, timeout_ms) }\n\
-             export function stream_read(stream: i64, maximum: i64) -> tuple<bytes, string, bool> { return http_stream_read(stream, maximum) }\n\
-             export function stream_close(stream: i64) -> null { return http_stream_close(stream) }\n\
-             export function stream_status(stream: i64) -> i64 { return http_stream_status(stream) }\n\
-             export function stream_header(stream: i64, name: string) -> string { return http_stream_header(stream, name) }\n\
-             export function stream_trailer(stream: i64, name: string) -> string { return http_stream_trailer(stream, name) }\n\
-             export function stream_cancel(stream: i64) -> null { return http_stream_cancel(stream) }\n\
-             export function secure_request(address: string, method: string, path: string, body: string, timeout_ms: i64) -> tuple<i64, string, string> { return https_client_request(address, method, path, body, timeout_ms) }\n\
-             export function secure_stream_open(address: string, method: string, path: string, body: string, timeout_ms: i64) -> i64 { return https_stream_open(address, method, path, body, timeout_ms) }\n\
-             export function secure_stream_read(stream: i64, maximum: i64) -> tuple<bytes, string, bool> { return https_stream_read(stream, maximum) }\n\
-             export function secure_stream_close(stream: i64) -> null { return https_stream_close(stream) }\n\
-             export function bind(address: string) -> i64 { return http_bind(address) }\n\
-             export function accept(listener: i64) -> i64 { return http_accept(listener) }\n\
-             export function read(connection: i64) -> tuple<string, string> { return http_read(connection) }\n\
-             export function write(connection: i64, status: i32, body: string) -> string { return http_write(connection, status, body) }\n\
-             export function close(connection: i64) -> null { return http_close(connection) }\n\
-             export function router() -> i64 { return http_router_new() }\n\
-             export function get(router: i64, pattern: string, handler: fn(string, string, string) -> tuple<i32, string>) -> string { return http_router_get(router, pattern, handler) }\n\
-             export function post(router: i64, pattern: string, handler: fn(string, string, string) -> tuple<i32, string>) -> string { return http_router_post(router, pattern, handler) }\n\
-             export function use(router: i64, middleware: fn(string, string, string) -> tuple<i32, string>) -> string { return http_router_use(router, middleware) }\n\
-             export function get_request(router: i64, pattern: string, handler: fn(i64) -> tuple<i32, string>) -> string { return http_router_get_request(router, pattern, handler) }\n\
-             export function post_request(router: i64, pattern: string, handler: fn(i64) -> tuple<i32, string>) -> string { return http_router_post_request(router, pattern, handler) }\n\
-             export function get_response(router: i64, pattern: string, handler: fn(i64) -> i64) -> string { return http_router_get_response(router, pattern, handler) }\n\
-             export function post_response(router: i64, pattern: string, handler: fn(i64) -> i64) -> string { return http_router_post_response(router, pattern, handler) }\n\
-             export function use_request(router: i64, middleware: fn(i64) -> i64) -> string { return http_router_use_request(router, middleware) }\n\
-             export function use_validation(router: i64, mode: string, pattern: string, schema: map<string, i64>) -> string { return http_router_use_validation(router, mode, pattern, schema) }\n\
-             export function use_session(router: i64, database: i64, secret: string) -> string { return http_router_use_session(router, database, secret) }\n\
-             export function use_role(router: i64, database: i64, secret: string, role: string) -> string { return http_router_use_role(router, database, secret, role) }\n\
-             export function use_csrf(router: i64, database: i64, secret: string) -> string { return http_router_use_csrf(router, database, secret) }\n\
-             export function dispatch(router: i64, method: string, path: string, body: string) -> tuple<i32, string> { return http_router_dispatch(router, method, path, body) }\n\
-             export function dispatch_request(router: i64, request: string) -> tuple<i32, string> { return http_router_dispatch_request(router, request) }\n\
-             export function dispatch_request_pool(router: i64, pool: i64, request: string) -> tuple<i32, string> { return http_router_dispatch_request_pool(router, pool, request) }\n\
-             export function dispatch_response(router: i64, request: string) -> i64 { return http_router_dispatch_response(router, request) }\n\
-             export function request_db() -> i64 { return http_request_db() }\n\
-             export function request_begin() -> string { return http_request_begin() }\n\
-             export function request_commit() -> string { return http_request_commit() }\n\
-             export function request_rollback() -> string { return http_request_rollback() }\n\
-             export function request_method(request: i64) -> string { return http_request_method(request) }\n\
-             export function request_path(request: i64) -> string { return http_request_path(request) }\n\
-             export function request_body(request: i64) -> string { return http_request_body(request) }\n\
-             export function request_header(request: i64, name: string) -> string { return http_request_header(request, name) }\n\
-             export function request_cookie(request: i64, name: string) -> string { return http_request_cookie(request, name) }\n\
-             export function request_query(request: i64, key: string) -> string { return http_request_query(request, key) }\n\
-             export function request_param(request: i64, pattern: string, name: string) -> string { return http_request_param(request, pattern, name) }\n\
-             export function require_header(request: i64, name: string) -> tuple<string, string> { return http_require_header(request, name) }\n\
-             export function require_query(request: i64, key: string) -> tuple<string, string> { return http_require_query(request, key) }\n\
-             export function require_param(request: i64, pattern: string, name: string) -> tuple<string, string> { return http_require_param(request, pattern, name) }\n\
-             export function json_validate_schema(body: string, schema: map<string, string>) -> string { return http_json_validate_schema(body, schema) }\n\
-             export function validate(input: map<string, string>, schema: map<string, i64>) -> map<string, string> { return http_validate(input, schema) }\n\
-             export function validate_json(body: string, schema: map<string, i64>) -> map<string, string> { return http_validate_json(body, schema) }\n\
-             export function validate_query(request: i64, schema: map<string, i64>) -> map<string, string> { return http_validate_query(request, schema) }\n\
-             export function validate_params(request: i64, pattern: string, schema: map<string, i64>) -> map<string, string> { return http_validate_params(request, pattern, schema) }\n\
-             export function validate_form(request: i64, schema: map<string, i64>) -> map<string, string> { return http_validate_form(request, schema) }\n\
-             export function validate_form_body(body: string, schema: map<string, i64>) -> map<string, string> { return http_validate_form_body(body, schema) }\n\
-             export function validate_status(errors: map<string, string>) -> i32 { return http_validate_status(errors) }\n\
-             export function validation_error(errors: map<string, string>, field: string) -> tuple<string, string> { return http_validation_error(errors, field) }\n\
-             export function error_response(code: string, message: string, status: i32, field: string) -> i64 { return http_error_response(code, message, status, field) }\n\
-             export function validation_response(errors: map<string, string>) -> i64 { return http_validation_response(errors) }\n\
-             export function required() -> i64 { return 1i64 }\n\
-             export function optional() -> i64 { return 2i64 }\n\
-             export function string() -> i64 { return 4i64 }\n\
-             export function i64() -> i64 { return 8i64 }\n\
-             export function email() -> i64 { return 16i64 }\n\
-             export function min(value: i64) -> i64 { return value }\n\
-             export function max(value: i64) -> i64 { return value }\n\
-             export function rules(first: i64) -> i64 { return first }\n\
-             export function response_new(status: i32, body: string) -> i64 { return http_response_new(status, body) }\n\
-             export function response_header(response: i64, name: string, value: string) -> string { return http_response_header(response, name, value) }\n\
-             export function response_cookie(response: i64, name: string, value: string, max_age: i64, secure: bool, http_only: bool) -> string { return http_response_cookie(response, name, value, max_age, secure, http_only) }\n\
-             export function response_status(response: i64) -> i32 { return http_response_status(response) }\n\
-             export function response_body(response: i64) -> string { return http_response_body(response) }\n\
-             export function response_header_value(response: i64, name: string) -> string { return http_response_header_value(response, name) }\n\
-             export function response_close(response: i64) -> null { return http_response_close(response) }\n\
-             export function router_close(router: i64) -> null { return http_router_close(router) }\n\
-             export function serve(router: i64, address: string) -> string { return http_serve(router, address) }\n\
-             export function query(path: string, key: string) -> string { return http_query(path, key) }\n\
-             export function json(status: i32, body: string) -> tuple<i32, string> { return http_json(status, body) }\n\
-             export function json_body(request: string) -> tuple<string, string> { return http_json_body(request) }\n\
-             export function json_validate(body: string) -> string { return http_json_validate(body) }\n\
-             export function json_escape(value: string) -> string { return http_json_escape(value) }\n\
-             export function json_object(body: string) -> tuple<map<string, string>, string> { return http_json_object(body) }\n\
-             export function json_string(value: string) -> tuple<string, string> { return http_json_string(value) }\n\
-             export function json_i64(value: string) -> tuple<i64, string> { return http_json_i64(value) }\n\
-             export function json_bool(value: string) -> tuple<bool, string> { return http_json_bool(value) }\n\
-             export function header(request: string, name: string) -> string { return http_header(request, name) }\n\
-             export function param(path: string, pattern: string, name: string) -> string { return http_param(path, pattern, name) }\n\
-             export function server(address: string) -> i64 { return http_server_bind(address) }\n\
-             export function server_with_config(address: string, max_request_size: i64, read_timeout_ms: i64, write_timeout_ms: i64, backlog: i64) -> i64 { return http_server_bind_config(address, max_request_size, read_timeout_ms, write_timeout_ms, backlog) }\n\
-             export function secure_server(address: string, certificate: string, private_key: string, max_request_size: i64, read_timeout_ms: i64, write_timeout_ms: i64, backlog: i64) -> i64 { return https_server_bind_config(address, certificate, private_key, max_request_size, read_timeout_ms, write_timeout_ms, backlog) }\n\
-             export function shutdown(server: i64) -> null { return http_server_shutdown(server) }\n\
-             export function run(server: i64, router: i64) -> string { return http_server_run(server, router) }\n\
-             export function run_with_pool(server: i64, router: i64, pool: i64) -> string { return http_server_run_pool(server, router, pool) }\n\
-             export function run_for(server: i64, router: i64, max_requests: i64) -> string { return http_server_run_for(server, router, max_requests) }\n\
-             export function run_for_with_pool(server: i64, router: i64, pool: i64, max_requests: i64) -> string { return http_server_run_for_pool(server, router, pool, max_requests) }\n\
-             export function run_workers(server: i64, router: i64, workers: i64) -> string { return http_server_run_workers(server, router, workers) }\n\
-             export function run_workers_for(server: i64, router: i64, workers: i64, max_requests: i64) -> string { return http_server_run_workers_for(server, router, workers, max_requests) }\n\
-             export function run_workers_with_pool(server: i64, router: i64, pool: i64, workers: i64) -> string { return http_server_run_workers_pool(server, router, pool, workers) }\n\
-             export function run_workers_for_with_pool(server: i64, router: i64, pool: i64, workers: i64, max_requests: i64) -> string { return http_server_run_workers_for_pool(server, router, pool, workers, max_requests) }",
+        "json" => Some(
+            "export function validate(value: string) -> string { return json_validate(value) }\n\
+             export function escape(value: string) -> string { return json_escape(value) }\n\
+             export function object(value: string) -> tuple<map<string, string>, string> { return json_object(value) }\n\
+             export function string(value: string) -> tuple<string, string> { return json_string(value) }\n\
+             export function i64(value: string) -> tuple<i64, string> { return json_i64(value) }\n\
+             export function bool(value: string) -> tuple<bool, string> { return json_bool(value) }",
         ),
         "net" => Some(
             "export function bind(address: string, backlog: i64) -> i64 { return tcp_bind(address, backlog) }\n\
@@ -443,22 +340,6 @@ fn standard_native_source(name: &str) -> Option<&'static str> {
              export function timeout(connection: i64, read_ms: i64, write_ms: i64) -> string { return tcp_timeout(connection, read_ms, write_ms) }\n\
              export function local_address(listener: i64) -> string { return tcp_local(listener) }\n\
              export function peer_address(connection: i64) -> string { return tcp_peer(connection) }",
-        ),
-        "auth" => Some(
-            "export function hash_password(password: string) -> string { return auth_hash_password(password) }\n\
-             export function verify_password(password: string, encoded: string) -> bool { return auth_verify_password(password, encoded) }\n\
-             export function session_open(database: i64) -> string { return auth_session_open(database) }\n\
-             export function session_create(database: i64, user_id: i64, ttl_seconds: i64) -> string { return auth_session_create(database, user_id, ttl_seconds) }\n\
-             export function session_user(database: i64, token: string) -> i64 { return auth_session_user(database, token) }\n\
-             export function session_revoke(database: i64, token: string) -> string { return auth_session_revoke(database, token) }\n\
-             export function session_cookie_create(database: i64, user_id: i64, ttl_seconds: i64, secret: string) -> string { return auth_session_cookie_create(database, user_id, ttl_seconds, secret) }\n\
-             export function session_cookie_user(database: i64, cookie: string, secret: string) -> i64 { return auth_session_cookie_user(database, cookie, secret) }\n\
-             export function session_request_user(database: i64, request: i64, secret: string) -> i64 { return auth_session_request_user(database, request, secret) }\n\
-             export function role_grant(database: i64, user_id: i64, role: string) -> string { return auth_role_grant(database, user_id, role) }\n\
-             export function role_revoke(database: i64, user_id: i64, role: string) -> string { return auth_role_revoke(database, user_id, role) }\n\
-             export function user_has_role(database: i64, user_id: i64, role: string) -> bool { return auth_user_has_role(database, user_id, role) }\n\
-             export function csrf_token(database: i64, user_id: i64, ttl_seconds: i64) -> string { return auth_csrf_token(database, user_id, ttl_seconds) }\n\
-             export function csrf_verify(database: i64, user_id: i64, token: string) -> bool { return auth_csrf_verify(database, user_id, token) }",
         ),
         _ => None,
     }

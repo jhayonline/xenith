@@ -1,2 +1,0 @@
-grab { a } from "module_support_two_errors"
-echo("{a()}")

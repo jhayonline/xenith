@@ -1,3 +1,0 @@
-grab { parse } from "std::json"
-
-let data: json = parse('{"name": "Alice"')

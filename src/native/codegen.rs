@@ -414,7 +414,10 @@ fn emit(
     let mut bc = FunctionBuilderContext::new();
     {
         let mut b = FunctionBuilder::new(&mut c.func, &mut bc);
-        debug_assert!(!inside_try(), "a try target leaked out of the previous function");
+        debug_assert!(
+            !inside_try(),
+            "a try target leaked out of the previous function"
+        );
         let block = b.create_block();
         b.append_block_params_for_function_params(block);
         b.switch_to_block(block);
@@ -713,7 +716,6 @@ type Values = HashMap<String, (Vec<Value>, Type)>;
 
 #[derive(Clone)]
 struct LoopTarget {
-    header: Block,
     continue_to: Block,
     exit: Block,
     names: Vec<String>,
@@ -757,30 +759,6 @@ fn sync_loop_values(loops: &mut [LoopTarget], values: &Values, shadowed: &HashSe
                 }
             }
         }
-    }
-}
-
-fn emit_return(
-    b: &mut FunctionBuilder,
-    expression: &Expr,
-    values: &Values,
-    ids: &HashMap<String, (FuncId, Type)>,
-    m: &mut ObjectModule,
-    layouts: &HashMap<String, StructLayout>,
-    return_area: Option<Value>,
-) {
-    let (returned, ty) = lower(b, expression, values, ids, m, layouts);
-    let _ = runtime_call(b, m, "xenith_error_abort_if_pending", vec![], vec![], &[]);
-    if let Some(return_area) = return_area {
-        for (value, (_, offset)) in returned
-            .into_iter()
-            .zip(return_layout(&ty, layouts).1.into_iter())
-        {
-            b.ins().store(MemFlags::new(), value, return_area, offset);
-        }
-        b.ins().return_(&[]);
-    } else {
-        b.ins().return_(&returned);
     }
 }
 
@@ -910,19 +888,6 @@ fn emit_release_one_with_layouts(
     }
 }
 
-fn emit_release_one(b: &mut FunctionBuilder, lanes: &[Value], ty: &Type, m: &mut ObjectModule) {
-    if let Some(lane) = managed_lane(ty) {
-        let _ = runtime_call(
-            b,
-            m,
-            "xenith_release",
-            vec![AbiParam::new(m.target_config().pointer_type())],
-            vec![],
-            &[lanes[lane]],
-        );
-    }
-}
-
 fn emit_release_extras_with_layouts(
     b: &mut FunctionBuilder,
     values: &Values,
@@ -934,38 +899,6 @@ fn emit_release_extras_with_layouts(
         if !keep.contains(name) {
             emit_release_one_with_layouts(b, lanes, ty, m, layouts);
         }
-    }
-}
-
-fn emit_release_extras(
-    b: &mut FunctionBuilder,
-    values: &Values,
-    keep: &HashSet<String>,
-    m: &mut ObjectModule,
-) {
-    for (name, (lanes, ty)) in values {
-        if !keep.contains(name) {
-            emit_release_one(b, lanes, ty, m);
-        }
-    }
-}
-
-fn retain_call_argument_with_layouts(
-    b: &mut FunctionBuilder,
-    lowered: &[Value],
-    ty: &Type,
-    m: &mut ObjectModule,
-    layouts: &HashMap<String, StructLayout>,
-) {
-    for lane in managed_lanes(ty, layouts) {
-        let _ = runtime_call(
-            b,
-            m,
-            "xenith_retain",
-            vec![AbiParam::new(m.target_config().pointer_type())],
-            vec![],
-            &[lowered[lane]],
-        );
     }
 }
 
@@ -996,19 +929,6 @@ fn release_temporary_with_layouts(
     layouts: &HashMap<String, StructLayout>,
 ) {
     release_owned_temporary_with_layouts(b, expression, lowered, ty, m, layouts);
-}
-
-fn release_temporary(
-    b: &mut FunctionBuilder,
-    expression: &Expr,
-    lowered: &[Value],
-    ty: &Type,
-    m: &mut ObjectModule,
-) {
-    if matches!(expression, Expr::Name(_)) {
-        return;
-    }
-    release_managed(b, lowered, ty, m);
 }
 
 fn release_owned_temporary_with_layouts(
@@ -1292,13 +1212,17 @@ fn emit_error_check(
     } else if let Some((is_main, return_area, result)) = exit {
         emit_release_values(b, values, m, layouts);
         if is_main {
-            // Prints the error and ends the process. Database errors raised
-            // while an HTTP request is active are exempt, so fall back to a
-            // failing exit status rather than trapping.
+            // Prints the error and ends the process.
             let _ = runtime_call(b, m, "xenith_error_abort_if_pending", vec![], vec![], &[]);
             let status: Vec<Value> = flat(&result, layouts)
                 .into_iter()
-                .map(|ty| if ty == types::F64 || ty == types::F32 { zero_lane(b, ty) } else { b.ins().iconst(ty, 1) })
+                .map(|ty| {
+                    if ty == types::F64 || ty == types::F32 {
+                        zero_lane(b, ty)
+                    } else {
+                        b.ins().iconst(ty, 1)
+                    }
+                })
                 .collect();
             b.ins().return_(&status);
         } else if let Some(area) = return_area {
@@ -1395,7 +1319,10 @@ fn bind_params(block_values: &[Value], names: &[String], values: &mut Values) {
     for name in names {
         let count = values[name].0.len();
         let ty = values[name].1.clone();
-        values.insert(name.clone(), (block_values[offset..offset + count].to_vec(), ty));
+        values.insert(
+            name.clone(),
+            (block_values[offset..offset + count].to_vec(), ty),
+        );
         offset += count;
     }
 }
@@ -1429,7 +1356,11 @@ fn lower_try_catch(
     let merge = b.create_block();
     append_params_for(b, merge, &merge_names, values, layouts);
     let in_scope: HashSet<String> = values.keys().cloned().collect();
-    let keep_at_merge: HashSet<String> = in_scope.iter().cloned().chain(merge_names.iter().cloned()).collect();
+    let keep_at_merge: HashSet<String> = in_scope
+        .iter()
+        .cloned()
+        .chain(merge_names.iter().cloned())
+        .collect();
 
     // The body. lower_branch checks for a pending error after each statement,
     // at every depth, and branches to catch_block when there is one.
@@ -1478,7 +1409,10 @@ fn lower_try_catch(
     // The binding takes ownership of the message; clearing would free it.
     let _ = runtime_call(b, m, "xenith_error_catch", vec![], vec![], &[]);
     let error_lanes = emit_error_lanes(b, m);
-    catch_values.insert(binding.to_string(), (error_lanes, Type::Named("Error".into())));
+    catch_values.insert(
+        binding.to_string(),
+        (error_lanes, Type::Named("Error".into())),
+    );
     let _ = runtime_call(b, m, "xenith_error_forget", vec![], vec![], &[]);
     let mut catch_loops = loops.clone();
     let mut catch_shadows = inherited_shadows.clone();
@@ -1926,7 +1860,6 @@ fn lower_while(
     b.switch_to_block(loop_body);
     b.seal_block(loop_body);
     loops.push(LoopTarget {
-        header,
         continue_to: if step.is_some() { step_block } else { header },
         exit,
         names: names.clone(),
@@ -3149,304 +3082,6 @@ fn lower(
                     return (values, Type::Named(model.to_string()));
                 }
             }
-            if name == "auth_session_open"
-                || name == "auth_session_create"
-                || name == "auth_session_revoke"
-                || name == "auth_session_cookie_create"
-            {
-                let database = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let mut args = vec![database];
-                if name == "auth_session_create" {
-                    args.push(lower(b, &arguments[1], v, ids, m, l).0[0]);
-                    args.push(lower(b, &arguments[2], v, ids, m, l).0[0]);
-                } else if name == "auth_session_revoke" {
-                    args.extend(lower(b, &arguments[1], v, ids, m, l).0);
-                } else if name == "auth_session_cookie_create" {
-                    args.push(lower(b, &arguments[1], v, ids, m, l).0[0]);
-                    args.push(lower(b, &arguments[2], v, ids, m, l).0[0]);
-                    args.extend(lower(b, &arguments[3], v, ids, m, l).0);
-                }
-                let output_ptr = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let output_len = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let error_ptr = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let error_len = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                args.extend([
-                    b.ins().stack_addr(types::I64, output_ptr, 0),
-                    b.ins().stack_addr(types::I64, output_len, 0),
-                    b.ins().stack_addr(types::I64, error_ptr, 0),
-                    b.ins().stack_addr(types::I64, error_len, 0),
-                ]);
-                let runtime_name = if name == "auth_session_open" {
-                    "xenith_auth_session_open"
-                } else if name == "auth_session_create" {
-                    "xenith_auth_session_create"
-                } else if name == "auth_session_revoke" {
-                    "xenith_auth_session_revoke"
-                } else {
-                    "xenith_auth_session_cookie_create"
-                };
-                let _ = runtime_call(
-                    b,
-                    m,
-                    runtime_name,
-                    vec![AbiParam::new(types::I64); args.len()],
-                    vec![],
-                    &args,
-                );
-                return (
-                    vec![
-                        b.ins()
-                            .load(types::I64, MemFlags::new(), args[args.len() - 4], 0),
-                        b.ins()
-                            .load(types::I64, MemFlags::new(), args[args.len() - 3], 0),
-                    ],
-                    Type::String,
-                );
-            }
-            if name == "auth_session_user" {
-                let database = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let token = lower(b, &arguments[1], v, ids, m, l).0;
-                let result = runtime_call(
-                    b,
-                    m,
-                    "xenith_auth_session_user",
-                    vec![AbiParam::new(types::I64); 3],
-                    vec![AbiParam::new(types::I64)],
-                    &[database, token[0], token[1]],
-                )[0];
-                return (vec![result], Type::I64);
-            }
-            if name == "auth_session_cookie_user" || name == "auth_session_request_user" {
-                let database = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let target = lower(b, &arguments[1], v, ids, m, l).0;
-                let secret = lower(b, &arguments[2], v, ids, m, l).0;
-                let runtime_name = if name == "auth_session_cookie_user" {
-                    "xenith_auth_session_cookie_user"
-                } else {
-                    "xenith_auth_session_request_user"
-                };
-                let args = if name == "auth_session_cookie_user" {
-                    vec![database, target[0], target[1], secret[0], secret[1]]
-                } else {
-                    vec![database, target[0], secret[0], secret[1]]
-                };
-                let result = runtime_call(
-                    b,
-                    m,
-                    runtime_name,
-                    vec![AbiParam::new(types::I64); args.len()],
-                    vec![AbiParam::new(types::I64)],
-                    &args,
-                )[0];
-                return (vec![result], Type::I64);
-            }
-            if name == "auth_user_has_role" {
-                let database = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let user = lower(b, &arguments[1], v, ids, m, l).0[0];
-                let role = lower(b, &arguments[2], v, ids, m, l).0;
-                let result = runtime_call(
-                    b,
-                    m,
-                    "xenith_auth_user_has_role",
-                    vec![AbiParam::new(types::I64); 4],
-                    vec![AbiParam::new(types::I8)],
-                    &[database, user, role[0], role[1]],
-                )[0];
-                return (vec![result], Type::Bool);
-            }
-            if name == "auth_role_grant" || name == "auth_role_revoke" {
-                let database = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let user = lower(b, &arguments[1], v, ids, m, l).0[0];
-                let role = lower(b, &arguments[2], v, ids, m, l).0;
-                let output_ptr = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let output_len = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let error_ptr = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let error_len = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let args = [
-                    database,
-                    user,
-                    role[0],
-                    role[1],
-                    b.ins().stack_addr(types::I64, output_ptr, 0),
-                    b.ins().stack_addr(types::I64, output_len, 0),
-                    b.ins().stack_addr(types::I64, error_ptr, 0),
-                    b.ins().stack_addr(types::I64, error_len, 0),
-                ];
-                let runtime_name = if name == "auth_role_grant" {
-                    "xenith_auth_role_grant"
-                } else {
-                    "xenith_auth_role_revoke"
-                };
-                let _ = runtime_call(
-                    b,
-                    m,
-                    runtime_name,
-                    vec![AbiParam::new(types::I64); 8],
-                    vec![],
-                    &args,
-                );
-                return (
-                    vec![
-                        b.ins().load(types::I64, MemFlags::new(), args[4], 0),
-                        b.ins().load(types::I64, MemFlags::new(), args[5], 0),
-                    ],
-                    Type::String,
-                );
-            }
-            if name == "auth_csrf_token" {
-                let database = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let user = lower(b, &arguments[1], v, ids, m, l).0[0];
-                let ttl = lower(b, &arguments[2], v, ids, m, l).0[0];
-                let output_ptr = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let output_len = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let error_ptr = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let error_len = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let args = [
-                    database,
-                    user,
-                    ttl,
-                    b.ins().stack_addr(types::I64, output_ptr, 0),
-                    b.ins().stack_addr(types::I64, output_len, 0),
-                    b.ins().stack_addr(types::I64, error_ptr, 0),
-                    b.ins().stack_addr(types::I64, error_len, 0),
-                ];
-                let _ = runtime_call(
-                    b,
-                    m,
-                    "xenith_auth_csrf_token",
-                    vec![AbiParam::new(types::I64); 7],
-                    vec![],
-                    &args,
-                );
-                return (
-                    vec![
-                        b.ins().load(types::I64, MemFlags::new(), args[3], 0),
-                        b.ins().load(types::I64, MemFlags::new(), args[4], 0),
-                    ],
-                    Type::String,
-                );
-            }
-            if name == "auth_csrf_verify" {
-                let database = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let user = lower(b, &arguments[1], v, ids, m, l).0[0];
-                let token = lower(b, &arguments[2], v, ids, m, l).0;
-                let result = runtime_call(
-                    b,
-                    m,
-                    "xenith_auth_csrf_verify",
-                    vec![AbiParam::new(types::I64); 4],
-                    vec![AbiParam::new(types::I8)],
-                    &[database, user, token[0], token[1]],
-                )[0];
-                return (vec![result], Type::Bool);
-            }
-            if name == "auth_hash_password" {
-                let password = lower(b, &arguments[0], v, ids, m, l).0;
-                let output_ptr = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let output_len = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let error_ptr = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let error_len = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let args = [
-                    password[0],
-                    password[1],
-                    b.ins().stack_addr(types::I64, output_ptr, 0),
-                    b.ins().stack_addr(types::I64, output_len, 0),
-                    b.ins().stack_addr(types::I64, error_ptr, 0),
-                    b.ins().stack_addr(types::I64, error_len, 0),
-                ];
-                let _ = runtime_call(
-                    b,
-                    m,
-                    "xenith_auth_hash_password",
-                    vec![AbiParam::new(types::I64); 6],
-                    vec![],
-                    &args,
-                );
-                return (
-                    vec![
-                        b.ins().load(types::I64, MemFlags::new(), args[2], 0),
-                        b.ins().load(types::I64, MemFlags::new(), args[3], 0),
-                    ],
-                    Type::String,
-                );
-            }
-            if name == "auth_verify_password" {
-                let password = lower(b, &arguments[0], v, ids, m, l).0;
-                let encoded = lower(b, &arguments[1], v, ids, m, l).0;
-                let result = runtime_call(
-                    b,
-                    m,
-                    "xenith_auth_verify_password",
-                    vec![AbiParam::new(types::I64); 4],
-                    vec![AbiParam::new(types::I8)],
-                    &[password[0], password[1], encoded[0], encoded[1]],
-                )[0];
-                return (vec![result], Type::Bool);
-            }
             if name == "fs_read" {
                 let path = lower(b, &arguments[0], v, ids, m, l).0;
                 let data_ptr = b.create_sized_stack_slot(StackSlotData::new(
@@ -4012,164 +3647,6 @@ fn lower(
                 );
                 return (vec![b.ins().iconst(types::I8, 0)], Type::Null);
             }
-            if name == "http_client_pool_new" || name == "https_client_pool_new" {
-                let maximum = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let timeout = lower(b, &arguments[1], v, ids, m, l).0[0];
-                let value = runtime_call(b, m, if name == "https_client_pool_new" { "xenith_https_client_pool_new_v3" } else { "xenith_http_client_pool_new_v2" }, vec![AbiParam::new(types::I64); 2], vec![AbiParam::new(types::I64)], &[maximum, timeout])[0];
-                return (vec![value], Type::I64);
-            }
-            if name == "http_client_pool_request" || name == "https_client_pool_request" {
-                let pool = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let address = lower(b, &arguments[1], v, ids, m, l).0;
-                let method = lower(b, &arguments[2], v, ids, m, l).0;
-                let path = lower(b, &arguments[3], v, ids, m, l).0;
-                let body = lower(b, &arguments[4], v, ids, m, l).0;
-                let status = b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
-                let response_ptr = b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
-                let response_len = b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
-                let error_ptr = b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
-                let error_len = b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
-                let args = [pool, address[0], address[1], method[0], method[1], path[0], path[1], body[0], body[1], b.ins().stack_addr(types::I64, status, 0), b.ins().stack_addr(types::I64, response_ptr, 0), b.ins().stack_addr(types::I64, response_len, 0), b.ins().stack_addr(types::I64, error_ptr, 0), b.ins().stack_addr(types::I64, error_len, 0)];
-                let _ = runtime_call(b, m, if name == "https_client_pool_request" { "xenith_https_client_pool_request_v3" } else { "xenith_http_client_pool_request_v2" }, vec![AbiParam::new(types::I64); 14], vec![], &args);
-                return (vec![b.ins().load(types::I64, MemFlags::new(), args[9], 0), b.ins().load(types::I64, MemFlags::new(), args[10], 0), b.ins().load(types::I64, MemFlags::new(), args[11], 0), b.ins().load(types::I64, MemFlags::new(), args[12], 0), b.ins().load(types::I64, MemFlags::new(), args[13], 0)], Type::Tuple(vec![Type::I64, Type::String, Type::String]));
-            }
-            if name == "http_client_pool_close" || name == "https_client_pool_close" {
-                let pool = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let _ = runtime_call(b, m, if name == "https_client_pool_close" { "xenith_https_client_pool_close_v3" } else { "xenith_http_client_pool_close_v2" }, vec![AbiParam::new(types::I64)], vec![], &[pool]);
-                return (vec![b.ins().iconst(types::I8, 0)], Type::Null);
-            }
-            if name == "http_stream_open" {
-                let _ = runtime_call(b, m, "xenith_http_stream_reset_metadata_v2", vec![], vec![], &[]);
-                let address = lower(b, &arguments[0], v, ids, m, l).0;
-                let method = lower(b, &arguments[1], v, ids, m, l).0;
-                let path = lower(b, &arguments[2], v, ids, m, l).0;
-                let body = lower(b, &arguments[3], v, ids, m, l).0;
-                let timeout = lower(b, &arguments[4], v, ids, m, l).0[0];
-                let args = [address[0], address[1], method[0], method[1], path[0], path[1], body[0], body[1], timeout];
-                let value = runtime_call(b, m, "xenith_http_stream_open_v2", vec![AbiParam::new(types::I64); 9], vec![AbiParam::new(types::I64)], &args)[0];
-                let _ = runtime_call(b, m, "xenith_http_stream_bind_metadata_v2", vec![AbiParam::new(types::I64)], vec![], &[value]);
-                return (vec![value], Type::I64);
-            }
-            if name == "https_stream_open" {
-                let address = lower(b, &arguments[0], v, ids, m, l).0;
-                let method = lower(b, &arguments[1], v, ids, m, l).0;
-                let path = lower(b, &arguments[2], v, ids, m, l).0;
-                let body = lower(b, &arguments[3], v, ids, m, l).0;
-                let timeout = lower(b, &arguments[4], v, ids, m, l).0[0];
-                let args = [address[0], address[1], method[0], method[1], path[0], path[1], body[0], body[1], timeout];
-                let value = runtime_call(b, m, "xenith_https_stream_open_v3", vec![AbiParam::new(types::I64); 9], vec![AbiParam::new(types::I64)], &args)[0];
-                return (vec![value], Type::I64);
-            }
-            if name == "http_stream_close" {
-                let stream = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let _ = runtime_call(b, m, "xenith_http_stream_close_v2", vec![AbiParam::new(types::I64)], vec![], &[stream]);
-                return (vec![b.ins().iconst(types::I8, 0)], Type::Null);
-            }
-            if name == "http_stream_cancel" {
-                let stream = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let _ = runtime_call(b, m, "xenith_http_stream_cancel_v4", vec![AbiParam::new(types::I64)], vec![], &[stream]);
-                return (vec![b.ins().iconst(types::I8, 0)], Type::Null);
-            }
-            if name == "http_stream_status" {
-                let stream = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let value = runtime_call(b, m, "xenith_http_stream_status_v3", vec![AbiParam::new(types::I64)], vec![AbiParam::new(types::I64)], &[stream])[0];
-                return (vec![value], Type::I64);
-            }
-            if name == "http_stream_header" {
-                let stream = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let name_value = lower(b, &arguments[1], v, ids, m, l).0;
-                let output_ptr = b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
-                let output_len = b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
-                let args = [stream, name_value[0], name_value[1], b.ins().stack_addr(types::I64, output_ptr, 0), b.ins().stack_addr(types::I64, output_len, 0)];
-                let _ = runtime_call(b, m, "xenith_http_stream_header_v3", vec![AbiParam::new(types::I64); 5], vec![], &args);
-                return (vec![b.ins().load(types::I64, MemFlags::new(), args[3], 0), b.ins().load(types::I64, MemFlags::new(), args[4], 0)], Type::String);
-            }
-            if name == "http_stream_trailer" {
-                let stream = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let name_value = lower(b, &arguments[1], v, ids, m, l).0;
-                let output_ptr = b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
-                let output_len = b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
-                let args = [stream, name_value[0], name_value[1], b.ins().stack_addr(types::I64, output_ptr, 0), b.ins().stack_addr(types::I64, output_len, 0)];
-                let _ = runtime_call(b, m, "xenith_http_stream_trailer_v4", vec![AbiParam::new(types::I64); 5], vec![], &args);
-                return (vec![b.ins().load(types::I64, MemFlags::new(), args[3], 0), b.ins().load(types::I64, MemFlags::new(), args[4], 0)], Type::String);
-            }
-            if name == "http_stream_read" || name == "https_stream_read" {
-                let stream = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let maximum = lower(b, &arguments[1], v, ids, m, l).0[0];
-                let data = b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
-                let error = b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
-                let error_len = b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
-                let eof = b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
-                let args = [stream, maximum, b.ins().stack_addr(types::I64, data, 0), b.ins().stack_addr(types::I64, error, 0), b.ins().stack_addr(types::I64, error_len, 0), b.ins().stack_addr(types::I64, eof, 0)];
-                let runtime_name = if name == "https_stream_read" { "xenith_https_stream_read_v3" } else { "xenith_http_stream_read_v2" };
-                let _ = runtime_call(b, m, runtime_name, vec![AbiParam::new(types::I64); 6], vec![], &args);
-                return (vec![b.ins().load(types::I64, MemFlags::new(), args[2], 0), b.ins().load(types::I64, MemFlags::new(), args[3], 0), b.ins().load(types::I64, MemFlags::new(), args[4], 0), b.ins().load(types::I8, MemFlags::new(), args[5], 0)], Type::Tuple(vec![Type::Bytes, Type::String, Type::Bool]));
-            }
-            if name == "https_stream_close" {
-                let stream = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let _ = runtime_call(b, m, "xenith_https_stream_close_v3", vec![AbiParam::new(types::I64)], vec![], &[stream]);
-                return (vec![b.ins().iconst(types::I8, 0)], Type::Null);
-            }
-            if name == "http_client_request" || name == "https_client_request" {
-                let address = lower(b, &arguments[0], v, ids, m, l).0;
-                let method = lower(b, &arguments[1], v, ids, m, l).0;
-                let path = lower(b, &arguments[2], v, ids, m, l).0;
-                let body = lower(b, &arguments[3], v, ids, m, l).0;
-                let timeout = lower(b, &arguments[4], v, ids, m, l).0[0];
-                let status = b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
-                let response_ptr = b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
-                let response_len = b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
-                let error_ptr = b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
-                let error_len = b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
-                let args = [
-                    address[0], address[1], method[0], method[1], path[0], path[1], body[0], body[1], timeout,
-                    b.ins().stack_addr(types::I64, status, 0),
-                    b.ins().stack_addr(types::I64, response_ptr, 0),
-                    b.ins().stack_addr(types::I64, response_len, 0),
-                    b.ins().stack_addr(types::I64, error_ptr, 0),
-                    b.ins().stack_addr(types::I64, error_len, 0),
-                ];
-                let runtime_name = if name == "https_client_request" {
-                    "xenith_https_client_request"
-                } else {
-                    "xenith_http_client_request"
-                };
-                let _ = runtime_call(b, m, runtime_name, vec![AbiParam::new(types::I64); 14], vec![], &args);
-                return (
-                    vec![
-                        b.ins().load(types::I64, MemFlags::new(), args[9], 0),
-                        b.ins().load(types::I64, MemFlags::new(), args[10], 0),
-                        b.ins().load(types::I64, MemFlags::new(), args[11], 0),
-                        b.ins().load(types::I64, MemFlags::new(), args[12], 0),
-                        b.ins().load(types::I64, MemFlags::new(), args[13], 0),
-                    ],
-                    Type::Tuple(vec![Type::I64, Type::String, Type::String]),
-                );
-            }
-            if name == "http_bind" {
-                let address = lower(b, &arguments[0], v, ids, m, l).0;
-                let value = runtime_call(
-                    b,
-                    m,
-                    "xenith_http_bind",
-                    vec![AbiParam::new(types::I64); 2],
-                    vec![AbiParam::new(types::I64)],
-                    &address,
-                )[0];
-                return (vec![value], Type::I64);
-            }
-            if name == "http_accept" {
-                let listener = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let value = runtime_call(
-                    b,
-                    m,
-                    "xenith_http_accept",
-                    vec![AbiParam::new(types::I64)],
-                    vec![AbiParam::new(types::I64)],
-                    &[listener],
-                )[0];
-                return (vec![value], Type::I64);
-            }
             if name == "tcp_bind" {
                 let address = lower(b, &arguments[0], v, ids, m, l).0;
                 let backlog = lower(b, &arguments[1], v, ids, m, l).0[0];
@@ -4198,25 +3675,90 @@ fn lower(
             if name == "tcp_read" {
                 let connection = lower(b, &arguments[0], v, ids, m, l).0[0];
                 let maximum = lower(b, &arguments[1], v, ids, m, l).0[0];
-                let data_ptr = b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
-                let error_ptr = b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
-                let error_len = b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
-                let args = [connection, maximum, b.ins().stack_addr(types::I64, data_ptr, 0), b.ins().stack_addr(types::I64, error_ptr, 0), b.ins().stack_addr(types::I64, error_len, 0)];
-                let _ = runtime_call(b, m, "xenith_tcp_read", vec![AbiParam::new(types::I64); 5], vec![], &args);
-                return (vec![b.ins().load(types::I64, MemFlags::new(), args[2], 0), b.ins().load(types::I64, MemFlags::new(), args[3], 0), b.ins().load(types::I64, MemFlags::new(), args[4], 0)], Type::Tuple(vec![Type::Bytes, Type::String]));
+                let data_ptr = b.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    8,
+                    3,
+                ));
+                let error_ptr = b.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    8,
+                    3,
+                ));
+                let error_len = b.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    8,
+                    3,
+                ));
+                let args = [
+                    connection,
+                    maximum,
+                    b.ins().stack_addr(types::I64, data_ptr, 0),
+                    b.ins().stack_addr(types::I64, error_ptr, 0),
+                    b.ins().stack_addr(types::I64, error_len, 0),
+                ];
+                let _ = runtime_call(
+                    b,
+                    m,
+                    "xenith_tcp_read",
+                    vec![AbiParam::new(types::I64); 5],
+                    vec![],
+                    &args,
+                );
+                return (
+                    vec![
+                        b.ins().load(types::I64, MemFlags::new(), args[2], 0),
+                        b.ins().load(types::I64, MemFlags::new(), args[3], 0),
+                        b.ins().load(types::I64, MemFlags::new(), args[4], 0),
+                    ],
+                    Type::Tuple(vec![Type::Bytes, Type::String]),
+                );
             }
             if name == "tcp_write" {
                 let connection = lower(b, &arguments[0], v, ids, m, l).0[0];
                 let body = lower(b, &arguments[1], v, ids, m, l).0;
-                let error_ptr = b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
-                let error_len = b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3));
-                let args = [connection, body[0], b.ins().stack_addr(types::I64, error_ptr, 0), b.ins().stack_addr(types::I64, error_len, 0)];
-                let _ = runtime_call(b, m, "xenith_tcp_write", vec![AbiParam::new(types::I64); 4], vec![], &args);
-                return (vec![b.ins().load(types::I64, MemFlags::new(), args[2], 0), b.ins().load(types::I64, MemFlags::new(), args[3], 0)], Type::String);
+                let error_ptr = b.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    8,
+                    3,
+                ));
+                let error_len = b.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    8,
+                    3,
+                ));
+                let args = [
+                    connection,
+                    body[0],
+                    b.ins().stack_addr(types::I64, error_ptr, 0),
+                    b.ins().stack_addr(types::I64, error_len, 0),
+                ];
+                let _ = runtime_call(
+                    b,
+                    m,
+                    "xenith_tcp_write",
+                    vec![AbiParam::new(types::I64); 4],
+                    vec![],
+                    &args,
+                );
+                return (
+                    vec![
+                        b.ins().load(types::I64, MemFlags::new(), args[2], 0),
+                        b.ins().load(types::I64, MemFlags::new(), args[3], 0),
+                    ],
+                    Type::String,
+                );
             }
             if name == "tcp_close" {
                 let connection = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let _ = runtime_call(b, m, "xenith_tcp_close", vec![AbiParam::new(types::I64)], vec![], &[connection]);
+                let _ = runtime_call(
+                    b,
+                    m,
+                    "xenith_tcp_close",
+                    vec![AbiParam::new(types::I64)],
+                    vec![],
+                    &[connection],
+                );
                 return (vec![b.ins().iconst(types::I8, 0)], Type::Null);
             }
             if name == "tcp_connect" {
@@ -4306,1232 +3848,9 @@ fn lower(
                     Type::String,
                 );
             }
-            if name == "http_read" {
-                let connection = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let data_ptr = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let data_len = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let error_ptr = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let error_len = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let args = [
-                    connection,
-                    b.ins().stack_addr(types::I64, data_ptr, 0),
-                    b.ins().stack_addr(types::I64, data_len, 0),
-                    b.ins().stack_addr(types::I64, error_ptr, 0),
-                    b.ins().stack_addr(types::I64, error_len, 0),
-                ];
-                let _ = runtime_call(
-                    b,
-                    m,
-                    "xenith_http_read",
-                    vec![AbiParam::new(types::I64); 5],
-                    vec![],
-                    &args,
-                );
-                return (
-                    vec![
-                        b.ins().load(types::I64, MemFlags::new(), args[1], 0),
-                        b.ins().load(types::I64, MemFlags::new(), args[2], 0),
-                        b.ins().load(types::I64, MemFlags::new(), args[3], 0),
-                        b.ins().load(types::I64, MemFlags::new(), args[4], 0),
-                    ],
-                    Type::Tuple(vec![Type::String, Type::String]),
-                );
-            }
-            if name == "http_write" {
-                let connection = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let status = lower(b, &arguments[1], v, ids, m, l).0[0];
-                let body = lower(b, &arguments[2], v, ids, m, l).0;
-                let error_ptr = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let error_len = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let args = [
-                    connection,
-                    status,
-                    body[0],
-                    body[1],
-                    b.ins().stack_addr(types::I64, error_ptr, 0),
-                    b.ins().stack_addr(types::I64, error_len, 0),
-                ];
-                let _ = runtime_call(
-                    b,
-                    m,
-                    "xenith_http_write",
-                    vec![
-                        AbiParam::new(types::I64),
-                        AbiParam::new(types::I32),
-                        AbiParam::new(types::I64),
-                        AbiParam::new(types::I64),
-                        AbiParam::new(types::I64),
-                        AbiParam::new(types::I64),
-                    ],
-                    vec![],
-                    &args,
-                );
-                return (
-                    vec![
-                        b.ins().load(types::I64, MemFlags::new(), args[4], 0),
-                        b.ins().load(types::I64, MemFlags::new(), args[5], 0),
-                    ],
-                    Type::String,
-                );
-            }
-            if name == "http_close" {
-                let connection = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let _ = runtime_call(
-                    b,
-                    m,
-                    "xenith_http_close",
-                    vec![AbiParam::new(types::I64)],
-                    vec![],
-                    &[connection],
-                );
-                return (vec![b.ins().iconst(types::I8, 0)], Type::Null);
-            }
-            if name == "http_router_new" {
-                let router = runtime_call(
-                    b,
-                    m,
-                    "xenith_http_router_new",
-                    vec![],
-                    vec![AbiParam::new(types::I64)],
-                    &[],
-                )[0];
-                return (vec![router], Type::I64);
-            }
-            if name == "http_router_get" || name == "http_router_post" {
-                let router = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let pattern = lower(b, &arguments[1], v, ids, m, l).0;
-                let handler = lower(b, &arguments[2], v, ids, m, l).0;
-                let error_ptr = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let error_len = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let args = [
-                    router,
-                    pattern[0],
-                    pattern[1],
-                    handler[0],
-                    handler[1],
-                    b.ins().stack_addr(types::I64, error_ptr, 0),
-                    b.ins().stack_addr(types::I64, error_len, 0),
-                ];
-                let runtime_name = if name == "http_router_get" {
-                    "xenith_http_router_get"
-                } else {
-                    "xenith_http_router_post"
-                };
-                let _ = runtime_call(
-                    b,
-                    m,
-                    runtime_name,
-                    vec![AbiParam::new(types::I64); 7],
-                    vec![],
-                    &args,
-                );
-                return (
-                    vec![
-                        b.ins().load(types::I64, MemFlags::new(), args[5], 0),
-                        b.ins().load(types::I64, MemFlags::new(), args[6], 0),
-                    ],
-                    Type::String,
-                );
-            }
-            if name == "http_router_use" {
-                let router = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let middleware = lower(b, &arguments[1], v, ids, m, l).0;
-                let error_ptr = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let error_len = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let args = [
-                    router,
-                    middleware[0],
-                    middleware[1],
-                    b.ins().stack_addr(types::I64, error_ptr, 0),
-                    b.ins().stack_addr(types::I64, error_len, 0),
-                ];
-                let _ = runtime_call(
-                    b,
-                    m,
-                    "xenith_http_router_use",
-                    vec![AbiParam::new(types::I64); 5],
-                    vec![],
-                    &args,
-                );
-                return (
-                    vec![
-                        b.ins().load(types::I64, MemFlags::new(), args[3], 0),
-                        b.ins().load(types::I64, MemFlags::new(), args[4], 0),
-                    ],
-                    Type::String,
-                );
-            }
-            if name == "http_router_get_request" || name == "http_router_post_request" {
-                let router = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let pattern = lower(b, &arguments[1], v, ids, m, l).0;
-                let handler = lower(b, &arguments[2], v, ids, m, l).0;
-                let error_ptr = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let error_len = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let args = [
-                    router,
-                    pattern[0],
-                    pattern[1],
-                    handler[0],
-                    handler[1],
-                    b.ins().stack_addr(types::I64, error_ptr, 0),
-                    b.ins().stack_addr(types::I64, error_len, 0),
-                ];
-                let runtime_name = if name == "http_router_get_request" {
-                    "xenith_http_router_get_request"
-                } else {
-                    "xenith_http_router_post_request"
-                };
-                let _ = runtime_call(
-                    b,
-                    m,
-                    runtime_name,
-                    vec![AbiParam::new(types::I64); 7],
-                    vec![],
-                    &args,
-                );
-                return (
-                    vec![
-                        b.ins().load(types::I64, MemFlags::new(), args[5], 0),
-                        b.ins().load(types::I64, MemFlags::new(), args[6], 0),
-                    ],
-                    Type::String,
-                );
-            }
-            if name == "http_router_get_response" || name == "http_router_post_response" {
-                let router = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let pattern = lower(b, &arguments[1], v, ids, m, l).0;
-                let handler = lower(b, &arguments[2], v, ids, m, l).0;
-                let error_ptr = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let error_len = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let args = [
-                    router,
-                    pattern[0],
-                    pattern[1],
-                    handler[0],
-                    handler[1],
-                    b.ins().stack_addr(types::I64, error_ptr, 0),
-                    b.ins().stack_addr(types::I64, error_len, 0),
-                ];
-                let runtime_name = if name == "http_router_get_response" {
-                    "xenith_http_router_get_response"
-                } else {
-                    "xenith_http_router_post_response"
-                };
-                let _ = runtime_call(
-                    b,
-                    m,
-                    runtime_name,
-                    vec![AbiParam::new(types::I64); 7],
-                    vec![],
-                    &args,
-                );
-                return (
-                    vec![
-                        b.ins().load(types::I64, MemFlags::new(), args[5], 0),
-                        b.ins().load(types::I64, MemFlags::new(), args[6], 0),
-                    ],
-                    Type::String,
-                );
-            }
-            if name == "http_router_use_request" {
-                let router = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let middleware = lower(b, &arguments[1], v, ids, m, l).0;
-                let error_ptr = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let error_len = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let args = [
-                    router,
-                    middleware[0],
-                    middleware[1],
-                    b.ins().stack_addr(types::I64, error_ptr, 0),
-                    b.ins().stack_addr(types::I64, error_len, 0),
-                ];
-                let _ = runtime_call(
-                    b,
-                    m,
-                    "xenith_http_router_use_request",
-                    vec![AbiParam::new(types::I64); 5],
-                    vec![],
-                    &args,
-                );
-                return (
-                    vec![
-                        b.ins().load(types::I64, MemFlags::new(), args[3], 0),
-                        b.ins().load(types::I64, MemFlags::new(), args[4], 0),
-                    ],
-                    Type::String,
-                );
-            }
-            if name == "http_router_use_validation" {
-                let router = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let mode = lower(b, &arguments[1], v, ids, m, l).0;
-                let pattern = lower(b, &arguments[2], v, ids, m, l).0;
-                let schema = lower(b, &arguments[3], v, ids, m, l).0[0];
-                let error_ptr = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let error_len = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let args = [
-                    router,
-                    mode[0],
-                    mode[1],
-                    pattern[0],
-                    pattern[1],
-                    schema,
-                    b.ins().stack_addr(types::I64, error_ptr, 0),
-                    b.ins().stack_addr(types::I64, error_len, 0),
-                ];
-                let _ = runtime_call(
-                    b,
-                    m,
-                    "xenith_http_router_use_validation",
-                    vec![AbiParam::new(types::I64); 8],
-                    vec![],
-                    &args,
-                );
-                return (
-                    vec![
-                        b.ins().load(types::I64, MemFlags::new(), args[6], 0),
-                        b.ins().load(types::I64, MemFlags::new(), args[7], 0),
-                    ],
-                    Type::String,
-                );
-            }
-            if name == "http_router_use_session" {
-                let router = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let database = lower(b, &arguments[1], v, ids, m, l).0[0];
-                let secret = lower(b, &arguments[2], v, ids, m, l).0;
-                let error_ptr = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let error_len = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let args = [
-                    router,
-                    database,
-                    secret[0],
-                    secret[1],
-                    b.ins().stack_addr(types::I64, error_ptr, 0),
-                    b.ins().stack_addr(types::I64, error_len, 0),
-                ];
-                let _ = runtime_call(
-                    b,
-                    m,
-                    "xenith_http_router_use_session",
-                    vec![AbiParam::new(types::I64); 6],
-                    vec![],
-                    &args,
-                );
-                return (
-                    vec![
-                        b.ins().load(types::I64, MemFlags::new(), args[4], 0),
-                        b.ins().load(types::I64, MemFlags::new(), args[5], 0),
-                    ],
-                    Type::String,
-                );
-            }
-            if name == "http_router_use_role" {
-                let router = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let database = lower(b, &arguments[1], v, ids, m, l).0[0];
-                let secret = lower(b, &arguments[2], v, ids, m, l).0;
-                let role = lower(b, &arguments[3], v, ids, m, l).0;
-                let error_ptr = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let error_len = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let args = [
-                    router,
-                    database,
-                    secret[0],
-                    secret[1],
-                    role[0],
-                    role[1],
-                    b.ins().stack_addr(types::I64, error_ptr, 0),
-                    b.ins().stack_addr(types::I64, error_len, 0),
-                ];
-                let _ = runtime_call(
-                    b,
-                    m,
-                    "xenith_http_router_use_role",
-                    vec![AbiParam::new(types::I64); 8],
-                    vec![],
-                    &args,
-                );
-                return (
-                    vec![
-                        b.ins().load(types::I64, MemFlags::new(), args[6], 0),
-                        b.ins().load(types::I64, MemFlags::new(), args[7], 0),
-                    ],
-                    Type::String,
-                );
-            }
-            if name == "http_router_use_csrf" {
-                let router = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let database = lower(b, &arguments[1], v, ids, m, l).0[0];
-                let secret = lower(b, &arguments[2], v, ids, m, l).0;
-                let error_ptr = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let error_len = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let args = [
-                    router,
-                    database,
-                    secret[0],
-                    secret[1],
-                    b.ins().stack_addr(types::I64, error_ptr, 0),
-                    b.ins().stack_addr(types::I64, error_len, 0),
-                ];
-                let _ = runtime_call(
-                    b,
-                    m,
-                    "xenith_http_router_use_csrf",
-                    vec![AbiParam::new(types::I64); 6],
-                    vec![],
-                    &args,
-                );
-                return (
-                    vec![
-                        b.ins().load(types::I64, MemFlags::new(), args[4], 0),
-                        b.ins().load(types::I64, MemFlags::new(), args[5], 0),
-                    ],
-                    Type::String,
-                );
-            }
-            if name == "http_router_dispatch_request" {
-                let router = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let request = lower(b, &arguments[1], v, ids, m, l).0;
-                let status = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    4,
-                    3,
-                ));
-                let response_ptr = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let response_len = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let args = [
-                    router,
-                    request[0],
-                    request[1],
-                    b.ins().stack_addr(types::I64, status, 0),
-                    b.ins().stack_addr(types::I64, response_ptr, 0),
-                    b.ins().stack_addr(types::I64, response_len, 0),
-                ];
-                let _ = runtime_call(
-                    b,
-                    m,
-                    "xenith_http_router_dispatch_request",
-                    vec![AbiParam::new(types::I64); 6],
-                    vec![],
-                    &args,
-                );
-                return (
-                    vec![
-                        b.ins().load(types::I32, MemFlags::new(), args[3], 0),
-                        b.ins().load(types::I64, MemFlags::new(), args[4], 0),
-                        b.ins().load(types::I64, MemFlags::new(), args[5], 0),
-                    ],
-                    Type::Tuple(vec![Type::I32, Type::String]),
-                );
-            }
-            if name == "http_router_dispatch_request_pool" {
-                let router = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let pool = lower(b, &arguments[1], v, ids, m, l).0[0];
-                let request = lower(b, &arguments[2], v, ids, m, l).0;
-                let status = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    4,
-                    3,
-                ));
-                let response_ptr = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let response_len = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let args = [
-                    router,
-                    pool,
-                    request[0],
-                    request[1],
-                    b.ins().stack_addr(types::I64, status, 0),
-                    b.ins().stack_addr(types::I64, response_ptr, 0),
-                    b.ins().stack_addr(types::I64, response_len, 0),
-                ];
-                let _ = runtime_call(
-                    b,
-                    m,
-                    "xenith_http_router_dispatch_request_pool",
-                    vec![AbiParam::new(types::I64); 7],
-                    vec![],
-                    &args,
-                );
-                return (
-                    vec![
-                        b.ins().load(types::I32, MemFlags::new(), args[4], 0),
-                        b.ins().load(types::I64, MemFlags::new(), args[5], 0),
-                        b.ins().load(types::I64, MemFlags::new(), args[6], 0),
-                    ],
-                    Type::Tuple(vec![Type::I32, Type::String]),
-                );
-            }
-            if name == "http_request_db" {
-                let value = runtime_call(
-                    b,
-                    m,
-                    "xenith_http_request_db",
-                    vec![],
-                    vec![AbiParam::new(types::I64)],
-                    &[],
-                )[0];
-                return (vec![value], Type::I64);
-            }
-            if name == "http_request_begin"
-                || name == "http_request_commit"
-                || name == "http_request_rollback"
-            {
-                let output_ptr = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let output_len = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let runtime_name = if name == "http_request_begin" {
-                    "xenith_http_request_begin"
-                } else if name == "http_request_commit" {
-                    "xenith_http_request_commit"
-                } else {
-                    "xenith_http_request_rollback"
-                };
-                let args = [
-                    b.ins().stack_addr(types::I64, output_ptr, 0),
-                    b.ins().stack_addr(types::I64, output_len, 0),
-                ];
-                let _ = runtime_call(
-                    b,
-                    m,
-                    runtime_name,
-                    vec![AbiParam::new(types::I64); 2],
-                    vec![],
-                    &args,
-                );
-                return (
-                    vec![
-                        b.ins().load(types::I64, MemFlags::new(), args[0], 0),
-                        b.ins().load(types::I64, MemFlags::new(), args[1], 0),
-                    ],
-                    Type::String,
-                );
-            }
-            if name == "http_router_dispatch_response" {
-                let router = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let request = lower(b, &arguments[1], v, ids, m, l).0;
-                let args = [router, request[0], request[1]];
-                let response = runtime_call(
-                    b,
-                    m,
-                    "xenith_http_router_dispatch_response",
-                    vec![AbiParam::new(types::I64); 3],
-                    vec![AbiParam::new(types::I64)],
-                    &args,
-                )[0];
-                return (vec![response], Type::I64);
-            }
-            if name == "http_request_method"
-                || name == "http_request_path"
-                || name == "http_request_body"
-            {
-                let request = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let value_ptr = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let value_len = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let args = [
-                    request,
-                    b.ins().stack_addr(types::I64, value_ptr, 0),
-                    b.ins().stack_addr(types::I64, value_len, 0),
-                ];
-                let runtime_name = if name == "http_request_method" {
-                    "xenith_http_request_method"
-                } else if name == "http_request_path" {
-                    "xenith_http_request_path"
-                } else {
-                    "xenith_http_request_body"
-                };
-                let _ = runtime_call(
-                    b,
-                    m,
-                    runtime_name,
-                    vec![AbiParam::new(types::I64); 3],
-                    vec![],
-                    &args,
-                );
-                return (
-                    vec![
-                        b.ins().load(types::I64, MemFlags::new(), args[1], 0),
-                        b.ins().load(types::I64, MemFlags::new(), args[2], 0),
-                    ],
-                    Type::String,
-                );
-            }
-            if name == "http_request_header"
-                || name == "http_request_cookie"
-                || name == "http_request_query"
-                || name == "http_request_param"
-            {
-                let request = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let second = lower(b, &arguments[1], v, ids, m, l).0;
-                let mut args = vec![request, second[0], second[1]];
-                if name == "http_request_param" {
-                    let third = lower(b, &arguments[2], v, ids, m, l).0;
-                    args.extend(third);
-                }
-                let value_ptr = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let value_len = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                args.push(b.ins().stack_addr(types::I64, value_ptr, 0));
-                args.push(b.ins().stack_addr(types::I64, value_len, 0));
-                let runtime_name = if name == "http_request_header" {
-                    "xenith_http_request_header"
-                } else if name == "http_request_cookie" {
-                    "xenith_http_request_cookie"
-                } else if name == "http_request_query" {
-                    "xenith_http_request_query"
-                } else {
-                    "xenith_http_request_param"
-                };
-                let _ = runtime_call(
-                    b,
-                    m,
-                    runtime_name,
-                    vec![AbiParam::new(types::I64); args.len()],
-                    vec![],
-                    &args,
-                );
-                return (
-                    vec![
-                        b.ins()
-                            .load(types::I64, MemFlags::new(), args[args.len() - 2], 0),
-                        b.ins()
-                            .load(types::I64, MemFlags::new(), args[args.len() - 1], 0),
-                    ],
-                    Type::String,
-                );
-            }
-            if name == "http_require_header"
-                || name == "http_require_query"
-                || name == "http_require_param"
-            {
-                let request = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let second = lower(b, &arguments[1], v, ids, m, l).0;
-                let mut args = vec![request, second[0], second[1]];
-                if name == "http_require_param" {
-                    let third = lower(b, &arguments[2], v, ids, m, l).0;
-                    args.extend(third);
-                }
-                let value_ptr = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let value_len = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let error_ptr = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let error_len = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                args.extend([
-                    b.ins().stack_addr(types::I64, value_ptr, 0),
-                    b.ins().stack_addr(types::I64, value_len, 0),
-                    b.ins().stack_addr(types::I64, error_ptr, 0),
-                    b.ins().stack_addr(types::I64, error_len, 0),
-                ]);
-                let runtime_name = if name == "http_require_header" {
-                    "xenith_http_require_header"
-                } else if name == "http_require_query" {
-                    "xenith_http_require_query"
-                } else {
-                    "xenith_http_require_param"
-                };
-                let _ = runtime_call(
-                    b,
-                    m,
-                    runtime_name,
-                    vec![AbiParam::new(types::I64); args.len()],
-                    vec![],
-                    &args,
-                );
-                return (
-                    vec![
-                        b.ins()
-                            .load(types::I64, MemFlags::new(), args[args.len() - 4], 0),
-                        b.ins()
-                            .load(types::I64, MemFlags::new(), args[args.len() - 3], 0),
-                        b.ins()
-                            .load(types::I64, MemFlags::new(), args[args.len() - 2], 0),
-                        b.ins()
-                            .load(types::I64, MemFlags::new(), args[args.len() - 1], 0),
-                    ],
-                    Type::Tuple(vec![Type::String, Type::String]),
-                );
-            }
-            if name == "http_json_validate_schema" {
-                let body = lower(b, &arguments[0], v, ids, m, l).0;
-                let schema = lower(b, &arguments[1], v, ids, m, l).0[0];
-                let output_ptr = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let output_len = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let args = [
-                    body[0],
-                    body[1],
-                    schema,
-                    b.ins().stack_addr(types::I64, output_ptr, 0),
-                    b.ins().stack_addr(types::I64, output_len, 0),
-                ];
-                let _ = runtime_call(
-                    b,
-                    m,
-                    "xenith_http_json_validate_schema",
-                    vec![AbiParam::new(types::I64); 5],
-                    vec![],
-                    &args,
-                );
-                return (
-                    vec![
-                        b.ins().load(types::I64, MemFlags::new(), args[3], 0),
-                        b.ins().load(types::I64, MemFlags::new(), args[4], 0),
-                    ],
-                    Type::String,
-                );
-            }
-            if name == "http_response_new" {
-                let status = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let body = lower(b, &arguments[1], v, ids, m, l).0;
-                let response = runtime_call(
-                    b,
-                    m,
-                    "xenith_http_response_new",
-                    vec![
-                        AbiParam::new(types::I32),
-                        AbiParam::new(types::I64),
-                        AbiParam::new(types::I64),
-                    ],
-                    vec![AbiParam::new(types::I64)],
-                    &[status, body[0], body[1]],
-                )[0];
-                return (vec![response], Type::I64);
-            }
-            if name == "http_response_header" {
-                let response = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let name_value = lower(b, &arguments[1], v, ids, m, l).0;
-                let value = lower(b, &arguments[2], v, ids, m, l).0;
-                let error_ptr = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let error_len = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let args = [
-                    response,
-                    name_value[0],
-                    name_value[1],
-                    value[0],
-                    value[1],
-                    b.ins().stack_addr(types::I64, error_ptr, 0),
-                    b.ins().stack_addr(types::I64, error_len, 0),
-                ];
-                let _ = runtime_call(
-                    b,
-                    m,
-                    "xenith_http_response_header",
-                    vec![AbiParam::new(types::I64); 7],
-                    vec![],
-                    &args,
-                );
-                return (
-                    vec![
-                        b.ins().load(types::I64, MemFlags::new(), args[5], 0),
-                        b.ins().load(types::I64, MemFlags::new(), args[6], 0),
-                    ],
-                    Type::String,
-                );
-            }
-            if name == "http_response_cookie" {
-                let response = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let cookie_name = lower(b, &arguments[1], v, ids, m, l).0;
-                let value = lower(b, &arguments[2], v, ids, m, l).0;
-                let max_age = lower(b, &arguments[3], v, ids, m, l).0[0];
-                let secure = lower(b, &arguments[4], v, ids, m, l).0[0];
-                let http_only = lower(b, &arguments[5], v, ids, m, l).0[0];
-                let error_ptr = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let error_len = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let args = [
-                    response,
-                    cookie_name[0],
-                    cookie_name[1],
-                    value[0],
-                    value[1],
-                    max_age,
-                    secure,
-                    http_only,
-                    b.ins().stack_addr(types::I64, error_ptr, 0),
-                    b.ins().stack_addr(types::I64, error_len, 0),
-                ];
-                let _ = runtime_call(
-                    b,
-                    m,
-                    "xenith_http_response_cookie",
-                    vec![
-                        AbiParam::new(types::I64),
-                        AbiParam::new(types::I64),
-                        AbiParam::new(types::I64),
-                        AbiParam::new(types::I64),
-                        AbiParam::new(types::I64),
-                        AbiParam::new(types::I64),
-                        AbiParam::new(types::I8),
-                        AbiParam::new(types::I8),
-                        AbiParam::new(types::I64),
-                        AbiParam::new(types::I64),
-                    ],
-                    vec![],
-                    &args,
-                );
-                return (
-                    vec![
-                        b.ins().load(types::I64, MemFlags::new(), args[8], 0),
-                        b.ins().load(types::I64, MemFlags::new(), args[9], 0),
-                    ],
-                    Type::String,
-                );
-            }
-            if name == "http_response_status" {
-                let response = lower(b, &arguments[0], v, ids, m, l).0[0];
-                return (
-                    vec![
-                        runtime_call(
-                            b,
-                            m,
-                            "xenith_http_response_status",
-                            vec![AbiParam::new(types::I64)],
-                            vec![AbiParam::new(types::I32)],
-                            &[response],
-                        )[0],
-                    ],
-                    Type::I32,
-                );
-            }
-            if name == "http_response_body" || name == "http_response_header_value" {
-                let response = lower(b, &arguments[0], v, ids, m, l).0[0];
-                if name == "http_response_body" {
-                    let ptr = b.create_sized_stack_slot(StackSlotData::new(
-                        StackSlotKind::ExplicitSlot,
-                        8,
-                        3,
-                    ));
-                    let len = b.create_sized_stack_slot(StackSlotData::new(
-                        StackSlotKind::ExplicitSlot,
-                        8,
-                        3,
-                    ));
-                    let args = [
-                        response,
-                        b.ins().stack_addr(types::I64, ptr, 0),
-                        b.ins().stack_addr(types::I64, len, 0),
-                    ];
-                    let _ = runtime_call(
-                        b,
-                        m,
-                        "xenith_http_response_body",
-                        vec![AbiParam::new(types::I64); 3],
-                        vec![],
-                        &args,
-                    );
-                    return (
-                        vec![
-                            b.ins().load(types::I64, MemFlags::new(), args[1], 0),
-                            b.ins().load(types::I64, MemFlags::new(), args[2], 0),
-                        ],
-                        Type::String,
-                    );
-                }
-                let key = lower(b, &arguments[1], v, ids, m, l).0;
-                let ptr = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let len = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let args = [
-                    response,
-                    key[0],
-                    key[1],
-                    b.ins().stack_addr(types::I64, ptr, 0),
-                    b.ins().stack_addr(types::I64, len, 0),
-                ];
-                let _ = runtime_call(
-                    b,
-                    m,
-                    "xenith_http_response_header_value",
-                    vec![AbiParam::new(types::I64); 5],
-                    vec![],
-                    &args,
-                );
-                return (
-                    vec![
-                        b.ins().load(types::I64, MemFlags::new(), args[3], 0),
-                        b.ins().load(types::I64, MemFlags::new(), args[4], 0),
-                    ],
-                    Type::String,
-                );
-            }
-            if name == "http_response_close" {
-                let response = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let _ = runtime_call(
-                    b,
-                    m,
-                    "xenith_http_response_close",
-                    vec![AbiParam::new(types::I64)],
-                    vec![],
-                    &[response],
-                );
-                return (vec![b.ins().iconst(types::I8, 0)], Type::Null);
-            }
-            if name == "http_router_dispatch" {
-                let router = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let method = lower(b, &arguments[1], v, ids, m, l).0;
-                let path = lower(b, &arguments[2], v, ids, m, l).0;
-                let body = lower(b, &arguments[3], v, ids, m, l).0;
-                let status = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    4,
-                    3,
-                ));
-                let response_ptr = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let response_len = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let args = [
-                    router,
-                    method[0],
-                    method[1],
-                    path[0],
-                    path[1],
-                    body[0],
-                    body[1],
-                    b.ins().stack_addr(types::I64, status, 0),
-                    b.ins().stack_addr(types::I64, response_ptr, 0),
-                    b.ins().stack_addr(types::I64, response_len, 0),
-                ];
-                let _ = runtime_call(
-                    b,
-                    m,
-                    "xenith_http_router_dispatch",
-                    vec![AbiParam::new(types::I64); 10],
-                    vec![],
-                    &args,
-                );
-                return (
-                    vec![
-                        b.ins().load(types::I32, MemFlags::new(), args[7], 0),
-                        b.ins().load(types::I64, MemFlags::new(), args[8], 0),
-                        b.ins().load(types::I64, MemFlags::new(), args[9], 0),
-                    ],
-                    Type::Tuple(vec![Type::I32, Type::String]),
-                );
-            }
-            if name == "http_router_close" {
-                let router = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let _ = runtime_call(
-                    b,
-                    m,
-                    "xenith_http_router_close",
-                    vec![AbiParam::new(types::I64)],
-                    vec![],
-                    &[router],
-                );
-                return (vec![b.ins().iconst(types::I8, 0)], Type::Null);
-            }
-            if name == "http_serve" {
-                let router = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let address = lower(b, &arguments[1], v, ids, m, l).0;
-                let error_ptr = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let error_len = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let args = [
-                    router,
-                    address[0],
-                    address[1],
-                    b.ins().stack_addr(types::I64, error_ptr, 0),
-                    b.ins().stack_addr(types::I64, error_len, 0),
-                ];
-                let _ = runtime_call(
-                    b,
-                    m,
-                    "xenith_http_serve",
-                    vec![AbiParam::new(types::I64); 5],
-                    vec![],
-                    &args,
-                );
-                return (
-                    vec![
-                        b.ins().load(types::I64, MemFlags::new(), args[3], 0),
-                        b.ins().load(types::I64, MemFlags::new(), args[4], 0),
-                    ],
-                    Type::String,
-                );
-            }
-            if name == "http_query" {
-                let path = lower(b, &arguments[0], v, ids, m, l).0;
-                let key = lower(b, &arguments[1], v, ids, m, l).0;
-                let value_ptr = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let value_len = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let args = [
-                    path[0],
-                    path[1],
-                    key[0],
-                    key[1],
-                    b.ins().stack_addr(types::I64, value_ptr, 0),
-                    b.ins().stack_addr(types::I64, value_len, 0),
-                ];
-                let _ = runtime_call(
-                    b,
-                    m,
-                    "xenith_http_query",
-                    vec![AbiParam::new(types::I64); 6],
-                    vec![],
-                    &args,
-                );
-                return (
-                    vec![
-                        b.ins().load(types::I64, MemFlags::new(), args[4], 0),
-                        b.ins().load(types::I64, MemFlags::new(), args[5], 0),
-                    ],
-                    Type::String,
-                );
-            }
-            if name == "http_header" || name == "http_param" {
-                let first = lower(b, &arguments[0], v, ids, m, l).0;
-                let second = lower(b, &arguments[1], v, ids, m, l).0;
-                let mut args = vec![first[0], first[1], second[0], second[1]];
-                if name == "http_param" {
-                    let third = lower(b, &arguments[2], v, ids, m, l).0;
-                    args.extend(third);
-                }
-                let value_ptr = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let value_len = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                args.push(b.ins().stack_addr(types::I64, value_ptr, 0));
-                args.push(b.ins().stack_addr(types::I64, value_len, 0));
-                let runtime_name = if name == "http_header" {
-                    "xenith_http_header"
-                } else {
-                    "xenith_http_param"
-                };
-                let _ = runtime_call(
-                    b,
-                    m,
-                    runtime_name,
-                    vec![AbiParam::new(types::I64); args.len()],
-                    vec![],
-                    &args,
-                );
-                return (
-                    vec![
-                        b.ins()
-                            .load(types::I64, MemFlags::new(), args[args.len() - 2], 0),
-                        b.ins()
-                            .load(types::I64, MemFlags::new(), args[args.len() - 1], 0),
-                    ],
-                    Type::String,
-                );
-            }
-            if name == "http_json" {
-                let status = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let body = lower(b, &arguments[1], v, ids, m, l).0;
-                return (
-                    vec![status, body[0], body[1]],
-                    Type::Tuple(vec![Type::I32, Type::String]),
-                );
-            }
-            if name == "http_json_body"
-                || name == "http_json_validate"
-                || name == "http_json_escape"
-            {
+            if name == "json_validate" || name == "json_escape" {
                 let value = lower(b, &arguments[0], v, ids, m, l).0;
-                if name == "http_json_validate" {
+                if name == "json_validate" {
                     let error_ptr = b.create_sized_stack_slot(StackSlotData::new(
                         StackSlotKind::ExplicitSlot,
                         8,
@@ -5551,7 +3870,7 @@ fn lower(
                     let _ = runtime_call(
                         b,
                         m,
-                        "xenith_http_json_validate",
+                        "xenith_json_validate",
                         vec![AbiParam::new(types::I64); 4],
                         vec![],
                         &args,
@@ -5564,7 +3883,7 @@ fn lower(
                         Type::String,
                     );
                 }
-                if name == "http_json_escape" {
+                if name == "json_escape" {
                     let output_ptr = b.create_sized_stack_slot(StackSlotData::new(
                         StackSlotKind::ExplicitSlot,
                         8,
@@ -5584,7 +3903,7 @@ fn lower(
                     let _ = runtime_call(
                         b,
                         m,
-                        "xenith_http_json_escape",
+                        "xenith_json_escape",
                         vec![AbiParam::new(types::I64); 4],
                         vec![],
                         &args,
@@ -5597,53 +3916,8 @@ fn lower(
                         Type::String,
                     );
                 }
-                let body_ptr = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let body_len = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let error_ptr = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let error_len = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let args = [
-                    value[0],
-                    value[1],
-                    b.ins().stack_addr(types::I64, body_ptr, 0),
-                    b.ins().stack_addr(types::I64, body_len, 0),
-                    b.ins().stack_addr(types::I64, error_ptr, 0),
-                    b.ins().stack_addr(types::I64, error_len, 0),
-                ];
-                let _ = runtime_call(
-                    b,
-                    m,
-                    "xenith_http_json_body",
-                    vec![AbiParam::new(types::I64); 6],
-                    vec![],
-                    &args,
-                );
-                return (
-                    vec![
-                        b.ins().load(types::I64, MemFlags::new(), args[2], 0),
-                        b.ins().load(types::I64, MemFlags::new(), args[3], 0),
-                        b.ins().load(types::I64, MemFlags::new(), args[4], 0),
-                        b.ins().load(types::I64, MemFlags::new(), args[5], 0),
-                    ],
-                    Type::Tuple(vec![Type::String, Type::String]),
-                );
             }
-            if name == "http_json_object" {
+            if name == "json_object" {
                 let body = lower(b, &arguments[0], v, ids, m, l).0;
                 let map = b.create_sized_stack_slot(StackSlotData::new(
                     StackSlotKind::ExplicitSlot,
@@ -5670,7 +3944,7 @@ fn lower(
                 let _ = runtime_call(
                     b,
                     m,
-                    "xenith_http_json_object",
+                    "xenith_json_object",
                     vec![AbiParam::new(types::I64); 5],
                     vec![],
                     &args,
@@ -5687,7 +3961,7 @@ fn lower(
                     ]),
                 );
             }
-            if name == "http_json_string" || name == "http_json_i64" || name == "http_json_bool" {
+            if name == "json_string" || name == "json_i64" || name == "json_bool" {
                 let value = lower(b, &arguments[0], v, ids, m, l).0;
                 let output = b.create_sized_stack_slot(StackSlotData::new(
                     StackSlotKind::ExplicitSlot,
@@ -5704,14 +3978,14 @@ fn lower(
                     8,
                     3,
                 ));
-                let runtime_name = if name == "http_json_string" {
-                    "xenith_http_json_string"
-                } else if name == "http_json_i64" {
-                    "xenith_http_json_i64"
+                let runtime_name = if name == "json_string" {
+                    "xenith_json_string"
+                } else if name == "json_i64" {
+                    "xenith_json_i64"
                 } else {
-                    "xenith_http_json_bool"
+                    "xenith_json_bool"
                 };
-                if name == "http_json_string" {
+                if name == "json_string" {
                     let output_len = b.create_sized_stack_slot(StackSlotData::new(
                         StackSlotKind::ExplicitSlot,
                         8,
@@ -5758,12 +4032,12 @@ fn lower(
                     vec![],
                     &args,
                 );
-                let result_type = if name == "http_json_i64" {
+                let result_type = if name == "json_i64" {
                     Type::I64
                 } else {
                     Type::Bool
                 };
-                let result_lane = if name == "http_json_bool" {
+                let result_lane = if name == "json_bool" {
                     types::I8
                 } else {
                     types::I64
@@ -5775,252 +4049,6 @@ fn lower(
                         b.ins().load(types::I64, MemFlags::new(), args[4], 0),
                     ],
                     Type::Tuple(vec![result_type, Type::String]),
-                );
-            }
-            if name == "http_server_bind" {
-                let address = lower(b, &arguments[0], v, ids, m, l).0;
-                let value = runtime_call(
-                    b,
-                    m,
-                    "xenith_http_server_bind",
-                    vec![AbiParam::new(types::I64); 2],
-                    vec![AbiParam::new(types::I64)],
-                    &address,
-                )[0];
-                return (vec![value], Type::I64);
-            }
-            if name == "http_server_bind_config" {
-                let address = lower(b, &arguments[0], v, ids, m, l).0;
-                let max_request_size = lower(b, &arguments[1], v, ids, m, l).0[0];
-                let read_timeout_ms = lower(b, &arguments[2], v, ids, m, l).0[0];
-                let write_timeout_ms = lower(b, &arguments[3], v, ids, m, l).0[0];
-                let backlog = lower(b, &arguments[4], v, ids, m, l).0[0];
-                let args = vec![
-                    address[0],
-                    address[1],
-                    max_request_size,
-                    read_timeout_ms,
-                    write_timeout_ms,
-                    backlog,
-                ];
-                let value = runtime_call(
-                    b,
-                    m,
-                    "xenith_http_server_bind_config",
-                    vec![AbiParam::new(types::I64); 6],
-                    vec![AbiParam::new(types::I64)],
-                    &args,
-                )[0];
-                return (vec![value], Type::I64);
-            }
-            if name == "https_server_bind_config" {
-                let address = lower(b, &arguments[0], v, ids, m, l).0;
-                let certificate = lower(b, &arguments[1], v, ids, m, l).0;
-                let private_key = lower(b, &arguments[2], v, ids, m, l).0;
-                let max_request_size = lower(b, &arguments[3], v, ids, m, l).0[0];
-                let read_timeout_ms = lower(b, &arguments[4], v, ids, m, l).0[0];
-                let write_timeout_ms = lower(b, &arguments[5], v, ids, m, l).0[0];
-                let backlog = lower(b, &arguments[6], v, ids, m, l).0[0];
-                let args = vec![address[0], address[1], certificate[0], certificate[1], private_key[0], private_key[1], max_request_size, read_timeout_ms, write_timeout_ms, backlog];
-                let value = runtime_call(b, m, "xenith_https_server_bind_config", vec![AbiParam::new(types::I64); 10], vec![AbiParam::new(types::I64)], &args)[0];
-                return (vec![value], Type::I64);
-            }
-            if name == "http_server_shutdown" {
-                let server = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let _ = runtime_call(
-                    b,
-                    m,
-                    "xenith_http_server_shutdown",
-                    vec![AbiParam::new(types::I64)],
-                    vec![],
-                    &[server],
-                );
-                return (vec![b.ins().iconst(types::I8, 0)], Type::Null);
-            }
-            if name == "http_server_run" {
-                let server = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let router = lower(b, &arguments[1], v, ids, m, l).0[0];
-                let error_ptr = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let error_len = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let args = [
-                    server,
-                    router,
-                    b.ins().stack_addr(types::I64, error_ptr, 0),
-                    b.ins().stack_addr(types::I64, error_len, 0),
-                ];
-                let _ = runtime_call(
-                    b,
-                    m,
-                    "xenith_http_server_run",
-                    vec![AbiParam::new(types::I64); 4],
-                    vec![],
-                    &args,
-                );
-                return (
-                    vec![
-                        b.ins().load(types::I64, MemFlags::new(), args[2], 0),
-                        b.ins().load(types::I64, MemFlags::new(), args[3], 0),
-                    ],
-                    Type::String,
-                );
-            }
-            if name == "http_server_run_for" {
-                let server = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let router = lower(b, &arguments[1], v, ids, m, l).0[0];
-                let max_requests = lower(b, &arguments[2], v, ids, m, l).0[0];
-                let error_ptr = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let error_len = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let args = [
-                    server,
-                    router,
-                    max_requests,
-                    b.ins().stack_addr(types::I64, error_ptr, 0),
-                    b.ins().stack_addr(types::I64, error_len, 0),
-                ];
-                let _ = runtime_call(
-                    b,
-                    m,
-                    "xenith_http_server_run_for",
-                    vec![AbiParam::new(types::I64); 5],
-                    vec![],
-                    &args,
-                );
-                return (
-                    vec![
-                        b.ins().load(types::I64, MemFlags::new(), args[3], 0),
-                        b.ins().load(types::I64, MemFlags::new(), args[4], 0),
-                    ],
-                    Type::String,
-                );
-            }
-            if name == "http_server_run_pool" || name == "http_server_run_for_pool" {
-                let server = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let router = lower(b, &arguments[1], v, ids, m, l).0[0];
-                let pool = lower(b, &arguments[2], v, ids, m, l).0[0];
-                let mut args = vec![server, router, pool];
-                let runtime_name = if name == "http_server_run_pool" {
-                    "xenith_http_server_run_pool"
-                } else {
-                    args.push(lower(b, &arguments[3], v, ids, m, l).0[0]);
-                    "xenith_http_server_run_for_pool"
-                };
-                let error_ptr = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let error_len = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                args.push(b.ins().stack_addr(types::I64, error_ptr, 0));
-                args.push(b.ins().stack_addr(types::I64, error_len, 0));
-                let _ = runtime_call(
-                    b,
-                    m,
-                    runtime_name,
-                    vec![AbiParam::new(types::I64); args.len()],
-                    vec![],
-                    &args,
-                );
-                return (
-                    vec![
-                        b.ins()
-                            .load(types::I64, MemFlags::new(), args[args.len() - 2], 0),
-                        b.ins()
-                            .load(types::I64, MemFlags::new(), args[args.len() - 1], 0),
-                    ],
-                    Type::String,
-                );
-            }
-            if name == "http_server_run_workers_pool" || name == "http_server_run_workers_for_pool" {
-                let server = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let router = lower(b, &arguments[1], v, ids, m, l).0[0];
-                let pool = lower(b, &arguments[2], v, ids, m, l).0[0];
-                let workers = lower(b, &arguments[3], v, ids, m, l).0[0];
-                let error_ptr = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let error_len = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let mut args = vec![server, router, pool, workers];
-                if name == "http_server_run_workers_for_pool" {
-                    args.push(lower(b, &arguments[4], v, ids, m, l).0[0]);
-                }
-                args.push(b.ins().stack_addr(types::I64, error_ptr, 0));
-                args.push(b.ins().stack_addr(types::I64, error_len, 0));
-                let _ = runtime_call(
-                    b,
-                    m,
-                    if name == "http_server_run_workers_pool" { "xenith_http_server_run_workers_pool" } else { "xenith_http_server_run_workers_for_pool" },
-                    vec![AbiParam::new(types::I64); args.len()],
-                    vec![],
-                    &args,
-                );
-                return (
-                    vec![
-                        b.ins().load(types::I64, MemFlags::new(), args[args.len() - 2], 0),
-                        b.ins().load(types::I64, MemFlags::new(), args[args.len() - 1], 0),
-                    ],
-                    Type::String,
-                );
-            }
-            if name == "http_server_run_workers" || name == "http_server_run_workers_for" {
-                let server = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let router = lower(b, &arguments[1], v, ids, m, l).0[0];
-                let workers = lower(b, &arguments[2], v, ids, m, l).0[0];
-                let error_ptr = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let error_len = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let mut args = vec![server, router, workers];
-                if name == "http_server_run_workers_for" {
-                    args.push(lower(b, &arguments[3], v, ids, m, l).0[0]);
-                }
-                args.push(b.ins().stack_addr(types::I64, error_ptr, 0));
-                args.push(b.ins().stack_addr(types::I64, error_len, 0));
-                let _ = runtime_call(
-                    b,
-                    m,
-                    if name == "http_server_run_workers" { "xenith_http_server_run_workers" } else { "xenith_http_server_run_workers_for" },
-                    vec![AbiParam::new(types::I64); args.len()],
-                    vec![],
-                    &args,
-                );
-                return (
-                    vec![
-                        b.ins().load(types::I64, MemFlags::new(), args[args.len() - 2], 0),
-                        b.ins().load(types::I64, MemFlags::new(), args[args.len() - 1], 0),
-                    ],
-                    Type::String,
                 );
             }
             if name == "db_open" {
@@ -6363,18 +4391,6 @@ fn lower(
                     ],
                     Type::Tuple(vec![Type::String, Type::String]),
                 );
-            }
-            if name == "db_error_status" {
-                let error = lower(b, &arguments[0], v, ids, m, l).0;
-                let value = runtime_call(
-                    b,
-                    m,
-                    "xenith_db_error_status",
-                    vec![AbiParam::new(types::I64); 2],
-                    vec![AbiParam::new(types::I32)],
-                    &error,
-                )[0];
-                return (vec![value], Type::I32);
             }
             if name == "db_close" {
                 let handle = lower(b, &arguments[0], v, ids, m, l).0[0];
@@ -7103,230 +5119,6 @@ fn lower(
                 }
                 return (vec![result], Type::I64);
             }
-            if name == "http_rule_required"
-                || name == "http_rule_optional"
-                || name == "http_rule_string"
-                || name == "http_rule_i64"
-                || name == "http_rule_email"
-            {
-                let value =
-                    runtime_call(b, m, name, vec![], vec![AbiParam::new(types::I64)], &[])[0];
-                return (vec![value], Type::I64);
-            }
-            if name == "http_rule_min" || name == "http_rule_max" || name == "http_rules" {
-                let args = arguments
-                    .iter()
-                    .flat_map(|argument| lower(b, argument, v, ids, m, l).0)
-                    .collect::<Vec<_>>();
-                let value = runtime_call(
-                    b,
-                    m,
-                    name,
-                    vec![AbiParam::new(types::I64); args.len()],
-                    vec![AbiParam::new(types::I64)],
-                    &args,
-                )[0];
-                return (vec![value], Type::I64);
-            }
-            if name == "http_validate" {
-                let args = arguments
-                    .iter()
-                    .flat_map(|argument| lower(b, argument, v, ids, m, l).0)
-                    .collect::<Vec<_>>();
-                let value = runtime_call(
-                    b,
-                    m,
-                    name,
-                    vec![AbiParam::new(types::I64); args.len()],
-                    vec![AbiParam::new(types::I64)],
-                    &args,
-                )[0];
-                return (
-                    vec![value],
-                    Type::Map(Box::new(Type::String), Box::new(Type::String)),
-                );
-            }
-            if name == "http_validate_json" {
-                let body = lower(b, &arguments[0], v, ids, m, l).0;
-                let schema = lower(b, &arguments[1], v, ids, m, l).0[0];
-                let value = runtime_call(
-                    b,
-                    m,
-                    "http_validate_json_nested",
-                    vec![AbiParam::new(types::I64); 3],
-                    vec![AbiParam::new(types::I64)],
-                    &[body[0], body[1], schema],
-                )[0];
-                return (
-                    vec![value],
-                    Type::Map(Box::new(Type::String), Box::new(Type::String)),
-                );
-            }
-            if name == "http_validate_query" {
-                let request = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let schema = lower(b, &arguments[1], v, ids, m, l).0[0];
-                let value = runtime_call(
-                    b,
-                    m,
-                    name,
-                    vec![AbiParam::new(types::I64); 2],
-                    vec![AbiParam::new(types::I64)],
-                    &[request, schema],
-                )[0];
-                return (
-                    vec![value],
-                    Type::Map(Box::new(Type::String), Box::new(Type::String)),
-                );
-            }
-            if name == "http_validate_params" {
-                let request = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let pattern = lower(b, &arguments[1], v, ids, m, l).0;
-                let schema = lower(b, &arguments[2], v, ids, m, l).0[0];
-                let value = runtime_call(
-                    b,
-                    m,
-                    name,
-                    vec![AbiParam::new(types::I64); 4],
-                    vec![AbiParam::new(types::I64)],
-                    &[request, pattern[0], pattern[1], schema],
-                )[0];
-                return (
-                    vec![value],
-                    Type::Map(Box::new(Type::String), Box::new(Type::String)),
-                );
-            }
-            if name == "http_validate_form" {
-                let request = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let schema = lower(b, &arguments[1], v, ids, m, l).0[0];
-                let value = runtime_call(
-                    b,
-                    m,
-                    "http_validate_form_nested",
-                    vec![AbiParam::new(types::I64); 2],
-                    vec![AbiParam::new(types::I64)],
-                    &[request, schema],
-                )[0];
-                return (
-                    vec![value],
-                    Type::Map(Box::new(Type::String), Box::new(Type::String)),
-                );
-            }
-            if name == "http_validate_form_body" {
-                let body = lower(b, &arguments[0], v, ids, m, l).0;
-                let schema = lower(b, &arguments[1], v, ids, m, l).0[0];
-                let value = runtime_call(
-                    b,
-                    m,
-                    name,
-                    vec![AbiParam::new(types::I64); 3],
-                    vec![AbiParam::new(types::I64)],
-                    &[body[0], body[1], schema],
-                )[0];
-                return (
-                    vec![value],
-                    Type::Map(Box::new(Type::String), Box::new(Type::String)),
-                );
-            }
-            if name == "http_validate_status" {
-                let errors = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let value = runtime_call(
-                    b,
-                    m,
-                    name,
-                    vec![AbiParam::new(types::I64)],
-                    vec![AbiParam::new(types::I32)],
-                    &[errors],
-                )[0];
-                return (vec![value], Type::I32);
-            }
-            if name == "http_validation_error" {
-                let errors = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let field = lower(b, &arguments[1], v, ids, m, l).0;
-                let code_ptr = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let code_len = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let message_ptr = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let message_len = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let args = [
-                    errors,
-                    field[0],
-                    field[1],
-                    b.ins().stack_addr(types::I64, code_ptr, 0),
-                    b.ins().stack_addr(types::I64, code_len, 0),
-                    b.ins().stack_addr(types::I64, message_ptr, 0),
-                    b.ins().stack_addr(types::I64, message_len, 0),
-                ];
-                let _ = runtime_call(
-                    b,
-                    m,
-                    name,
-                    vec![AbiParam::new(types::I64); 7],
-                    vec![],
-                    &args,
-                );
-                return (
-                    vec![
-                        b.ins().load(types::I64, MemFlags::new(), args[3], 0),
-                        b.ins().load(types::I64, MemFlags::new(), args[4], 0),
-                        b.ins().load(types::I64, MemFlags::new(), args[5], 0),
-                        b.ins().load(types::I64, MemFlags::new(), args[6], 0),
-                    ],
-                    Type::Tuple(vec![Type::String, Type::String]),
-                );
-            }
-            if name == "http_error_response" {
-                let code = lower(b, &arguments[0], v, ids, m, l).0;
-                let message = lower(b, &arguments[1], v, ids, m, l).0;
-                let status = lower(b, &arguments[2], v, ids, m, l).0[0];
-                let field = lower(b, &arguments[3], v, ids, m, l).0;
-                let args = [
-                    code[0], code[1], message[0], message[1], status, field[0], field[1],
-                ];
-                let value = runtime_call(
-                    b,
-                    m,
-                    name,
-                    vec![
-                        AbiParam::new(types::I64),
-                        AbiParam::new(types::I64),
-                        AbiParam::new(types::I64),
-                        AbiParam::new(types::I64),
-                        AbiParam::new(types::I32),
-                        AbiParam::new(types::I64),
-                        AbiParam::new(types::I64),
-                    ],
-                    vec![AbiParam::new(types::I64)],
-                    &args,
-                )[0];
-                return (vec![value], Type::I64);
-            }
-            if name == "http_validation_response" {
-                let errors = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let value = runtime_call(
-                    b,
-                    m,
-                    name,
-                    vec![AbiParam::new(types::I64)],
-                    vec![AbiParam::new(types::I64)],
-                    &[errors],
-                )[0];
-                return (vec![value], Type::I64);
-            }
             if let Some((_, Type::Function(parameters, result))) = v.get(name) {
                 let mut args = Vec::new();
                 args.push(v[name].0[1]);
@@ -7440,112 +5232,6 @@ fn lower(
                     ),
                     _ => unreachable!(),
                 };
-            }
-            if name == "required"
-                || name == "optional"
-                || name == "string"
-                || name == "i64"
-                || name == "email"
-                || name == "min"
-                || name == "max"
-                || name == "rules"
-            {
-                if name == "required" {
-                    return (vec![b.ins().iconst(types::I64, 1)], Type::I64);
-                }
-                if name == "optional" {
-                    return (vec![b.ins().iconst(types::I64, 2)], Type::I64);
-                }
-                if name == "string" {
-                    return (vec![b.ins().iconst(types::I64, 4)], Type::I64);
-                }
-                if name == "i64" {
-                    return (vec![b.ins().iconst(types::I64, 8)], Type::I64);
-                }
-                if name == "email" {
-                    return (vec![b.ins().iconst(types::I64, 16)], Type::I64);
-                }
-                if name == "min" || name == "max" {
-                    let value = lower(b, &arguments[0], v, ids, m, l).0[0];
-                    let value = b.ins().sextend(types::I64, value);
-                    let shifted = b.ins().ishl_imm(value, 32);
-                    return (
-                        vec![b.ins().bor_imm(
-                            shifted,
-                            if name == "min" {
-                                0x100000000i64
-                            } else {
-                                0x200000000i64
-                            },
-                        )],
-                        Type::I64,
-                    );
-                }
-                let mut result = b.ins().iconst(types::I64, 0);
-                for argument in arguments {
-                    let lowered = lower(b, argument, v, ids, m, l).0[0];
-                    result = b.ins().bor(result, lowered);
-                }
-                return (vec![result], Type::I64);
-            }
-            if name == "validate" && !ids.contains_key(name) {
-                let input = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let schema = lower(b, &arguments[1], v, ids, m, l).0[0];
-                let result = runtime_call(
-                    b,
-                    m,
-                    "xenith_http_validate_nested",
-                    vec![AbiParam::new(types::I64); 2],
-                    vec![AbiParam::new(types::I64)],
-                    &[input, schema],
-                )[0];
-                return (
-                    vec![result],
-                    Type::Map(Box::new(Type::String), Box::new(Type::String)),
-                );
-            }
-            if name == "http_rule_required"
-                || name == "http_rule_optional"
-                || name == "http_rule_string"
-                || name == "http_rule_i64"
-                || name == "http_rule_email"
-            {
-                let value =
-                    runtime_call(b, m, name, vec![], vec![AbiParam::new(types::I64)], &[])[0];
-                return (vec![value], Type::I64);
-            }
-            if name == "http_validate" {
-                let args = arguments
-                    .iter()
-                    .flat_map(|argument| lower(b, argument, v, ids, m, l).0)
-                    .collect::<Vec<_>>();
-                let value = runtime_call(
-                    b,
-                    m,
-                    name,
-                    vec![AbiParam::new(types::I64); args.len()],
-                    vec![AbiParam::new(types::I64)],
-                    &args,
-                )[0];
-                return (
-                    vec![value],
-                    Type::Map(Box::new(Type::String), Box::new(Type::String)),
-                );
-            }
-            if name == "http_rule_min" || name == "http_rule_max" || name == "http_rules" {
-                let args = arguments
-                    .iter()
-                    .flat_map(|argument| lower(b, argument, v, ids, m, l).0)
-                    .collect::<Vec<_>>();
-                let value = runtime_call(
-                    b,
-                    m,
-                    name,
-                    vec![AbiParam::new(types::I64); args.len()],
-                    vec![AbiParam::new(types::I64)],
-                    &args,
-                )[0];
-                return (vec![value], Type::I64);
             }
             if name == "append" && !ids.contains_key(name) {
                 let (list, Type::List(element)) = lower(b, &arguments[0], v, ids, m, l) else {
@@ -8680,12 +6366,11 @@ fn lower_index_assignment(
     let lowered_value = lower(b, value, values, ids, m, layouts);
     if matches!(collection_type, Type::Map(_, _)) {
         let (width, lanes) = return_layout(&element_type, layouts);
-        let buffer = b.create_sized_stack_slot(StackSlotData::new(
-            StackSlotKind::ExplicitSlot,
-            width,
-            3,
-        ));
-        let pointer = b.ins().stack_addr(m.target_config().pointer_type(), buffer, 0);
+        let buffer =
+            b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, width, 3));
+        let pointer = b
+            .ins()
+            .stack_addr(m.target_config().pointer_type(), buffer, 0);
         for (item, (_, offset)) in lowered_value.0.iter().copied().zip(lanes.iter()) {
             b.ins().store(MemFlags::new(), item, pointer, *offset);
         }
@@ -8711,7 +6396,14 @@ fn lower_index_assignment(
             &[raw[0], index[0], index[1], pointer],
         );
         release_owned_temporary_with_layouts(b, base, &raw, &collection_type, m, layouts);
-        release_owned_temporary_with_layouts(b, value, &lowered_value.0, &lowered_value.1, m, layouts);
+        release_owned_temporary_with_layouts(
+            b,
+            value,
+            &lowered_value.0,
+            &lowered_value.1,
+            m,
+            layouts,
+        );
         return;
     }
     if element_type == Type::Bytes {
@@ -8720,7 +6412,11 @@ fn lower_index_assignment(
         b.ins().store(MemFlags::new(), narrowed, pointer, 0);
         return;
     }
-    for (item, (_, offset)) in lowered_value.0.into_iter().zip(return_layout(&element_type, layouts).1) {
+    for (item, (_, offset)) in lowered_value
+        .0
+        .into_iter()
+        .zip(return_layout(&element_type, layouts).1)
+    {
         b.ins().store(MemFlags::new(), item, pointer, offset);
     }
 }

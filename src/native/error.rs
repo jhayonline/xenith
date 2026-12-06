@@ -72,7 +72,10 @@ impl fmt::Display for NativeError {
                 let mut first = true;
                 for (path, source, diagnostics) in entries {
                     for diagnostic in diagnostics {
-                        if !first { writeln!(f)?; writeln!(f)?; }
+                        if !first {
+                            writeln!(f)?;
+                            writeln!(f)?;
+                        }
                         first = false;
                         render_diagnostic(f, path, source, diagnostic)?;
                     }
@@ -179,7 +182,12 @@ fn diagnostic_help(message: &str) -> Option<(&'static str, Option<&'static str>)
             Some("check the spelling, or declare it with `let` before using it"),
         ))
     } else if message.starts_with("unknown function `") {
-        Some(("the compiler cannot find a function with this name", Some("check the function name and import it with `grab { name } from \"module\"` if it lives in another file")))
+        Some((
+            "the compiler cannot find a function with this name",
+            Some(
+                "check the function name and import it with `grab { name } from \"module\"` if it lives in another file",
+            ),
+        ))
     } else if message.starts_with("immutable binding `") {
         Some((
             "this binding cannot be assigned to after it is created",
@@ -211,7 +219,10 @@ fn diagnostic_help(message: &str) -> Option<(&'static str, Option<&'static str>)
             Some("check the annotation and the value assigned to it"),
         ))
     } else if message.starts_with("closures cannot capture mutable binding") {
-        Some(("native closures copy captured values when they are created, so mutable captures would become stale", Some("capture an immutable value, or pass the changing value as a function argument")))
+        Some((
+            "native closures copy captured values when they are created, so mutable captures would become stale",
+            Some("capture an immutable value, or pass the changing value as a function argument"),
+        ))
     } else if message == "division by zero" {
         Some((
             "the divisor is known to be zero",
@@ -220,7 +231,9 @@ fn diagnostic_help(message: &str) -> Option<(&'static str, Option<&'static str>)
     } else if message.starts_with("closure reference cycle") {
         Some((
             "reference counting cannot reclaim a cycle of closures that own one another",
-            Some("capture an immutable value or pass the function as an argument instead of storing a closure back into its own environment"),
+            Some(
+                "capture an immutable value or pass the function as an argument instead of storing a closure back into its own environment",
+            ),
         ))
     } else if message.starts_with("unknown struct") {
         Some((

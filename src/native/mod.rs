@@ -2,11 +2,10 @@ pub mod cache;
 pub mod check;
 pub mod codegen;
 pub mod error;
+pub mod orm;
 pub mod project;
 pub mod runtime;
 pub mod syntax;
-pub mod orm;
-pub mod http;
 pub use error::NativeError;
 use std::{collections::HashMap, fs, path::PathBuf, process::Command};
 pub struct BuildArtifact {
@@ -63,37 +62,6 @@ fn imported_origin<'a>(
                 || source.contains(&format!("enum {name}"))
         })
         .map(|(path, source)| (path, source))
-}
-
-fn attach_import_context(
-    paths: &[PathBuf],
-    main: &PathBuf,
-    diagnostics: &mut [syntax::Diagnostic],
-) {
-    let sources: Vec<_> = paths
-        .iter()
-        .filter(|path| *path != main)
-        .filter_map(|path| fs::read_to_string(path).ok().map(|source| (path, source)))
-        .collect();
-    for diagnostic in diagnostics.iter_mut() {
-        let Some((_, tail)) = diagnostic.message.split_once('`') else {
-            continue;
-        };
-        let Some((name, _)) = tail.split_once('`') else {
-            continue;
-        };
-        if let Some((path, _)) = sources.iter().find(|(_, source)| {
-            source.contains(&format!("fn {name}"))
-                || source.contains(&format!("struct {name}"))
-                || source.contains(&format!("enum {name}"))
-        }) {
-            diagnostic.message = format!(
-                "{} (in imported module `{}`)",
-                diagnostic.message,
-                path.display()
-            );
-        }
-    }
 }
 
 fn attach_name_spans(source: &str, diagnostics: &mut [syntax::Diagnostic]) {

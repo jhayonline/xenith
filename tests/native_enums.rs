@@ -1,6 +1,10 @@
 use std::path::Path;
-use xenith::native::{check::check, codegen::{emit_object, link_host}, syntax::parse};
 use std::process::Command;
+use xenith::native::{
+    check::check,
+    codegen::{emit_object, link_host},
+    syntax::parse,
+};
 
 #[test]
 fn parses_native_enum_declarations_and_unit_variants() {
@@ -16,7 +20,8 @@ fn parses_native_enum_declarations_and_unit_variants() {
 
 #[test]
 fn compiles_native_unit_enum_variant() {
-    let source = "enum Color { Red, Green } fn main() -> i32 { let color: Color = Color::Green return 42 }";
+    let source =
+        "enum Color { Red, Green } fn main() -> i32 { let color: Color = Color::Green return 42 }";
     let program = parse(Path::new("src/main.xen"), source).unwrap();
     let typed = check(&program).unwrap();
     let directory = tempfile::tempdir().unwrap();

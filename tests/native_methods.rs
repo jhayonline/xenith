@@ -1,5 +1,9 @@
 use std::{path::Path, process::Command};
-use xenith::native::{check::check, codegen::{emit_object, link_host}, syntax::parse};
+use xenith::native::{
+    check::check,
+    codegen::{emit_object, link_host},
+    syntax::parse,
+};
 
 #[test]
 fn compiles_receiver_style_native_method_calls() {

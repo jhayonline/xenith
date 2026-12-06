@@ -1,2 +1,0 @@
-let m: map<string,int> = {"a": 1}
-echo("{m["nope"]}")

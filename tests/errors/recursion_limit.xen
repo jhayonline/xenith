@@ -1,2 +1,0 @@
-method f(n: int) -> int { release f(n + 1) }
-echo("{f(1)}")

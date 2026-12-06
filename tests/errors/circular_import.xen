@@ -1,2 +1,0 @@
-grab { a_thing } from "cycle_support_a"
-echo("{a_thing()}")

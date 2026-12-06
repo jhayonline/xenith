@@ -1,2 +1,0 @@
-let xs: list<int> = [1]
-let v: int = xs["key"]

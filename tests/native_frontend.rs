@@ -1305,5 +1305,8 @@ fn unary_operators_apply_after_indexing() {
             return 2 - -values[1] \
         }",
     );
-    assert_eq!(Command::new(&artifact.executable).status().unwrap().code(), Some(42));
+    assert_eq!(
+        Command::new(&artifact.executable).status().unwrap().code(),
+        Some(42)
+    );
 }

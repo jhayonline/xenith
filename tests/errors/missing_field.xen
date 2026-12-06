@@ -1,2 +1,0 @@
-struct P { x: int, y: int }
-let p: P = P { x: 1 }

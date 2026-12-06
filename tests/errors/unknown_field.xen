@@ -1,2 +1,0 @@
-struct P { x: int }
-let p: P = P { x: 1, z: 2 }

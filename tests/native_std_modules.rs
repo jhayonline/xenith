@@ -13,7 +13,11 @@ fn run(source: &str, directory: &tempfile::TempDir, arguments: &[&str]) -> Optio
     let executable = directory.path().join("main");
     xenith::native::codegen::emit_object(&typed, &object).unwrap();
     xenith::native::codegen::link_host(&object, &executable).unwrap();
-    Command::new(executable).args(arguments).status().unwrap().code()
+    Command::new(executable)
+        .args(arguments)
+        .status()
+        .unwrap()
+        .code()
 }
 
 #[test]

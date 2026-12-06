@@ -1,8 +1,0 @@
-method add(a: int, b: int) -> int {
-    release a + b
-}
-
-let x: string = "5"
-let y: int = 10
-let result: int = add(x, y)
-echo(result)

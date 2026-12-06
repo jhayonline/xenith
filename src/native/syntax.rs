@@ -492,9 +492,20 @@ impl Parser {
                 if self.peek() == Some("<") {
                     self.take();
                     let mut arguments = vec![self.ty()?];
-                    while self.peek() == Some(",") { self.take(); arguments.push(self.ty()?); }
+                    while self.peek() == Some(",") {
+                        self.take();
+                        arguments.push(self.ty()?);
+                    }
                     self.need(">")?;
-                    Ok(Type::Named(format!("{}__{}", name, arguments.iter().map(type_key).collect::<Vec<_>>().join("__"))))
+                    Ok(Type::Named(format!(
+                        "{}__{}",
+                        name,
+                        arguments
+                            .iter()
+                            .map(type_key)
+                            .collect::<Vec<_>>()
+                            .join("__")
+                    )))
                 } else {
                     Ok(Type::Named(name.to_owned()))
                 }
@@ -515,10 +526,20 @@ impl Parser {
         while self.peek() != Some(">") {
             let name = self.identifier("type parameter")?;
             if names.contains(&name) {
-                return Err(vec![Diagnostic::at(format!("duplicate type parameter `{name}`"), self.previous_location())]);
+                return Err(vec![Diagnostic::at(
+                    format!("duplicate type parameter `{name}`"),
+                    self.previous_location(),
+                )]);
             }
             names.push(name);
-            if self.peek() == Some(",") { self.take(); } else if self.peek() != Some(">") { return Err(vec![Diagnostic::at("expected `,` or `>` after type parameter", self.location())]); }
+            if self.peek() == Some(",") {
+                self.take();
+            } else if self.peek() != Some(">") {
+                return Err(vec![Diagnostic::at(
+                    "expected `,` or `>` after type parameter",
+                    self.location(),
+                )]);
+            }
         }
         self.need(">")?;
         Ok(names)
@@ -612,7 +633,10 @@ impl Parser {
                         }
                     };
                     let mut ty = ty;
-                    let generic_names = type_params.iter().cloned().collect::<std::collections::HashSet<_>>();
+                    let generic_names = type_params
+                        .iter()
+                        .cloned()
+                        .collect::<std::collections::HashSet<_>>();
                     genericize_type(&mut ty, &generic_names);
                     fields.push(Field { name: field, ty });
                     if self.tokens.get(self.i).map(String::as_str) == Some(",") {
@@ -653,8 +677,17 @@ impl Parser {
                     } else {
                         vec![]
                     };
-                    let generic_names = type_params.iter().cloned().collect::<std::collections::HashSet<_>>();
-                    let payload = payload.into_iter().map(|mut ty| { genericize_type(&mut ty, &generic_names); ty }).collect();
+                    let generic_names = type_params
+                        .iter()
+                        .cloned()
+                        .collect::<std::collections::HashSet<_>>();
+                    let payload = payload
+                        .into_iter()
+                        .map(|mut ty| {
+                            genericize_type(&mut ty, &generic_names);
+                            ty
+                        })
+                        .collect();
                     variants.push(EnumVariant {
                         name: variant_name,
                         payload,
@@ -1361,9 +1394,20 @@ impl Parser {
         if self.has_generic_suffix() {
             self.take();
             let mut arguments = vec![self.ty()?];
-            while self.peek() == Some(",") { self.take(); arguments.push(self.ty()?); }
+            while self.peek() == Some(",") {
+                self.take();
+                arguments.push(self.ty()?);
+            }
             self.need(">")?;
-            s = format!("{}__{}", s, arguments.iter().map(type_key).collect::<Vec<_>>().join("__"));
+            s = format!(
+                "{}__{}",
+                s,
+                arguments
+                    .iter()
+                    .map(type_key)
+                    .collect::<Vec<_>>()
+                    .join("__")
+            );
         }
         if self.tokens.get(self.i).map(String::as_str) == Some(".")
             && self.tokens.get(self.i + 2).map(String::as_str) == Some("{")
@@ -1426,9 +1470,20 @@ impl Parser {
         } else if self.has_generic_suffix() {
             self.take();
             let mut arguments = vec![self.ty()?];
-            while self.peek() == Some(",") { self.take(); arguments.push(self.ty()?); }
+            while self.peek() == Some(",") {
+                self.take();
+                arguments.push(self.ty()?);
+            }
             self.need(">")?;
-            let specialized = format!("{}__{}", s, arguments.iter().map(type_key).collect::<Vec<_>>().join("__"));
+            let specialized = format!(
+                "{}__{}",
+                s,
+                arguments
+                    .iter()
+                    .map(type_key)
+                    .collect::<Vec<_>>()
+                    .join("__")
+            );
             if self.peek() == Some("{") {
                 self.take();
                 let mut fields = vec![];
@@ -1437,10 +1492,15 @@ impl Parser {
                     self.need(":")?;
                     let value = self.expr()?;
                     fields.push((field, value));
-                    if self.peek() == Some(",") { self.take(); }
+                    if self.peek() == Some(",") {
+                        self.take();
+                    }
                 }
                 self.need("}")?;
-                Ok(Expr::StructLiteral { name: specialized, fields })
+                Ok(Expr::StructLiteral {
+                    name: specialized,
+                    fields,
+                })
             } else {
                 Ok(Expr::Name(specialized))
             }
@@ -1537,9 +1597,25 @@ fn genericize_type(ty: &mut Type, names: &std::collections::HashSet<String>) {
 
 fn type_key(ty: &Type) -> String {
     match ty {
-        Type::I32 => "i32".into(), Type::I64 => "i64".into(), Type::Float => "float".into(), Type::Bool => "bool".into(), Type::Null => "null".into(), Type::String => "string".into(), Type::Bytes => "bytes".into(),
+        Type::I32 => "i32".into(),
+        Type::I64 => "i64".into(),
+        Type::Float => "float".into(),
+        Type::Bool => "bool".into(),
+        Type::Null => "null".into(),
+        Type::String => "string".into(),
+        Type::Bytes => "bytes".into(),
         Type::Named(name) | Type::Generic(name) => name.clone(),
-        Type::List(inner) => format!("list_{}", type_key(inner)), Type::Map(key, value) => format!("map_{}_{}", type_key(key), type_key(value)), Type::Tuple(items) => format!("tuple_{}", items.iter().map(type_key).collect::<Vec<_>>().join("_")), Type::Function(params, result) => format!("fn_{}_{}", params.iter().map(type_key).collect::<Vec<_>>().join("_"), type_key(result)),
+        Type::List(inner) => format!("list_{}", type_key(inner)),
+        Type::Map(key, value) => format!("map_{}_{}", type_key(key), type_key(value)),
+        Type::Tuple(items) => format!(
+            "tuple_{}",
+            items.iter().map(type_key).collect::<Vec<_>>().join("_")
+        ),
+        Type::Function(params, result) => format!(
+            "fn_{}_{}",
+            params.iter().map(type_key).collect::<Vec<_>>().join("_"),
+            type_key(result)
+        ),
     }
 }
 

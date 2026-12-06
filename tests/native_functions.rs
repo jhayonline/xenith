@@ -112,9 +112,11 @@ fn compiles_native_closure_captures_with_arc_cleanup() {
     let object = dir.path().join("main.o");
     emit_object(&checked, &object).unwrap();
     let object_bytes = std::fs::read(&object).unwrap();
-    assert!(object_bytes
-        .windows(b"xenith_closure_set_mask".len())
-        .any(|window| window == b"xenith_closure_set_mask"));
+    assert!(
+        object_bytes
+            .windows(b"xenith_closure_set_mask".len())
+            .any(|window| window == b"xenith_closure_set_mask")
+    );
     let executable = dir.path().join("main");
     link_host(&object, &executable).unwrap();
     assert_eq!(Command::new(executable).status().unwrap().code(), Some(41));
@@ -187,7 +189,9 @@ fn compiles_deeply_nested_expressions_on_a_small_caller_stack() {
     // so a ten-term condition used to abort the whole test binary. Forty terms
     // is well past that and inside what parse and check manage on 2 MB.
     let condition = vec!["x == 1i64"; 40].join(" && ");
-    let source = format!("fn main() -> i32 {{ let x: i64 = 1i64 if ({condition}) {{ return 42 }} return 1 }}");
+    let source = format!(
+        "fn main() -> i32 {{ let x: i64 = 1i64 if ({condition}) {{ return 42 }} return 1 }}"
+    );
     let program = parse(Path::new("main.xen"), &source).unwrap();
     let typed = check(&program).unwrap();
     let directory = tempfile::tempdir().unwrap();

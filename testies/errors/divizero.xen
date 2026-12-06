@@ -1,3 +1,0 @@
-# Test division by zero
-let result: int = 10 / 0
-echo(result)

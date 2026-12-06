@@ -1,5 +1,9 @@
 use std::{fs, path::Path, process::Command};
-use xenith::native::{check::check, codegen::{emit_object, link_host}, syntax::parse};
+use xenith::native::{
+    check::check,
+    codegen::{emit_object, link_host},
+    syntax::parse,
+};
 
 #[test]
 fn native_db_pool_acquires_and_releases_bounded_connections() {

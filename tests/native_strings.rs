@@ -1,9 +1,14 @@
 use std::{path::Path, process::Command};
-use xenith::native::{check::check, codegen::{emit_object, link_host}, syntax::parse};
+use xenith::native::{
+    check::check,
+    codegen::{emit_object, link_host},
+    syntax::parse,
+};
 
 #[test]
 fn compiles_native_string_interpolation() {
-    let source = "fn main() -> i32 { let name: string = \"xenith\" echo(\"hello {name}\") return 42 }";
+    let source =
+        "fn main() -> i32 { let name: string = \"xenith\" echo(\"hello {name}\") return 42 }";
     let program = parse(Path::new("src/main.xen"), source).unwrap();
     let typed = check(&program).unwrap();
     let directory = tempfile::tempdir().unwrap();

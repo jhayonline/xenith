@@ -5,8 +5,8 @@
 //! the migration description typed and deterministic before a driver is
 //! involved.
 
-use std::fmt;
 use std::collections::BTreeMap;
+use std::fmt;
 
 #[derive(Debug)]
 pub enum DatabaseError {
@@ -25,7 +25,9 @@ impl fmt::Display for DatabaseError {
 
 impl std::error::Error for DatabaseError {}
 impl From<rusqlite::Error> for DatabaseError {
-    fn from(error: rusqlite::Error) -> Self { Self::Sqlite(error) }
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Sqlite(error)
+    }
 }
 
 pub type Row = BTreeMap<String, Value>;
@@ -66,27 +68,64 @@ pub struct ModelSchema {
 
 impl ModelSchema {
     pub fn new(name: impl Into<String>, table: impl Into<String>) -> Self {
-        Self { name: name.into(), table: table.into(), fields: Vec::new(), relations: Vec::new() }
+        Self {
+            name: name.into(),
+            table: table.into(),
+            fields: Vec::new(),
+            relations: Vec::new(),
+        }
     }
 
     pub fn field(&mut self, name: impl Into<String>, ty: ColumnType) -> &mut Self {
-        self.fields.push(ModelField { name: name.into(), ty });
+        self.fields.push(ModelField {
+            name: name.into(),
+            ty,
+        });
         self
     }
 
-    pub fn belongs_to(&mut self, name: impl Into<String>, table: impl Into<String>, foreign_key: impl Into<String>) -> &mut Self {
-        self.relations.push(ModelRelation { name: name.into(), table: table.into(), foreign_key: foreign_key.into(), kind: RelationKind::BelongsTo });
+    pub fn belongs_to(
+        &mut self,
+        name: impl Into<String>,
+        table: impl Into<String>,
+        foreign_key: impl Into<String>,
+    ) -> &mut Self {
+        self.relations.push(ModelRelation {
+            name: name.into(),
+            table: table.into(),
+            foreign_key: foreign_key.into(),
+            kind: RelationKind::BelongsTo,
+        });
         self
     }
 
-    pub fn has_many(&mut self, name: impl Into<String>, table: impl Into<String>, foreign_key: impl Into<String>) -> &mut Self {
-        self.relations.push(ModelRelation { name: name.into(), table: table.into(), foreign_key: foreign_key.into(), kind: RelationKind::HasMany });
+    pub fn has_many(
+        &mut self,
+        name: impl Into<String>,
+        table: impl Into<String>,
+        foreign_key: impl Into<String>,
+    ) -> &mut Self {
+        self.relations.push(ModelRelation {
+            name: name.into(),
+            table: table.into(),
+            foreign_key: foreign_key.into(),
+            kind: RelationKind::HasMany,
+        });
         self
     }
 
-    pub fn hydrate(&self, row: Row, relations: BTreeMap<String, Vec<Row>>) -> Result<HydratedModel, DatabaseError> {
+    pub fn hydrate(
+        &self,
+        row: Row,
+        relations: BTreeMap<String, Vec<Row>>,
+    ) -> Result<HydratedModel, DatabaseError> {
         for field in &self.fields {
-            let value = row.get(&field.name).ok_or_else(|| DatabaseError::InvalidValue(format!("{} is missing field `{}`", self.name, field.name)))?;
+            let value = row.get(&field.name).ok_or_else(|| {
+                DatabaseError::InvalidValue(format!(
+                    "{} is missing field `{}`",
+                    self.name, field.name
+                ))
+            })?;
             let valid = match (&field.ty, value) {
                 (ColumnType::Integer, Value::Integer(_))
                 | (ColumnType::Text, Value::Text(_))
@@ -95,18 +134,29 @@ impl ModelSchema {
                 | (ColumnType::Bytes, Value::Bytes(_)) => true,
                 _ => false,
             };
-            if !valid { return Err(DatabaseError::InvalidValue(format!("{} field `{}` has the wrong type", self.name, field.name))); }
+            if !valid {
+                return Err(DatabaseError::InvalidValue(format!(
+                    "{} field `{}` has the wrong type",
+                    self.name, field.name
+                )));
+            }
         }
         for relation in &self.relations {
             if let Some(rows) = relations.get(&relation.name) {
                 for related in rows {
                     if !related.contains_key(&relation.foreign_key) {
-                        return Err(DatabaseError::InvalidValue(format!("relation `{}` is missing foreign key `{}`", relation.name, relation.foreign_key)));
+                        return Err(DatabaseError::InvalidValue(format!(
+                            "relation `{}` is missing foreign key `{}`",
+                            relation.name, relation.foreign_key
+                        )));
                     }
                 }
             }
         }
-        Ok(HydratedModel { fields: row, relations })
+        Ok(HydratedModel {
+            fields: row,
+            relations,
+        })
     }
 }
 
@@ -116,11 +166,15 @@ pub struct SqliteDatabase {
 
 impl SqliteDatabase {
     pub fn open(path: impl AsRef<std::path::Path>) -> Result<Self, DatabaseError> {
-        Ok(Self { connection: rusqlite::Connection::open(path)? })
+        Ok(Self {
+            connection: rusqlite::Connection::open(path)?,
+        })
     }
 
     pub fn memory() -> Result<Self, DatabaseError> {
-        Ok(Self { connection: rusqlite::Connection::open_in_memory()? })
+        Ok(Self {
+            connection: rusqlite::Connection::open_in_memory()?,
+        })
     }
 
     pub fn apply(&self, schema: &SchemaPlan) -> Result<(), DatabaseError> {
@@ -141,23 +195,44 @@ impl SqliteDatabase {
             [name],
             |row| row.get(0),
         )?;
-        if already_applied != 0 { return Ok(false); }
+        if already_applied != 0 {
+            return Ok(false);
+        }
         let transaction = self.connection.unchecked_transaction()?;
-        for statement in schema.statements() { transaction.execute_batch(&statement)?; }
-        transaction.execute("INSERT INTO \"__xenith_migrations\" (\"name\") VALUES (?1)", [name])?;
+        for statement in schema.statements() {
+            transaction.execute_batch(&statement)?;
+        }
+        transaction.execute(
+            "INSERT INTO \"__xenith_migrations\" (\"name\") VALUES (?1)",
+            [name],
+        )?;
         transaction.commit()?;
         Ok(true)
     }
 
     pub fn execute(&self, query: &QueryPlan) -> Result<usize, DatabaseError> {
-        let values = query.parameters.iter().map(to_sql_value).collect::<Result<Vec<_>, _>>()?;
-        Ok(self.connection.execute(&query.sql, rusqlite::params_from_iter(values))?)
+        let values = query
+            .parameters
+            .iter()
+            .map(to_sql_value)
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(self
+            .connection
+            .execute(&query.sql, rusqlite::params_from_iter(values))?)
     }
 
     pub fn rows(&self, query: &QueryPlan) -> Result<Vec<Row>, DatabaseError> {
-        let values = query.parameters.iter().map(to_sql_value).collect::<Result<Vec<_>, _>>()?;
+        let values = query
+            .parameters
+            .iter()
+            .map(to_sql_value)
+            .collect::<Result<Vec<_>, _>>()?;
         let mut statement = self.connection.prepare(&query.sql)?;
-        let columns: Vec<String> = statement.column_names().iter().map(|name| (*name).to_owned()).collect();
+        let columns: Vec<String> = statement
+            .column_names()
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect();
         let rows = statement.query_map(rusqlite::params_from_iter(values), |row| {
             let mut result = Row::new();
             for (index, name) in columns.iter().enumerate() {
@@ -165,19 +240,32 @@ impl SqliteDatabase {
             }
             Ok(result)
         })?;
-        rows.collect::<Result<Vec<_>, rusqlite::Error>>().map_err(DatabaseError::from)
+        rows.collect::<Result<Vec<_>, rusqlite::Error>>()
+            .map_err(DatabaseError::from)
     }
 
     pub fn load_model(&self, model: &ModelSchema, id: i64) -> Result<HydratedModel, DatabaseError> {
         let base_rows = self.rows(&Store::new(&model.table).find(id))?;
-        let row = base_rows.into_iter().next().ok_or_else(|| DatabaseError::InvalidValue(format!("{} with id {} was not found", model.name, id)))?;
+        let row = base_rows.into_iter().next().ok_or_else(|| {
+            DatabaseError::InvalidValue(format!("{} with id {} was not found", model.name, id))
+        })?;
         let mut related = BTreeMap::new();
         for relation in &model.relations {
             let rows = match relation.kind {
-                RelationKind::HasMany => self.rows(&Store::new(&relation.table).where_eq(&relation.foreign_key, Value::Integer(id)))?,
+                RelationKind::HasMany => self.rows(
+                    &Store::new(&relation.table)
+                        .where_eq(&relation.foreign_key, Value::Integer(id)),
+                )?,
                 RelationKind::BelongsTo => match row.get(&relation.foreign_key) {
-                    Some(Value::Integer(foreign_id)) => self.rows(&Store::new(&relation.table).find(*foreign_id))?,
-                    Some(_) => return Err(DatabaseError::InvalidValue(format!("{} relation key `{}` is not an integer", relation.name, relation.foreign_key))),
+                    Some(Value::Integer(foreign_id)) => {
+                        self.rows(&Store::new(&relation.table).find(*foreign_id))?
+                    }
+                    Some(_) => {
+                        return Err(DatabaseError::InvalidValue(format!(
+                            "{} relation key `{}` is not an integer",
+                            relation.name, relation.foreign_key
+                        )));
+                    }
                     None => Vec::new(),
                 },
             };
@@ -202,7 +290,9 @@ fn from_sql_value(value: rusqlite::types::ValueRef<'_>) -> Value {
         rusqlite::types::ValueRef::Null => Value::Null,
         rusqlite::types::ValueRef::Integer(value) => Value::Integer(value),
         rusqlite::types::ValueRef::Real(value) => Value::Text(value.to_string()),
-        rusqlite::types::ValueRef::Text(value) => Value::Text(String::from_utf8_lossy(value).into_owned()),
+        rusqlite::types::ValueRef::Text(value) => {
+            Value::Text(String::from_utf8_lossy(value).into_owned())
+        }
         rusqlite::types::ValueRef::Blob(value) => Value::Bytes(value.to_vec()),
     }
 }
@@ -228,32 +318,55 @@ pub struct Store {
 }
 
 impl Store {
-    pub fn new(table: impl Into<String>) -> Self { Self { table: table.into() } }
+    pub fn new(table: impl Into<String>) -> Self {
+        Self {
+            table: table.into(),
+        }
+    }
 
     pub fn find(&self, id: i64) -> QueryPlan {
         QueryPlan {
-            sql: format!("SELECT * FROM {} WHERE \"id\" = ? LIMIT 1", ident(&self.table)),
+            sql: format!(
+                "SELECT * FROM {} WHERE \"id\" = ? LIMIT 1",
+                ident(&self.table)
+            ),
             parameters: vec![Value::Integer(id)],
         }
     }
 
     pub fn all(&self) -> QueryPlan {
-        QueryPlan { sql: format!("SELECT * FROM {}", ident(&self.table)), parameters: vec![] }
+        QueryPlan {
+            sql: format!("SELECT * FROM {}", ident(&self.table)),
+            parameters: vec![],
+        }
     }
 
     pub fn where_eq(&self, field: impl AsRef<str>, value: Value) -> QueryPlan {
         QueryPlan {
-            sql: format!("SELECT * FROM {} WHERE {} = ?", ident(&self.table), ident(field.as_ref())),
+            sql: format!(
+                "SELECT * FROM {} WHERE {} = ?",
+                ident(&self.table),
+                ident(field.as_ref())
+            ),
             parameters: vec![value],
         }
     }
 
     pub fn insert(&self, fields: impl IntoIterator<Item = (String, Value)>) -> QueryPlan {
         let fields: Vec<_> = fields.into_iter().collect();
-        let names = fields.iter().map(|(name, _)| ident(name)).collect::<Vec<_>>().join(", ");
-        let placeholders = std::iter::repeat_n("?", fields.len()).collect::<Vec<_>>().join(", ");
+        let names = fields
+            .iter()
+            .map(|(name, _)| ident(name))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let placeholders = std::iter::repeat_n("?", fields.len())
+            .collect::<Vec<_>>()
+            .join(", ");
         QueryPlan {
-            sql: format!("INSERT INTO {} ({names}) VALUES ({placeholders})", ident(&self.table)),
+            sql: format!(
+                "INSERT INTO {} ({names}) VALUES ({placeholders})",
+                ident(&self.table)
+            ),
             parameters: fields.into_iter().map(|(_, value)| value).collect(),
         }
     }
@@ -300,15 +413,27 @@ impl Column {
         }
     }
 
-    pub fn unique(&mut self) -> &mut Self { self.is_unique = true; self }
-    pub fn nullable(&mut self) -> &mut Self { self.nullable = true; self }
-    pub fn required(&mut self) -> &mut Self { self.nullable = false; self }
+    pub fn unique(&mut self) -> &mut Self {
+        self.is_unique = true;
+        self
+    }
+    pub fn nullable(&mut self) -> &mut Self {
+        self.nullable = true;
+        self
+    }
+    pub fn required(&mut self) -> &mut Self {
+        self.nullable = false;
+        self
+    }
     pub fn default(&mut self, value: impl Into<String>) -> &mut Self {
         self.default = Some(value.into());
         self
     }
     pub fn references(&mut self, table: impl Into<String>, column: impl Into<String>) -> &mut Self {
-        self.references = Some(ForeignKey { table: table.into(), column: column.into() });
+        self.references = Some(ForeignKey {
+            table: table.into(),
+            column: column.into(),
+        });
         self
     }
 }
@@ -321,7 +446,10 @@ pub struct Table {
 
 impl Table {
     pub fn new(name: impl Into<String>) -> Self {
-        Self { name: name.into(), columns: Vec::new() }
+        Self {
+            name: name.into(),
+            columns: Vec::new(),
+        }
     }
 
     pub fn id(&mut self) -> &mut Column {
@@ -374,7 +502,9 @@ pub struct SchemaPlan {
 }
 
 impl SchemaPlan {
-    pub fn new() -> Self { Self::default() }
+    pub fn new() -> Self {
+        Self::default()
+    }
 
     pub fn create(&mut self, name: impl Into<String>) -> &mut Table {
         self.creates.push(Table::new(name));
@@ -391,10 +521,19 @@ impl SchemaPlan {
     pub fn statements(&self) -> Vec<String> {
         let mut statements = Vec::with_capacity(self.creates.len() + self.drops.len());
         for table in &self.creates {
-            let columns = table.columns.iter().map(column_sql).collect::<Vec<_>>().join(", ");
+            let columns = table
+                .columns
+                .iter()
+                .map(column_sql)
+                .collect::<Vec<_>>()
+                .join(", ");
             statements.push(format!("CREATE TABLE {} ({})", ident(&table.name), columns));
         }
-        statements.extend(self.drops.iter().map(|name| format!("DROP TABLE {}", ident(name))));
+        statements.extend(
+            self.drops
+                .iter()
+                .map(|name| format!("DROP TABLE {}", ident(name))),
+        );
         statements
     }
 }
@@ -412,13 +551,27 @@ fn column_sql(column: &Column) -> String {
         ColumnType::Bytes => "BLOB",
     };
     let mut sql = format!("{} {}", ident(&column.name), ty);
-    if column.is_primary { sql.push_str(" PRIMARY KEY"); }
-    if column.is_generated { sql.push_str(" AUTOINCREMENT"); }
-    if column.is_unique { sql.push_str(" UNIQUE"); }
-    if !column.nullable { sql.push_str(" NOT NULL"); }
-    if let Some(default) = &column.default { sql.push_str(&format!(" DEFAULT {default}")); }
+    if column.is_primary {
+        sql.push_str(" PRIMARY KEY");
+    }
+    if column.is_generated {
+        sql.push_str(" AUTOINCREMENT");
+    }
+    if column.is_unique {
+        sql.push_str(" UNIQUE");
+    }
+    if !column.nullable {
+        sql.push_str(" NOT NULL");
+    }
+    if let Some(default) = &column.default {
+        sql.push_str(&format!(" DEFAULT {default}"));
+    }
     if let Some(reference) = &column.references {
-        sql.push_str(&format!(" REFERENCES {}({})", ident(&reference.table), ident(&reference.column)));
+        sql.push_str(&format!(
+            " REFERENCES {}({})",
+            ident(&reference.table),
+            ident(&reference.column)
+        ));
     }
     sql
 }

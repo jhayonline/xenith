@@ -61,7 +61,12 @@ fn native_nested_generic_calls_propagate_inferred_types() {
         "function identity<T>(value: T) -> T { return value }\nfunction twice<T>(value: T) -> T { return identity(identity(value)) }\nfunction main() -> i32 { return twice(42) }",
     );
     let output = xenith(&dir.path().join("app")).arg("run").output().unwrap();
-    assert_eq!(output.status.code(), Some(42), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(
+        output.status.code(),
+        Some(42),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]
@@ -70,7 +75,12 @@ fn native_generic_function_can_be_passed_as_a_typed_value() {
         "function apply(op: fn(i32) -> i32, value: i32) -> i32 { return op(value) }\nfunction identity<T>(value: T) -> T { return value }\nfunction main() -> i32 { return apply(identity, 42) }",
     );
     let output = xenith(&dir.path().join("app")).arg("run").output().unwrap();
-    assert_eq!(output.status.code(), Some(42), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(
+        output.status.code(),
+        Some(42),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]
@@ -79,7 +89,12 @@ fn native_generic_structs_specialize_field_layouts() {
         "struct Box<T> { value: T }\nfunction main() -> i32 { let box: Box<i32> = Box<i32> { value: 42 } return box.value }",
     );
     let output = xenith(&dir.path().join("app")).arg("run").output().unwrap();
-    assert_eq!(output.status.code(), Some(42), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(
+        output.status.code(),
+        Some(42),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]
@@ -88,7 +103,12 @@ fn native_generic_enums_specialize_variant_payloads() {
         "enum Maybe<T> { Some(T), None }\nfunction make() -> Maybe<i32> { return Maybe<i32>::Some(42) }\nfunction main() -> i32 { let value: Maybe<i32> = make() return 0 }",
     );
     let output = xenith(&dir.path().join("app")).arg("run").output().unwrap();
-    assert_eq!(output.status.code(), Some(0), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]
@@ -97,7 +117,12 @@ fn native_generic_structs_support_multiple_and_nested_type_arguments() {
         "struct Pair<K, V> { key: K, value: V }\nstruct Box<T> { value: T }\nfunction main() -> i32 { let pair: Pair<i32, string> = Pair<i32, string> { key: 42, value: \"ok\" } let boxed: Box<list<i32>> = Box<list<i32>> { value: [7] } return pair.key + boxed.value[0] - 7 }",
     );
     let output = xenith(&dir.path().join("app")).arg("run").output().unwrap();
-    assert_eq!(output.status.code(), Some(42), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(
+        output.status.code(),
+        Some(42),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]
@@ -106,7 +131,12 @@ fn native_map_specializes_a_typed_integer_callback() {
         "function main() -> i32 { let values: list<i32> = [1, 2, 3] let doubled: list<i32> = map(values, fn(value: i32) -> i32 => value * 2) return doubled[1] }",
     );
     let output = xenith(&dir.path().join("app")).arg("run").output().unwrap();
-    assert_eq!(output.status.code(), Some(4), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(
+        output.status.code(),
+        Some(4),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]
@@ -115,7 +145,12 @@ fn native_filter_specializes_a_typed_integer_predicate() {
         "function main() -> i32 { let values: list<i32> = [1, 2, 3] let evens: list<i32> = filter(values, fn(value: i32) -> bool => value > 1) return evens[0] }",
     );
     let output = xenith(&dir.path().join("app")).arg("run").output().unwrap();
-    assert_eq!(output.status.code(), Some(2), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]
@@ -124,7 +159,12 @@ fn native_contains_finds_a_typed_integer_in_a_list() {
         "function main() -> i32 { let values: list<i32> = [1, 2, 3] if (contains(values, 2)) { return 42 } return 1 }",
     );
     let output = xenith(&dir.path().join("app")).arg("run").output().unwrap();
-    assert_eq!(output.status.code(), Some(42), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(
+        output.status.code(),
+        Some(42),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]
@@ -133,7 +173,12 @@ fn native_contains_finds_a_string_in_a_list() {
         "function main() -> i32 { let values: list<string> = [\"ada\", \"grace\"] if (contains(values, \"grace\")) { return 42 } return 1 }",
     );
     let output = xenith(&dir.path().join("app")).arg("run").output().unwrap();
-    assert_eq!(output.status.code(), Some(42), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(
+        output.status.code(),
+        Some(42),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]
@@ -142,7 +187,12 @@ fn native_find_matches_a_string_predicate() {
         "function main() -> i32 { let values: list<string> = [\"ada\", \"grace\"] let index: i32 = find(values, fn(value: string) -> bool => value == \"grace\") if (index == 1) { return 42 } return index }",
     );
     let output = xenith(&dir.path().join("app")).arg("run").output().unwrap();
-    assert_eq!(output.status.code(), Some(42), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(
+        output.status.code(),
+        Some(42),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]
@@ -151,7 +201,12 @@ fn native_filter_keeps_strings_matching_a_predicate() {
         "function main() -> i32 { let values: list<string> = [\"ada\", \"grace\"] let filtered: list<string> = filter(values, fn(value: string) -> bool => value == \"grace\") if (filtered[0] == \"grace\") { return 42 } return 1 }",
     );
     let output = xenith(&dir.path().join("app")).arg("run").output().unwrap();
-    assert_eq!(output.status.code(), Some(42), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(
+        output.status.code(),
+        Some(42),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]
@@ -160,7 +215,12 @@ fn native_filter_keeps_string_slices_alive_after_a_temporary_input_is_released()
         "function main() -> i32 { let filtered: list<string> = filter([\"ada\", \"grace\"], fn(value: string) -> bool => value == \"grace\") if (filtered[0] == \"grace\") { return 42 } return 1 }",
     );
     let output = xenith(&dir.path().join("app")).arg("run").output().unwrap();
-    assert_eq!(output.status.code(), Some(42), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(
+        output.status.code(),
+        Some(42),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]
@@ -169,7 +229,12 @@ fn native_find_returns_matching_index_or_minus_one() {
         "function main() -> i32 { let values: list<i32> = [4, 7, 9] let index: i32 = find(values, fn(value: i32) -> bool => value > 6) if (index == 1) { return 42 } return index }",
     );
     let output = xenith(&dir.path().join("app")).arg("run").output().unwrap();
-    assert_eq!(output.status.code(), Some(42), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(
+        output.status.code(),
+        Some(42),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]
@@ -178,7 +243,12 @@ fn native_reduce_uses_an_explicit_integer_accumulator() {
         "function main() -> i32 { let values: list<i32> = [1, 2, 3] let total: i32 = reduce(values, 10, fn(acc: i32, value: i32) -> i32 => acc + value) return total }",
     );
     let output = xenith(&dir.path().join("app")).arg("run").output().unwrap();
-    assert_eq!(output.status.code(), Some(16), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(
+        output.status.code(),
+        Some(16),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]
@@ -187,7 +257,12 @@ fn native_map_supports_i64_callbacks() {
         "function main() -> i32 { let values: list<i64> = [3i64, 4i64] let doubled: list<i64> = map(values, fn(value: i64) -> i64 => value * 2i64) if (doubled[1] == 8i64) { return 42 } return 1 }",
     );
     let output = xenith(&dir.path().join("app")).arg("run").output().unwrap();
-    assert_eq!(output.status.code(), Some(42), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(
+        output.status.code(),
+        Some(42),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]
@@ -196,7 +271,12 @@ fn native_map_supports_string_callbacks() {
         "function main() -> i32 { let values: list<string> = [\"ada\", \"grace\"] let mapped: list<string> = map(values, fn(value: string) -> string => value) if (mapped[1] == \"grace\") { return 42 } return 1 }",
     );
     let output = xenith(&dir.path().join("app")).arg("run").output().unwrap();
-    assert_eq!(output.status.code(), Some(42), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(
+        output.status.code(),
+        Some(42),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]
@@ -205,7 +285,12 @@ fn native_bytes_collection_algorithms_use_byte_callbacks() {
         "function main() -> i32 { let raw: bytes = bytes(\"abc\") let mapped: bytes = map(raw, fn(value: i32) -> i32 => value + 1) let filtered: bytes = filter(mapped, fn(value: i32) -> bool => value == 100) let index: i32 = find(mapped, fn(value: i32) -> bool => value == 100) if (contains(filtered, 100) && index == 2) { return 42 } return 1 }",
     );
     let output = xenith(&dir.path().join("app")).arg("run").output().unwrap();
-    assert_eq!(output.status.code(), Some(42), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(
+        output.status.code(),
+        Some(42),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]
@@ -214,7 +299,12 @@ fn native_struct_collection_algorithms_use_scalar_lane_abi() {
         "struct Pair { id: i32, score: i64 } function main() -> i32 { let values: list<Pair> = [Pair { id: 1, score: 10i64 }, Pair { id: 2, score: 20i64 }] let filtered: list<Pair> = filter(values, fn(value: Pair) -> bool => value.id == 2) let index: i32 = find(values, fn(value: Pair) -> bool => value.score == 20i64) if (index != 1) { return 2 } if (len(filtered) != 1) { return 3 } if (!contains(filtered, Pair { id: 2, score: 20i64 })) { return 4 } return 42 }",
     );
     let output = xenith(&dir.path().join("app")).arg("run").output().unwrap();
-    assert_eq!(output.status.code(), Some(42), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(
+        output.status.code(),
+        Some(42),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]
@@ -223,7 +313,12 @@ fn native_enum_collection_algorithms_use_scalar_lane_abi() {
         "enum Flag { Off, On(i32) } function main() -> i32 { let values: list<Flag> = [Flag::Off, Flag::On(2)] let filtered: list<Flag> = filter(values, fn(value: Flag) -> bool => true) let index: i32 = find(values, fn(value: Flag) -> bool => true) if (index != 0) { return 2 } if (len(filtered) != 2) { return 3 } if (!contains(filtered, Flag::On(2))) { return 4 } return 42 }",
     );
     let output = xenith(&dir.path().join("app")).arg("run").output().unwrap();
-    assert_eq!(output.status.code(), Some(42), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(
+        output.status.code(),
+        Some(42),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]
@@ -232,7 +327,12 @@ fn native_struct_and_enum_maps_use_scalar_lane_abi() {
         "struct Pair { id: i32, score: i64 } enum Flag { Off, On(i32) } function main() -> i32 { let pairs: list<Pair> = [Pair { id: 1, score: 10i64 }, Pair { id: 2, score: 20i64 }] let scores: list<i64> = map(pairs, fn(value: Pair) -> i64 => value.score) let flags: list<Flag> = [Flag::Off, Flag::On(2)] let codes: list<i32> = map(flags, fn(value: Flag) -> i32 => 7) if (scores[1] == 20i64 && codes[0] == 7 && codes[1] == 7) { return 42 } return 1 }",
     );
     let output = xenith(&dir.path().join("app")).arg("run").output().unwrap();
-    assert_eq!(output.status.code(), Some(42), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(
+        output.status.code(),
+        Some(42),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]
@@ -241,7 +341,12 @@ fn native_managed_struct_map_retains_input_and_output_strings() {
         "struct User { name: string, age: i32 } function main() -> i32 { let users: list<User> = [User { name: \"Ada\", age: 30 }, User { name: \"Lin\", age: 20 }] let scores: list<i32> = map(users, fn(value: User) -> i32 => len(value.name) + value.age) let names: list<string> = map(users, fn(value: User) -> string => value.name) if (scores[0] == 33 && scores[1] == 23 && names[1] == \"Lin\") { return 42 } return 1 }",
     );
     let output = xenith(&dir.path().join("app")).arg("run").output().unwrap();
-    assert_eq!(output.status.code(), Some(42), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(
+        output.status.code(),
+        Some(42),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]
@@ -250,7 +355,12 @@ fn native_map_callbacks_can_return_scalar_structs_and_enums() {
         "struct Pair { id: i32, score: i64 } enum Flag { Off, On(i32) } function main() -> i32 { let pairs: list<Pair> = [Pair { id: 1, score: 10i64 }, Pair { id: 2, score: 20i64 }] let copied: list<Pair> = map(pairs, fn(value: Pair) -> Pair => value) let flags: list<Flag> = [Flag::Off, Flag::On(2)] let copied_flags: list<Flag> = map(flags, fn(value: Flag) -> Flag => value) if (copied[1].score == 20i64 && copied_flags[1] == Flag::On(2)) { return 42 } return 1 }",
     );
     let output = xenith(&dir.path().join("app")).arg("run").output().unwrap();
-    assert_eq!(output.status.code(), Some(42), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(
+        output.status.code(),
+        Some(42),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]
@@ -259,7 +369,12 @@ fn native_map_managed_struct_results_have_owned_fields() {
         "struct User { name: string, age: i32 } function main() -> i32 { let users: list<User> = [User { name: \"Ada\", age: 30 }, User { name: \"Lin\", age: 20 }, User { name: \"\", age: 0 }] let copied: list<User> = map(users, fn(value: User) -> User => value) if (copied[0].name == \"Ada\" && copied[1].name == \"Lin\" && copied[2].name == \"\" && copied[1].age == 20) { return 42 } return 1 }",
     );
     let output = xenith(&dir.path().join("app")).arg("run").output().unwrap();
-    assert_eq!(output.status.code(), Some(42), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(
+        output.status.code(),
+        Some(42),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]
@@ -268,7 +383,12 @@ fn native_managed_struct_filter_find_contains_use_content_ownership() {
         "struct User { name: string, age: i32 } function main() -> i32 { let users: list<User> = [User { name: \"Ada\", age: 30 }, User { name: \"Lin\", age: 20 }] let filtered: list<User> = filter(users, fn(value: User) -> bool => value.name == \"Lin\") let found: i32 = find(users, fn(value: User) -> bool => value.name == \"Ada\") if (len(filtered) == 1 && found == 0 && contains(filtered, User { name: \"Lin\", age: 20 })) { return 42 } return 1 }",
     );
     let output = xenith(&dir.path().join("app")).arg("run").output().unwrap();
-    assert_eq!(output.status.code(), Some(42), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(
+        output.status.code(),
+        Some(42),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]
@@ -277,7 +397,12 @@ fn native_nested_managed_list_elements_are_released_safely() {
         "struct Bucket { values: list<i32> } function main() -> i32 { let buckets: list<Bucket> = [Bucket { values: [1, 2, 3] }] if (len(buckets[0].values) == 3) { return 42 } return 1 }",
     );
     let output = xenith(&dir.path().join("app")).arg("run").output().unwrap();
-    assert_eq!(output.status.code(), Some(42), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(
+        output.status.code(),
+        Some(42),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]
@@ -286,7 +411,12 @@ fn native_collection_algorithms_handle_empty_lists() {
         "function main() -> i32 { let values: list<i32> = [] let doubled: list<i32> = map(values, fn(value: i32) -> i32 => value * 2) let filtered: list<i32> = filter(doubled, fn(value: i32) -> bool => value > 0) if (len(filtered) == 0 && find(filtered, fn(value: i32) -> bool => value > 0) == -1) { return 42 } return 1 }",
     );
     let output = xenith(&dir.path().join("app")).arg("run").output().unwrap();
-    assert_eq!(output.status.code(), Some(42), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(
+        output.status.code(),
+        Some(42),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]
@@ -295,7 +425,12 @@ fn native_i64_collection_algorithms_share_the_wide_integer_abi() {
         "function main() -> i32 { let values: list<i64> = [3i64, 4i64, 5i64] let filtered: list<i64> = filter(values, fn(value: i64) -> bool => value > 3i64) let found: i32 = find(filtered, fn(value: i64) -> bool => value == 5i64) let total: i64 = reduce(filtered, 1i64, fn(acc: i64, value: i64) -> i64 => acc + value) if (contains(filtered, 5i64) && found == 1 && total == 10i64) { return 42 } return 1 }",
     );
     let output = xenith(&dir.path().join("app")).arg("run").output().unwrap();
-    assert_eq!(output.status.code(), Some(42), "{}", String::from_utf8_lossy(&output.stderr));
+    assert_eq!(
+        output.status.code(),
+        Some(42),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 fn fixture_project(source: &str) -> tempfile::TempDir {

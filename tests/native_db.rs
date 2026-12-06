@@ -1,5 +1,9 @@
 use std::{fs, path::Path, process::Command};
-use xenith::native::{check::check, codegen::{emit_object, link_host}, syntax::parse};
+use xenith::native::{
+    check::check,
+    codegen::{emit_object, link_host},
+    syntax::parse,
+};
 
 #[test]
 fn native_database_abi_opens_executes_and_closes_sqlite() {
@@ -25,12 +29,11 @@ function main() -> i32 {
 fn std_db_errors_are_classified_without_exposing_sqlite_details() {
     let directory = tempfile::tempdir().unwrap();
     let source = r#"
-grab { error_detail, error_status } from "std::db"
+grab { error_detail } from "std::db"
 function main() -> i32 {
     let detail: tuple<string, string> = error_detail("UNIQUE constraint failed: users.email")
     if (detail[0] != "conflict") { return 10 }
     if (detail[1] != "database constraint violated") { return 20 }
-    if (error_status("UNIQUE constraint failed: users.email") != 409) { return 30 }
     return 0
 }
 "#;

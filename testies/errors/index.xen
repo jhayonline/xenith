@@ -1,3 +1,0 @@
-# Test index out of bounds
-let numbers: list<int> = [1, 2, 3]
-let value: int = numbers[10]

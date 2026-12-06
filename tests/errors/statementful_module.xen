@@ -1,5 +1,0 @@
-export method helper() -> int {
-    release 1
-}
-
-echo("imported")
