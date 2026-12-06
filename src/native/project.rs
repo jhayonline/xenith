@@ -308,9 +308,24 @@ fn standard_native_source(name: &str) -> Option<&'static str> {
              export function parse(value: string) -> tuple<Value, string> { let error: string = json_validate(value); return (Value { raw: value }, error) }\n\
              export function get(value: Value, key: string) -> tuple<Value, string> { let result: tuple<string, string> = json_get(value.raw, key); return (Value { raw: result[0] }, result[1]) }\n\
              export function at(value: Value, index: i64) -> tuple<Value, string> { let result: tuple<string, string> = json_at(value.raw, index); return (Value { raw: result[0] }, result[1]) }\n\
+             export function create_object() -> Value { return Value { raw: json_object_new() } }\n\
+             export function create_array() -> Value { return Value { raw: json_array_new() } }\n\
+             export function string_value(value: string) -> Value { return Value { raw: json_escape(value) } }\n\
+             export function integer(value: i64) -> Value { return Value { raw: \"{value}\" } }\n\
+             export function float_value(value: float) -> tuple<Value, string> { let result: tuple<string, string> = json_float_text(value); return (Value { raw: result[0] }, result[1]) }\n\
+             export function boolean_value(value: bool) -> Value { if (value) { return Value { raw: \"true\" } } else { return Value { raw: \"false\" } } }\n\
+             export function null_value() -> Value { return Value { raw: \"null\" } }\n\
+             export function set(value: Value, key: string, child: Value) -> tuple<Value, string> { let result: tuple<string, string> = json_object_set(value.raw, key, child.raw); return (Value { raw: result[0] }, result[1]) }\n\
+             export function remove(value: Value, key: string) -> tuple<Value, string> { let result: tuple<string, string> = json_object_remove(value.raw, key); return (Value { raw: result[0] }, result[1]) }\n\
+             export function append(value: Value, child: Value) -> tuple<Value, string> { let result: tuple<string, string> = json_array_append(value.raw, child.raw); return (Value { raw: result[0] }, result[1]) }\n\
+             export function set_at(value: Value, index: i64, child: Value) -> tuple<Value, string> { let result: tuple<string, string> = json_array_set(value.raw, index, child.raw); return (Value { raw: result[0] }, result[1]) }\n\
+             export function length(value: Value) -> tuple<i64, string> { return json_size(value.raw) }\n\
+             export function keys(value: Value) -> tuple<Value, string> { let result: tuple<string, string> = json_keys(value.raw); return (Value { raw: result[0] }, result[1]) }\n\
              export function kind(value: Value) -> tuple<string, string> { return json_kind(value.raw) }\n\
+             export function is_null(value: Value) -> bool { let result: tuple<string, string> = json_kind(value.raw); return len(result[1]) == 0 && result[0] == \"null\" }\n\
              export function as_string(value: Value) -> tuple<string, string> { return json_string(value.raw) }\n\
              export function as_i64(value: Value) -> tuple<i64, string> { return json_i64(value.raw) }\n\
+             export function as_float(value: Value) -> tuple<float, string> { return json_float(value.raw) }\n\
              export function as_boolean(value: Value) -> tuple<bool, string> { return json_bool(value.raw) }\n\
              export function stringify(value: Value) -> tuple<string, string> { return json_format(value.raw) }\n\
              export function validate(value: string) -> string { return json_validate(value) }\n\

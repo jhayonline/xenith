@@ -1648,6 +1648,48 @@ fn signatures(
         ("random_bytes", vec![Type::I64], Type::Bytes),
         ("json_validate", vec![Type::String], Type::String),
         ("json_escape", vec![Type::String], Type::String),
+        ("json_object_new", vec![], Type::String),
+        ("json_array_new", vec![], Type::String),
+        (
+            "json_object_set",
+            vec![Type::String, Type::String, Type::String],
+            Type::Tuple(vec![Type::String, Type::String]),
+        ),
+        (
+            "json_object_remove",
+            vec![Type::String, Type::String],
+            Type::Tuple(vec![Type::String, Type::String]),
+        ),
+        (
+            "json_array_append",
+            vec![Type::String, Type::String],
+            Type::Tuple(vec![Type::String, Type::String]),
+        ),
+        (
+            "json_array_set",
+            vec![Type::String, Type::I64, Type::String],
+            Type::Tuple(vec![Type::String, Type::String]),
+        ),
+        (
+            "json_size",
+            vec![Type::String],
+            Type::Tuple(vec![Type::I64, Type::String]),
+        ),
+        (
+            "json_keys",
+            vec![Type::String],
+            Type::Tuple(vec![Type::String, Type::String]),
+        ),
+        (
+            "json_float",
+            vec![Type::String],
+            Type::Tuple(vec![Type::Float, Type::String]),
+        ),
+        (
+            "json_float_text",
+            vec![Type::Float],
+            Type::Tuple(vec![Type::String, Type::String]),
+        ),
         (
             "json_kind",
             vec![Type::String],

@@ -21,13 +21,16 @@ are implemented in the generated native runtime.
   `tuple<string, string>` containing formatted JSON and an error string; valid
   input is formatted with two-space indentation, while invalid input returns
   an error. `parse` returns an immutable `Value` view over a JSON value;
-  `get` and `at` traverse object fields and array elements recursively. Use
-  `kind` to inspect a value, `as_string`, `as_i64`, or `as_boolean` to read a
-  scalar, and `stringify` to produce formatted JSON from a `Value`. Access and
-  conversion helpers return `(value, error)` tuples. A nested array can be
-  traversed by calling `get` for its field, then `at` for an element, then
-  `get` again for a field on that element. Values are immutable views; this
-  API does not yet construct or mutate JSON objects and arrays.
+  `get` and `at` traverse object fields and array elements recursively. Create
+  objects and arrays with `create_object` and `create_array`; update them with
+  `set`, `remove`, `append`, and `set_at`. `length` counts object fields or
+  array elements, and `keys` returns an array `Value` that can be traversed
+  with `at`. Create scalar values with `string_value`, `integer`,
+  `float_value`, `boolean_value`, and `null_value`. Use `kind`, `is_null`,
+  `as_string`, `as_i64`, `as_float`, and `as_boolean` to inspect and read
+  values. `stringify` produces formatted JSON.
+  Access, mutation, and conversion helpers return `(value, error)` tuples.
+  These operations return new immutable values, leaving the original intact.
 - **`std::db`** works with SQLite connections, SQL execution, transactions,
   table queries, and typed row helpers. Create schemas and migrations with SQL.
 - **`std::config`** reads application configuration.
