@@ -31,6 +31,10 @@ are implemented in the generated native runtime.
   values. `stringify` produces formatted JSON.
   Access, mutation, and conversion helpers return `(value, error)` tuples.
   These operations return new immutable values, leaving the original intact.
+  The current parser and formatter accept up to 512 nested containers to keep
+  recursive parsing bounded. `Value` remains an immutable source-text view, so
+  repeated traversal reparses portions of that text; a stored tree is a future
+  optimization rather than part of the current representation.
 - **`std::db`** works with SQLite connections, SQL execution, transactions,
   table queries, and typed row helpers. Create schemas and migrations with SQL.
 - **`std::config`** reads application configuration.

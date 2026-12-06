@@ -121,3 +121,51 @@ function main() -> i32 {
 "#;
     assert_eq!(run_json_program(source), 0);
 }
+
+#[test]
+fn std_json_handles_deep_values_and_formatter_depth_consistently() {
+    let nested = format!("{}0{}", "[".repeat(120), "]".repeat(120));
+    let source = format!(
+        r#"
+grab {{ Value, parse, stringify }} from "std::json"
+function main() -> i32 {{
+    let parsed = parse("{nested}")
+    if (len(parsed[1]) != 0) {{ return 1 }}
+    let formatted = stringify(parsed[0])
+    if (len(formatted[1]) != 0) {{ return 2 }}
+    return 0
+}}
+"#
+    );
+    assert_eq!(run_json_program(&source), 0);
+
+    let too_deep = format!("{}0{}", "[".repeat(513), "]".repeat(513));
+    let source = format!(
+        r#"
+grab {{ validate }} from "std::json"
+function main() -> i32 {{
+    if (len(validate("{too_deep}")) == 0) {{ return 1 }}
+    return 0
+}}
+"#
+    );
+    assert_eq!(run_json_program(&source), 0);
+}
+
+#[test]
+fn std_json_rejects_incomplete_and_malformed_documents() {
+    let source = r#"
+grab { validate } from "std::json"
+function main() -> i32 {
+    if (len(validate("{{}}")) != 0) { return 1 }
+    if (len(validate("[1, true, null, \"x\"]")) != 0) { return 2 }
+    if (len(validate("01")) == 0) { return 3 }
+    if (len(validate("[1,]")) == 0) { return 4 }
+    if (len(validate("{{\"a\":1,}}")) == 0) { return 5 }
+    if (len(validate("true false")) == 0) { return 6 }
+    if (len(validate("\"raw\nnewline\"")) == 0) { return 7 }
+    return 0
+}
+"#;
+    assert_eq!(run_json_program(source), 0);
+}
