@@ -3707,6 +3707,56 @@ fn lower_inner(
                 )[0];
                 return (vec![value], Type::I64);
             }
+            if name == "time_unix_seconds"
+                || name == "time_unix_millis"
+                || name == "time_monotonic_millis"
+            {
+                let symbol = match name.as_str() {
+                    "time_unix_seconds" => "xenith_time_unix_seconds",
+                    "time_unix_millis" => "xenith_time_unix_millis",
+                    _ => "xenith_time_monotonic_millis",
+                };
+                let value =
+                    runtime_call(b, m, symbol, vec![], vec![AbiParam::new(types::I64)], &[])[0];
+                return (vec![value], Type::I64);
+            }
+            if name == "time_sleep_millis" {
+                let milliseconds = lower(b, &arguments[0], v, ids, m, l).0[0];
+                let _ = runtime_call(
+                    b,
+                    m,
+                    "xenith_time_sleep_millis",
+                    vec![AbiParam::new(types::I64)],
+                    vec![],
+                    &[milliseconds],
+                );
+                return (vec![b.ins().iconst(types::I8, 0)], Type::Null);
+            }
+            if name == "random_integer" {
+                let minimum = lower(b, &arguments[0], v, ids, m, l).0[0];
+                let maximum = lower(b, &arguments[1], v, ids, m, l).0[0];
+                let value = runtime_call(
+                    b,
+                    m,
+                    "xenith_random_integer",
+                    vec![AbiParam::new(types::I64); 2],
+                    vec![AbiParam::new(types::I64)],
+                    &[minimum, maximum],
+                )[0];
+                return (vec![value], Type::I64);
+            }
+            if name == "random_bytes" {
+                let length = lower(b, &arguments[0], v, ids, m, l).0[0];
+                let value = runtime_call(
+                    b,
+                    m,
+                    "xenith_random_bytes",
+                    vec![AbiParam::new(types::I64)],
+                    vec![AbiParam::new(m.target_config().pointer_type())],
+                    &[length],
+                )[0];
+                return (vec![value], Type::Bytes);
+            }
             if name == "tcp_accept" {
                 let listener = lower(b, &arguments[0], v, ids, m, l).0[0];
                 let value = runtime_call(

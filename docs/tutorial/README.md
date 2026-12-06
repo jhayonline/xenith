@@ -87,7 +87,7 @@ functions and types from another Xenith module or a standard module. Exported
 declarations are available to importing modules.
 
 The standard modules currently offer `std::fs`, `std::env`, `std::config`,
-`std::json`, `std::db`, and `std::net`. See
+`std::json`, `std::db`, `std::net`, `std::time`, and `std::random`. See
 [standard modules](20-standard-library.md).
 
 ## Current limits

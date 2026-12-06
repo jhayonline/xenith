@@ -330,6 +330,16 @@ fn standard_native_source(name: &str) -> Option<&'static str> {
              export function i64(value: string) -> tuple<i64, string> { return json_i64(value) }\n\
              export function bool(value: string) -> tuple<bool, string> { return json_bool(value) }",
         ),
+        "time" => Some(
+            "export function unix_seconds() -> i64 { return time_unix_seconds() }\n\
+             export function unix_millis() -> i64 { return time_unix_millis() }\n\
+             export function monotonic_millis() -> i64 { return time_monotonic_millis() }\n\
+             export function sleep_millis(milliseconds: i64) -> null { return time_sleep_millis(milliseconds) }",
+        ),
+        "random" => Some(
+            "export function integer(minimum: i64, maximum: i64) -> i64 { return random_integer(minimum, maximum) }\n\
+             export function byte_array(length: i64) -> bytes { return random_bytes(length) }",
+        ),
         "net" => Some(
             "export function bind(address: string, backlog: i64) -> i64 { return tcp_bind(address, backlog) }\n\
              export function accept(listener: i64) -> i64 { return tcp_accept(listener) }\n\

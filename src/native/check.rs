@@ -1641,6 +1641,12 @@ fn signatures(
         ),
         ("tcp_local", vec![Type::I64], Type::String),
         ("tcp_peer", vec![Type::I64], Type::String),
+        ("time_unix_seconds", vec![], Type::I64),
+        ("time_unix_millis", vec![], Type::I64),
+        ("time_monotonic_millis", vec![], Type::I64),
+        ("time_sleep_millis", vec![Type::I64], Type::Null),
+        ("random_integer", vec![Type::I64, Type::I64], Type::I64),
+        ("random_bytes", vec![Type::I64], Type::Bytes),
         ("json_validate", vec![Type::String], Type::String),
         ("json_escape", vec![Type::String], Type::String),
         (
