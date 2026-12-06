@@ -30,5 +30,6 @@ function main() -> i32 {
 `xenith check` reports syntax and type errors without building an executable.
 `xenith build` writes the native executable under `target/host/debug`, and
 `xenith run` builds as needed and executes it.
+Pass program arguments after `--`, for example `xenith run -- input.json output.json`.
 
 For language syntax, continue to [the guide](README.md).

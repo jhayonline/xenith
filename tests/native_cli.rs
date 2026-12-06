@@ -745,6 +745,23 @@ fn build_and_run_create_a_native_artifact_and_preserve_exit_code() {
 }
 
 #[test]
+fn run_forwards_arguments_to_the_compiled_program() {
+    let dir = fixture_project(
+        "grab { args } from \"std::env\"\nfunction main() -> i32 { let values = args() if (len(values) == 3 && values[1] == \"first\" && values[2] == \"second\") { return 42 } return 1 }",
+    );
+    let output = xenith(&dir.path().join("app"))
+        .args(["run", "--", "first", "second"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(42),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
 fn unchanged_build_is_fresh_and_missing_main_is_a_diagnostic() {
     let dir = fixture_project("fn main() -> i32 { return 0 }");
     let project = dir.path().join("app");

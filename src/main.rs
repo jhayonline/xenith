@@ -44,7 +44,9 @@ fn main() {
         "run" => {
             let root = env::current_dir().unwrap_or_else(|e| fail(NativeError::io(e)));
             let project = native::project::Project::discover(&root).unwrap_or_else(|e| fail(e));
-            std::process::exit(native::run(&project).unwrap_or_else(|error| fail(error)));
+            std::process::exit(
+                native::run_with_args(&project, args).unwrap_or_else(|error| fail(error)),
+            );
         }
         _ => fail(NativeError::usage(
             "expected `new`, `check`, `build`, or `run`",

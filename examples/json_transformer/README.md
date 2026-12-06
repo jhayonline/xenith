@@ -9,12 +9,12 @@ From this directory, build and run it with Xenith installed:
 
 ```sh
 xenith build
-./target/host/debug/json_transformer input.json output.json
+xenith run -- input.json output.json
 cat output.json
 ```
 
-When working from the Xenith repository, replace `xenith build` with
-`../../target/debug/xenith build`.
+When working from the Xenith repository, prefix both `xenith` commands with
+`../../target/debug/`.
 
 The example input produces:
 

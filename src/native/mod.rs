@@ -6,7 +6,7 @@ pub mod project;
 pub mod runtime;
 pub mod syntax;
 pub use error::NativeError;
-use std::{collections::HashMap, fs, path::PathBuf, process::Command};
+use std::{collections::HashMap, ffi::OsString, fs, path::PathBuf, process::Command};
 pub struct BuildArtifact {
     pub executable: PathBuf,
     pub reused: bool,
@@ -264,8 +264,19 @@ pub fn build(p: &project::Project) -> Result<BuildArtifact, NativeError> {
     })
 }
 pub fn run(p: &project::Project) -> Result<i32, NativeError> {
+    run_with_args(p, std::iter::empty())
+}
+pub fn run_with_args(
+    p: &project::Project,
+    arguments: impl IntoIterator<Item = OsString>,
+) -> Result<i32, NativeError> {
     let a = build(p)?;
+    let mut arguments = arguments.into_iter().peekable();
+    if arguments.peek().is_some_and(|argument| argument == "--") {
+        arguments.next();
+    }
     Ok(Command::new(a.executable)
+        .args(arguments)
         .status()
         .map_err(NativeError::io)?
         .code()
