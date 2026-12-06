@@ -3,7 +3,7 @@
 Import only the names a program uses:
 
 ```xenith
-grab { validate, object } from "std::json"
+grab { validate, format, object } from "std::json"
 grab { connect, read, write, close } from "std::net"
 grab { unix_millis, monotonic_millis, sleep_millis } from "std::time"
 grab { integer, byte_array } from "std::random"
@@ -15,8 +15,12 @@ are implemented in the generated native runtime.
 
 ## Data and storage
 
-- **`std::json`** validates JSON, returns a quoted JSON string from `escape`,
-  decodes objects, and converts string, integer, and boolean scalar values.
+- **`std::json`** validates JSON, pretty-prints arbitrary JSON with `format`,
+  returns a quoted JSON string from `escape`, decodes objects, and converts
+  string, integer, and boolean scalar values. `format` returns a
+  `tuple<string, string>` containing formatted JSON and an error string; valid
+  input is formatted with two-space indentation, while invalid input returns
+  an error.
 - **`std::db`** works with SQLite connections, SQL execution, transactions,
   table queries, and typed row helpers. Create schemas and migrations with SQL.
 - **`std::config`** reads application configuration.

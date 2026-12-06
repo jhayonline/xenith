@@ -1,6 +1,6 @@
 grab { args } from "std::env"
 grab { read, write } from "std::fs"
-grab { object as decode_object, string as parse_string, i64 as parse_i64, escape as escape_json } from "std::json"
+grab { object as decode_object, string as parse_string, i64 as parse_i64, escape as escape_json, format as format_json } from "std::json"
 
 function main() -> i32 {
     let arguments = args()
@@ -32,11 +32,17 @@ function main() -> i32 {
 
         let escaped_name = escape_json(name[0])
         let updated_score = score[0] + 2i64
-        let output = "{{\"name\":{escaped_name},\"score\":{updated_score}}}\n"
-        let write_error = write(arguments[2], output)
+        let output = "{{\"name\":{escaped_name},\"score\":{updated_score}}}"
+        let formatted = format_json(output)
+        if (len(formatted[1]) != 0) {
+            panic("could not format output JSON")
+        }
+        let pretty_json = formatted[0]
+        let write_error = write(arguments[2], "{pretty_json}\n")
         if (len(write_error) != 0) {
             panic("could not write output file")
         }
+        echo(pretty_json)
         return 0
     } catch (error) {
         echo(error.message)

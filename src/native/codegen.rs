@@ -3946,6 +3946,54 @@ fn lower_inner(
                     );
                 }
             }
+            if name == "json_format" {
+                let body = lower(b, &arguments[0], v, ids, m, l).0;
+                let output = b.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    8,
+                    3,
+                ));
+                let output_len = b.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    8,
+                    3,
+                ));
+                let error = b.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    8,
+                    3,
+                ));
+                let error_len = b.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    8,
+                    3,
+                ));
+                let args = [
+                    body[0],
+                    body[1],
+                    b.ins().stack_addr(types::I64, output, 0),
+                    b.ins().stack_addr(types::I64, output_len, 0),
+                    b.ins().stack_addr(types::I64, error, 0),
+                    b.ins().stack_addr(types::I64, error_len, 0),
+                ];
+                let _ = runtime_call(
+                    b,
+                    m,
+                    "xenith_json_format",
+                    vec![AbiParam::new(types::I64); 6],
+                    vec![],
+                    &args,
+                );
+                return (
+                    vec![
+                        b.ins().load(types::I64, MemFlags::new(), args[2], 0),
+                        b.ins().load(types::I64, MemFlags::new(), args[3], 0),
+                        b.ins().load(types::I64, MemFlags::new(), args[4], 0),
+                        b.ins().load(types::I64, MemFlags::new(), args[5], 0),
+                    ],
+                    Type::Tuple(vec![Type::String, Type::String]),
+                );
+            }
             if name == "json_object" {
                 let body = lower(b, &arguments[0], v, ids, m, l).0;
                 let map = b.create_sized_stack_slot(StackSlotData::new(

@@ -306,6 +306,7 @@ fn standard_native_source(name: &str) -> Option<&'static str> {
         "json" => Some(
             "export function validate(value: string) -> string { return json_validate(value) }\n\
              export function escape(value: string) -> string { return json_escape(value) }\n\
+             export function format(value: string) -> tuple<string, string> { return json_format(value) }\n\
              export function object(value: string) -> tuple<map<string, string>, string> { return json_object(value) }\n\
              export function string(value: string) -> tuple<string, string> { return json_string(value) }\n\
              export function i64(value: string) -> tuple<i64, string> { return json_i64(value) }\n\
