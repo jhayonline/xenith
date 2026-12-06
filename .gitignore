@@ -1,4 +1,5 @@
 /target
+/examples/*/target/
 test.txt
 test_dir/
 RESUME.md
