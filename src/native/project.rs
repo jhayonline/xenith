@@ -278,6 +278,20 @@ fn standard_native_source(name: &str) -> Option<&'static str> {
         "db" => Some(
             "export function open(path: string) -> i64 { return db_open(path) }\n\
              export function execute(handle: i64, sql: string) -> string { return db_exec(handle, sql) }\n\
+             export function prepare(handle: i64, sql: string) -> i64 { return db_prepare(handle, sql) }\n\
+             export function bind_i64(statement: i64, index: i32, value: i64) -> null { return db_bind_i64(statement, index, value) }\n\
+             export function bind_float(statement: i64, index: i32, value: float) -> null { return db_bind_float(statement, index, value) }\n\
+             export function bind_string(statement: i64, index: i32, value: string) -> null { return db_bind_string(statement, index, value) }\n\
+             export function bind_bool(statement: i64, index: i32, value: bool) -> null { return db_bind_bool(statement, index, value) }\n\
+             export function bind_null(statement: i64, index: i32) -> null { return db_bind_null(statement, index) }\n\
+             export function step(statement: i64) -> bool { return db_step(statement) }\n\
+             export function column_i64(statement: i64, column: i32) -> i64 { return db_column_i64(statement, column) }\n\
+             export function column_float(statement: i64, column: i32) -> float { return db_column_float(statement, column) }\n\
+             export function column_string(statement: i64, column: i32) -> string { return db_column_string(statement, column) }\n\
+             export function column_is_null(statement: i64, column: i32) -> bool { return db_column_is_null(statement, column) }\n\
+             export function column_count(statement: i64) -> i32 { return db_column_count(statement) }\n\
+             export function reset(statement: i64) -> null { return db_reset(statement) }\n\
+             export function finalize(statement: i64) -> null { return db_finalize(statement) }\n\
              export function error_detail(error: string) -> tuple<string, string> { return db_error_detail(error) }\n\
              export function store(handle: i64, table: string) -> i64 { return db_store(handle, table) }\n\
              export function find(store: i64, id: i64) -> tuple<string, string> { return db_find(store, id) }\n\

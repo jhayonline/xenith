@@ -4575,6 +4575,140 @@ fn lower_inner(
                     Type::Tuple(vec![result_type, Type::String]),
                 );
             }
+            if name == "db_prepare" {
+                let handle = lower(b, &arguments[0], v, ids, m, l).0[0];
+                let sql = lower(b, &arguments[1], v, ids, m, l).0;
+                let stmt = runtime_call(
+                    b,
+                    m,
+                    "xenith_db_prepare",
+                    vec![AbiParam::new(types::I64); 3],
+                    vec![AbiParam::new(types::I64)],
+                    &[handle, sql[0], sql[1]],
+                )[0];
+                return (vec![stmt], Type::I64);
+            }
+            if name == "db_bind_i64"
+                || name == "db_bind_float"
+                || name == "db_bind_string"
+                || name == "db_bind_bool"
+                || name == "db_bind_null"
+            {
+                let statement = lower(b, &arguments[0], v, ids, m, l).0[0];
+                let index = lower(b, &arguments[1], v, ids, m, l).0[0];
+                let mut params = vec![AbiParam::new(types::I64), AbiParam::new(types::I32)];
+                let mut values = vec![statement, index];
+                let symbol = match name.as_str() {
+                    "db_bind_i64" => {
+                        params.push(AbiParam::new(types::I64));
+                        values.push(lower(b, &arguments[2], v, ids, m, l).0[0]);
+                        "xenith_db_bind_i64"
+                    }
+                    "db_bind_float" => {
+                        params.push(AbiParam::new(types::F64));
+                        values.push(lower(b, &arguments[2], v, ids, m, l).0[0]);
+                        "xenith_db_bind_float"
+                    }
+                    "db_bind_string" => {
+                        params.extend([AbiParam::new(types::I64), AbiParam::new(types::I64)]);
+                        values.extend(lower(b, &arguments[2], v, ids, m, l).0);
+                        "xenith_db_bind_string"
+                    }
+                    "db_bind_bool" => {
+                        params.push(AbiParam::new(types::I8));
+                        values.push(lower(b, &arguments[2], v, ids, m, l).0[0]);
+                        "xenith_db_bind_bool"
+                    }
+                    _ => "xenith_db_bind_null",
+                };
+                let _ = runtime_call(b, m, symbol, params, vec![], &values);
+                return (vec![b.ins().iconst(types::I8, 0)], Type::Null);
+            }
+            if name == "db_step"
+                || name == "db_column_i64"
+                || name == "db_column_float"
+                || name == "db_column_is_null"
+                || name == "db_column_count"
+            {
+                let stmt = lower(b, &arguments[0], v, ids, m, l).0[0];
+                let mut params = vec![AbiParam::new(types::I64)];
+                let mut values = vec![stmt];
+                if arguments.len() > 1 {
+                    params.push(AbiParam::new(types::I32));
+                    values.push(lower(b, &arguments[1], v, ids, m, l).0[0]);
+                }
+                let (symbol, ret, ty) = match name.as_str() {
+                    "db_step" => ("xenith_db_step", types::I32, Type::Bool),
+                    "db_column_i64" => ("xenith_db_column_i64", types::I64, Type::I64),
+                    "db_column_float" => ("xenith_db_column_float", types::F64, Type::Float),
+                    "db_column_is_null" => ("xenith_db_column_is_null", types::I8, Type::Bool),
+                    _ => ("xenith_db_column_count", types::I32, Type::I32),
+                };
+                let raw = runtime_call(b, m, symbol, params, vec![AbiParam::new(ret)], &values)[0];
+                let value = if name == "db_step" {
+                    b.ins().icmp_imm(IntCC::Equal, raw, 1)
+                } else {
+                    raw
+                };
+                return (vec![value], ty);
+            }
+            if name == "db_column_string" {
+                let stmt = lower(b, &arguments[0], v, ids, m, l).0[0];
+                let column = lower(b, &arguments[1], v, ids, m, l).0[0];
+                let pointer = b.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    8,
+                    3,
+                ));
+                let length = b.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    8,
+                    3,
+                ));
+                let args = [
+                    stmt,
+                    column,
+                    b.ins().stack_addr(types::I64, pointer, 0),
+                    b.ins().stack_addr(types::I64, length, 0),
+                ];
+                let _ = runtime_call(
+                    b,
+                    m,
+                    "xenith_db_column_string",
+                    vec![
+                        AbiParam::new(types::I64),
+                        AbiParam::new(types::I32),
+                        AbiParam::new(types::I64),
+                        AbiParam::new(types::I64),
+                    ],
+                    vec![],
+                    &args,
+                );
+                return (
+                    vec![
+                        b.ins().load(types::I64, MemFlags::new(), args[2], 0),
+                        b.ins().load(types::I64, MemFlags::new(), args[3], 0),
+                    ],
+                    Type::String,
+                );
+            }
+            if name == "db_reset" || name == "db_finalize" {
+                let stmt = lower(b, &arguments[0], v, ids, m, l).0[0];
+                let symbol = if name == "db_reset" {
+                    "xenith_db_reset"
+                } else {
+                    "xenith_db_finalize"
+                };
+                let _ = runtime_call(
+                    b,
+                    m,
+                    symbol,
+                    vec![AbiParam::new(types::I64)],
+                    vec![],
+                    &[stmt],
+                );
+                return (vec![b.ins().iconst(types::I8, 0)], Type::Null);
+            }
             if name == "db_open" {
                 let path = lower(b, &arguments[0], v, ids, m, l).0;
                 let handle = runtime_call(

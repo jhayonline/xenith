@@ -15,6 +15,20 @@ const SOURCE: &str = r#"#include <stdio.h>
 #pragma weak sqlite3_get_table
 #pragma weak sqlite3_free_table
 #pragma weak sqlite3_last_insert_rowid
+#pragma weak sqlite3_prepare_v2
+#pragma weak sqlite3_bind_int64
+#pragma weak sqlite3_bind_double
+#pragma weak sqlite3_bind_text
+#pragma weak sqlite3_bind_null
+#pragma weak sqlite3_step
+#pragma weak sqlite3_column_int64
+#pragma weak sqlite3_column_double
+#pragma weak sqlite3_column_text
+#pragma weak sqlite3_column_bytes
+#pragma weak sqlite3_column_count
+#pragma weak sqlite3_column_type
+#pragma weak sqlite3_finalize
+#pragma weak sqlite3_reset
 #include <sys/stat.h>
 #if defined(__APPLE__)
 #include <crt_externs.h>
@@ -230,6 +244,21 @@ void xenith_db_set_i64(void *raw, const unsigned char *key, int64_t key_len, int
 void xenith_db_set_bool(void *raw, const unsigned char *key, int64_t key_len, int8_t value) { const unsigned char *text = value ? (const unsigned char *)"true" : (const unsigned char *)"false"; xenith_db_map_set_text(raw, key, key_len, text, value ? 4 : 5); }
 void xenith_db_set_string(void *raw, const unsigned char *key, int64_t key_len, const unsigned char *text, int64_t text_len) { xenith_db_map_set_text(raw, key, key_len, text, text_len); }
 void xenith_db_close(int64_t handle) { if (handle && sqlite3_close) sqlite3_close((sqlite3 *)(intptr_t)handle); }
+static void xenith_db_statement_error(void) { xenith_raise("SQLite prepared statement operation failed", "XEN300", "Database Error"); }
+int64_t xenith_db_prepare(int64_t handle,const unsigned char *sql,int64_t length) { if(!handle||!sqlite3_prepare_v2){xenith_db_statement_error();return 0;} sqlite3_stmt *stmt=NULL; int rc=sqlite3_prepare_v2((sqlite3 *)(intptr_t)handle,(const char *)sql,(int)length,&stmt,NULL); if(rc!=SQLITE_OK||!stmt){xenith_db_statement_error();return 0;} return (int64_t)(intptr_t)stmt; }
+void xenith_db_bind_i64(int64_t raw,int32_t index,int64_t value) { if(!raw||!sqlite3_bind_int64||sqlite3_bind_int64((sqlite3_stmt *)(intptr_t)raw,index,value)!=SQLITE_OK)xenith_db_statement_error(); }
+void xenith_db_bind_float(int64_t raw,int32_t index,double value) { if(!raw||!sqlite3_bind_double||sqlite3_bind_double((sqlite3_stmt *)(intptr_t)raw,index,value)!=SQLITE_OK)xenith_db_statement_error(); }
+void xenith_db_bind_string(int64_t raw,int32_t index,const unsigned char *value,int64_t length) { if(!raw||!sqlite3_bind_text||length<0||length>INT32_MAX||sqlite3_bind_text((sqlite3_stmt *)(intptr_t)raw,index,(const char *)value,(int)length,SQLITE_TRANSIENT)!=SQLITE_OK)xenith_db_statement_error(); }
+void xenith_db_bind_bool(int64_t raw,int32_t index,int8_t value) { xenith_db_bind_i64(raw,index,value?1:0); }
+void xenith_db_bind_null(int64_t raw,int32_t index) { if(!raw||!sqlite3_bind_null||sqlite3_bind_null((sqlite3_stmt *)(intptr_t)raw,index)!=SQLITE_OK)xenith_db_statement_error(); }
+int32_t xenith_db_step(int64_t raw) { if(!raw||!sqlite3_step){xenith_db_statement_error();return 0;} int rc=sqlite3_step((sqlite3_stmt *)(intptr_t)raw); if(rc==SQLITE_ROW)return 1; if(rc==SQLITE_DONE)return 0; xenith_db_statement_error();return 0; }
+int64_t xenith_db_column_i64(int64_t raw,int32_t column) { if(!raw||!sqlite3_column_int64||column<0||column>=sqlite3_column_count((sqlite3_stmt *)(intptr_t)raw)){xenith_db_statement_error();return 0;}return sqlite3_column_int64((sqlite3_stmt *)(intptr_t)raw,column); }
+double xenith_db_column_float(int64_t raw,int32_t column) { if(!raw||!sqlite3_column_double||column<0||column>=sqlite3_column_count((sqlite3_stmt *)(intptr_t)raw)){xenith_db_statement_error();return 0.0;}return sqlite3_column_double((sqlite3_stmt *)(intptr_t)raw,column); }
+void xenith_db_column_string(int64_t raw,int32_t column,unsigned char **out,int64_t *length) { *out=xenith_empty_text;*length=0;if(!raw||!sqlite3_column_text||!sqlite3_column_bytes||column<0||column>=sqlite3_column_count((sqlite3_stmt *)(intptr_t)raw)){xenith_db_statement_error();return;}const unsigned char *text=sqlite3_column_text((sqlite3_stmt *)(intptr_t)raw,column);int bytes=sqlite3_column_bytes((sqlite3_stmt *)(intptr_t)raw,column);if(!text)return;unsigned char *copy=bytes?malloc((size_t)bytes):xenith_empty_text;if(bytes&&!copy){xenith_allocation_failure();return;}if(bytes)memcpy(copy,text,(size_t)bytes);*out=copy;*length=bytes; }
+int8_t xenith_db_column_is_null(int64_t raw,int32_t column) { if(!raw||!sqlite3_column_type||column<0||column>=sqlite3_column_count((sqlite3_stmt *)(intptr_t)raw)){xenith_db_statement_error();return 0;}return sqlite3_column_type((sqlite3_stmt *)(intptr_t)raw,column)==SQLITE_NULL; }
+int32_t xenith_db_column_count(int64_t raw) { if(!raw||!sqlite3_column_count){xenith_db_statement_error();return 0;}return sqlite3_column_count((sqlite3_stmt *)(intptr_t)raw); }
+void xenith_db_reset(int64_t raw) { if(!raw||!sqlite3_reset||sqlite3_reset((sqlite3_stmt *)(intptr_t)raw)!=SQLITE_OK)xenith_db_statement_error(); }
+void xenith_db_finalize(int64_t raw) { if(raw&&sqlite3_finalize&&sqlite3_finalize((sqlite3_stmt *)(intptr_t)raw)!=SQLITE_OK)xenith_db_statement_error(); }
 // Generated functions that return a string, struct or more than two lanes
 // take a StructReturn pointer. x86-64 passes it as the first argument, but on
 // aarch64 Cranelift passes it in x8, the register AAPCS64 reserves for an

@@ -7,11 +7,32 @@ grab { Value, parse, get, at, kind, as_string, as_i64, stringify } from "std::js
 grab { connect, read, write, close } from "std::net"
 grab { unix_millis, monotonic_millis, sleep_millis } from "std::time"
 grab { integer, byte_array } from "std::random"
+grab { open, execute, prepare, bind_i64, bind_string, step, column_i64, column_string, finalize, close } from "std::db"
 ```
 
 Modules are checked and compiled as part of the project. Their exports are
 listed in `src/native/project.rs`; the operating-system and database primitives
 are implemented in the generated native runtime.
+
+## Error handling conventions
+
+Standard-library operations use the return shape that matches their successful
+result:
+
+- If success produces a value, fallible operations return `(value, error)`.
+  The error is an empty string on success. Check it before using the value.
+- If success has no useful value to return, fallible side-effect operations
+  return an error string. An empty string means success.
+- If the call violates its contract or the runtime cannot safely continue, it
+  raises a catchable Xenith `Error`. Use `try/catch` for these failures.
+- Lookup APIs use a boolean `found` field when absence is normal. For example,
+  `std::env.get` returns `(value, found)`; the boolean is not an error flag.
+
+This means a file read returns `(contents, error)`, while a file write returns
+an error string. Both are checked with `len(result[1]) == 0` or
+`len(error) == 0`. Database connection and prepared-statement failures raise
+catchable errors; APIs that return error strings or `(value, error)` keep those
+shapes as documented.
 
 ## Data and storage
 
@@ -36,7 +57,14 @@ are implemented in the generated native runtime.
   repeated traversal reparses portions of that text; a stored tree is a future
   optimization rather than part of the current representation.
 - **`std::db`** works with SQLite connections, SQL execution, transactions,
-  table queries, and typed row helpers. Create schemas and migrations with SQL.
+  table queries, and typed row helpers. `prepare` creates a reusable SQLite
+  statement; bind values by 1-based parameter index with `bind_i64`,
+  `bind_float`, `bind_string`, `bind_bool`, or `bind_null`. `step` returns true
+  for a row and false when the statement is done. Read result columns by
+  0-based index with `column_i64`, `column_float`, `column_string`, and
+  `column_is_null`; use `reset` to reuse a statement and `finalize` when done.
+  Create schemas with SQL. Prepared statement failures raise catchable runtime
+  errors. Bind user-provided values instead of interpolating them into SQL.
 - **`std::config`** reads application configuration.
 
 ## Operating system and network

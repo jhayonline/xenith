@@ -1,8 +1,9 @@
 # SQLite task tracker
 
 A small compiled CLI that stores tasks in a local SQLite database. It exercises
-process arguments, database reads and writes, typed row helpers, and runtime
-error handling.
+process arguments, SQLite prepared statements, typed parameter binding, query
+iteration, and runtime error handling. User-provided task text is bound as a
+parameter instead of being combined with SQL text.
 
 From this directory, build and run it with Xenith installed:
 

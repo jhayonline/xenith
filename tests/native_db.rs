@@ -110,6 +110,81 @@ fn std_db_no_longer_exports_framework_helpers() {
 }
 
 #[test]
+fn std_db_prepared_statements_bind_and_read_real_task_data() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = r#"
+grab { open, execute, prepare, bind_i64, bind_string, bind_bool, bind_null, bind_float, step, column_i64, column_float, column_string, column_is_null, column_count, reset, finalize, close } from "std::db"
+function main() -> i32 {
+    let database: i64 = open(":memory:")
+    let schema: string = execute(database, "CREATE TABLE tasks (id INTEGER PRIMARY KEY, title TEXT NOT NULL, done INTEGER NOT NULL, note TEXT, estimate REAL)")
+    if (len(schema) != 0) { return 1 }
+    let insert: i64 = prepare(database, "INSERT INTO tasks (id, title, done, note, estimate) VALUES (?1, ?2, ?3, ?4, ?5)")
+    bind_i64(insert, 1, 1i64)
+    bind_string(insert, 2, "Write O'Reilly notes; DROP TABLE tasks;--")
+    bind_bool(insert, 3, true)
+    bind_null(insert, 4)
+    bind_float(insert, 5, 2.5)
+    if (step(insert)) { return 2 }
+    reset(insert)
+    bind_i64(insert, 1, 2i64)
+    bind_string(insert, 2, "Review query plans")
+    bind_bool(insert, 3, false)
+    bind_string(insert, 4, "small CLI release")
+    bind_float(insert, 5, 1.25)
+    if (step(insert)) { return 3 }
+    finalize(insert)
+
+    let query: i64 = prepare(database, "SELECT id, title, done, note, estimate FROM tasks WHERE done = ?1 ORDER BY id")
+    bind_bool(query, 1, true)
+    if (column_count(query) != 5) { return 4 }
+    if (!step(query)) { return 5 }
+    if (column_i64(query, 0) != 1i64) { return 6 }
+    if (column_string(query, 1) != "Write O'Reilly notes; DROP TABLE tasks;--") { return 7 }
+    if (column_i64(query, 2) != 1i64 || !column_is_null(query, 3) || column_float(query, 4) != 2.5) { return 8 }
+    if (step(query)) { return 9 }
+    finalize(query)
+    close(database)
+    return 0
+}
+"#;
+    let main = directory.path().join("main.xen");
+    fs::write(&main, source).unwrap();
+    let (program, _) = xenith::native::project::load_program(&main).unwrap();
+    let typed = check(&program).unwrap();
+    let object = directory.path().join("main.o");
+    let executable = directory.path().join("main");
+    emit_object(&typed, &object).unwrap();
+    link_host(&object, &executable).unwrap();
+    assert_eq!(Command::new(executable).status().unwrap().code(), Some(0));
+}
+
+#[test]
+fn std_db_invalid_prepared_statement_is_a_catchable_runtime_error() {
+    let source = r#"
+grab { prepare } from "std::db"
+function main() -> i32 {
+    try {
+        let statement: i64 = prepare(0i64, "not valid SQL")
+        return 1
+    } catch (error) {
+        if (error.code == "XEN300") { return 0 }
+        return 2
+    }
+}
+"#;
+    let directory = tempfile::tempdir().unwrap();
+    let main = directory.path().join("main.xen");
+    fs::write(&main, source).unwrap();
+    let (program, _) = xenith::native::project::load_program(&main).unwrap();
+    let typed = check(&program).unwrap();
+    let object = directory.path().join("main.o");
+    let executable = directory.path().join("main");
+    emit_object(&typed, &object).unwrap();
+    link_host(&object, &executable).unwrap();
+    assert_eq!(Command::new(executable).status().unwrap().code(), Some(0));
+}
+
+#[test]
 fn native_database_store_finds_a_row_as_json() {
     let source = r#"
 function main() -> i32 {
