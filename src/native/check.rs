@@ -1440,6 +1440,28 @@ fn signatures(
             Type::Tuple(vec![Type::String, Type::String]),
         ),
         ("env_exit", vec![Type::I32], Type::Null),
+        (
+            "cli_parse",
+            vec![Type::List(Box::new(Type::String))],
+            Type::Tuple(vec![
+                Type::List(Box::new(Type::String)),
+                Type::Map(Box::new(Type::String), Box::new(Type::String)),
+                Type::List(Box::new(Type::String)),
+                Type::String,
+            ]),
+        ),
+        (
+            "io_read_stdin",
+            vec![],
+            Type::Tuple(vec![Type::String, Type::String]),
+        ),
+        ("io_write_stdout", vec![Type::String], Type::String),
+        ("io_write_stderr", vec![Type::String], Type::String),
+        (
+            "process_run",
+            vec![Type::String, Type::List(Box::new(Type::String))],
+            Type::Tuple(vec![Type::I32, Type::String, Type::String, Type::String]),
+        ),
         ("config_load", vec![Type::String], Type::I64),
         (
             "config_get_string",

@@ -8,6 +8,9 @@ grab { connect, read, write, close } from "std::net"
 grab { unix_millis, monotonic_millis, sleep_millis } from "std::time"
 grab { integer, byte_array } from "std::random"
 grab { open, execute, prepare, bind_i64, bind_string, step, column_i64, column_string, finalize, close } from "std::db"
+grab { parse as parse_args, has_flag, option } from "std::cli"
+grab { read_stdin, write_stdout_line, write_stderr_line } from "std::io"
+grab { run as run_process } from "std::process"
 ```
 
 Modules are checked and compiled as part of the project. Their exports are
@@ -71,6 +74,17 @@ shapes as documented.
 
 - **`std::fs`** reads, writes, and manages files and directories.
 - **`std::env`** reads process arguments and environment variables.
+- **`std::cli`** parses `std::env.args()` into positional arguments, valued
+  options, and flags. It accepts `--key=value`, `--key value`, short options,
+  grouped short flags, and `--` to end option parsing. `parse` returns a tuple
+  of positional arguments, an option map, flags, and an error string. Repeated
+  options use the last value; short option names are one-character keys such as
+  `"n"`. Use `--key=value` when a value begins with `-`.
+- **`std::io`** reads all standard input and writes to standard output or
+  standard error. Writes return an empty string on success or an error message.
+- **`std::process`** runs a program directly with an argument list (without a
+  shell), captures stdout and stderr, and reports its exit status. `run` returns
+  `(status, stdout, stderr, error)`; a launch or capture error uses status `-1`.
 - **`std::net`** provides raw TCP listeners and connections, byte reads and
   writes, timeouts, and local and peer addresses. It does not implement
   application protocols.

@@ -5284,6 +5284,129 @@ fn lower_inner(
                 )[0];
                 return (vec![raw], Type::List(Box::new(Type::String)));
             }
+            if name == "cli_parse" {
+                let input = lower(b, &arguments[0], v, ids, m, l).0[0];
+                let slots: Vec<_> = (0..5)
+                    .map(|_| {
+                        b.create_sized_stack_slot(StackSlotData::new(
+                            StackSlotKind::ExplicitSlot,
+                            8,
+                            3,
+                        ))
+                    })
+                    .collect();
+                let mut args = vec![input];
+                args.extend(slots.iter().map(|s| b.ins().stack_addr(types::I64, *s, 0)));
+                let _ = runtime_call(
+                    b,
+                    m,
+                    "xenith_cli_parse",
+                    vec![AbiParam::new(types::I64); 6],
+                    vec![],
+                    &args,
+                );
+                let values: Vec<_> = slots
+                    .iter()
+                    .map(|s| {
+                        let a = b.ins().stack_addr(types::I64, *s, 0);
+                        b.ins().load(types::I64, MemFlags::new(), a, 0)
+                    })
+                    .collect();
+                return (
+                    values,
+                    Type::Tuple(vec![
+                        Type::List(Box::new(Type::String)),
+                        Type::Map(Box::new(Type::String), Box::new(Type::String)),
+                        Type::List(Box::new(Type::String)),
+                        Type::String,
+                    ]),
+                );
+            }
+            if name == "io_read_stdin" || name == "io_write_stdout" || name == "io_write_stderr" {
+                let mut args = Vec::new();
+                if name != "io_read_stdin" {
+                    args.extend(lower(b, &arguments[0], v, ids, m, l).0);
+                }
+                let count = if name == "io_read_stdin" { 4 } else { 2 };
+                let slots: Vec<_> = (0..count)
+                    .map(|_| {
+                        b.create_sized_stack_slot(StackSlotData::new(
+                            StackSlotKind::ExplicitSlot,
+                            8,
+                            3,
+                        ))
+                    })
+                    .collect();
+                args.extend(slots.iter().map(|s| b.ins().stack_addr(types::I64, *s, 0)));
+                let runtime = match name.as_str() {
+                    "io_read_stdin" => "xenith_io_read_stdin",
+                    "io_write_stdout" => "xenith_io_write_stdout",
+                    _ => "xenith_io_write_stderr",
+                };
+                let _ = runtime_call(
+                    b,
+                    m,
+                    runtime,
+                    vec![AbiParam::new(types::I64); args.len()],
+                    vec![],
+                    &args,
+                );
+                let values: Vec<_> = slots
+                    .iter()
+                    .map(|s| {
+                        let a = b.ins().stack_addr(types::I64, *s, 0);
+                        b.ins().load(types::I64, MemFlags::new(), a, 0)
+                    })
+                    .collect();
+                let ty = if name == "io_read_stdin" {
+                    Type::Tuple(vec![Type::String, Type::String])
+                } else {
+                    Type::String
+                };
+                return (values, ty);
+            }
+            if name == "process_run" {
+                let program = lower(b, &arguments[0], v, ids, m, l).0;
+                let argv = lower(b, &arguments[1], v, ids, m, l).0[0];
+                let slots: Vec<_> = (0..7)
+                    .map(|_| {
+                        b.create_sized_stack_slot(StackSlotData::new(
+                            StackSlotKind::ExplicitSlot,
+                            8,
+                            3,
+                        ))
+                    })
+                    .collect();
+                let mut args = vec![program[0], program[1], argv];
+                args.extend(slots.iter().map(|s| b.ins().stack_addr(types::I64, *s, 0)));
+                let _ = runtime_call(
+                    b,
+                    m,
+                    "xenith_process_run",
+                    vec![AbiParam::new(types::I64); 10],
+                    vec![],
+                    &args,
+                );
+                let values: Vec<_> = slots
+                    .iter()
+                    .map(|s| {
+                        let a = b.ins().stack_addr(types::I64, *s, 0);
+                        b.ins().load(types::I64, MemFlags::new(), a, 0)
+                    })
+                    .collect();
+                return (
+                    vec![
+                        b.ins().ireduce(types::I32, values[0]),
+                        values[1],
+                        values[2],
+                        values[3],
+                        values[4],
+                        values[5],
+                        values[6],
+                    ],
+                    Type::Tuple(vec![Type::I32, Type::String, Type::String, Type::String]),
+                );
+            }
             if name == "env_vars" {
                 let raw = runtime_call(
                     b,

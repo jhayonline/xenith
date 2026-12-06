@@ -250,6 +250,21 @@ fn standard_native_source(name: &str) -> Option<&'static str> {
              export function cwd() -> tuple<string, string> { return env_cwd() }\n\
              export function exit(code: i32) -> null { return env_exit(code) }",
         ),
+        "cli" => Some(
+            "export function parse(arguments: list<string>) -> tuple<list<string>, map<string, string>, list<string>, string> { return cli_parse(arguments) }\n\
+             export function has_flag(flags: list<string>, name: string) -> bool { return contains(flags, name) }\n\
+             export function option(options: map<string, string>, name: string, fallback: string) -> string { if (contains(options, name)) { return options[name] } return fallback }",
+        ),
+        "io" => Some(
+            "export function read_stdin() -> tuple<string, string> { return io_read_stdin() }\n\
+             export function write_stdout(value: string) -> string { return io_write_stdout(value) }\n\
+             export function write_stderr(value: string) -> string { return io_write_stderr(value) }\n\
+             export function write_stdout_line(value: string) -> string { return io_write_stdout(\"{value}\\n\") }\n\
+             export function write_stderr_line(value: string) -> string { return io_write_stderr(\"{value}\\n\") }",
+        ),
+        "process" => Some(
+            "export function run(program: string, arguments: list<string>) -> tuple<i32, string, string, string> { return process_run(program, arguments) }",
+        ),
         "config" => Some(
             "export function load_config(path: string) -> i64 { return config_load(path) }\n\
              export function config_string(config: i64, key: string, fallback: string) -> string { return config_get_string(config, key, fallback) }\n\

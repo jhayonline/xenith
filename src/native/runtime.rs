@@ -42,6 +42,9 @@ const SOURCE: &str = r#"#include <stdio.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <netdb.h>
+#include <poll.h>
+#include <spawn.h>
+#include <sys/wait.h>
 #include <errno.h>
 #include <stdint.h>
 #include <time.h>
@@ -175,6 +178,146 @@ void *xenith_map_new(int64_t length, int64_t width) { if (length < 0 || width < 
 void xenith_map_set_managed_descriptor(void *raw, int64_t count, const int64_t *offsets, const int64_t *kinds) { XenithMap *map = raw; if (!map || count <= 0 || count > 8) return; XenithManagedDescriptor *descriptor = calloc(1, sizeof(XenithManagedDescriptor)); if (!descriptor) { xenith_allocation_failure(); xenith_release(raw); return; } descriptor->offsets = malloc((size_t)count * sizeof(int64_t)); descriptor->kinds = malloc((size_t)count * sizeof(int64_t)); if (!descriptor->offsets || !descriptor->kinds) { free(descriptor->offsets); free(descriptor->kinds); free(descriptor); xenith_allocation_failure(); xenith_release(raw); return; } memcpy(descriptor->offsets, offsets, (size_t)count * sizeof(int64_t)); memcpy(descriptor->kinds, kinds, (size_t)count * sizeof(int64_t)); descriptor->count = count; map->owner = descriptor; XenithRcHeader *header = ((XenithRcHeader *)map) - 1; header->kind = 5; }
 void xenith_map_assign(void *raw, const unsigned char *key, int64_t key_len, const void *value) { XenithMap *map = raw; if (!map || xenith_error_pending()) return; XenithMapEntry *entry = NULL; for (int64_t i = 0; i < map->length; i++) if (map->entries[i].key_len == key_len && !memcmp(map->entries[i].key, key, (size_t)key_len)) { entry = &map->entries[i]; break; } if (!entry) { const unsigned char message[] = "map key not found"; const unsigned char code[] = "XEN004"; const unsigned char name[] = "Index Out of Bounds"; xenith_error_raise(message, sizeof(message) - 1, code, sizeof(code) - 1, name, sizeof(name) - 1); return; } XenithManagedDescriptor *descriptor = map->owner; if (descriptor) for (int64_t lane = 0; lane < descriptor->count; lane++) { unsigned char *source = (unsigned char *)value + descriptor->offsets[lane]; void *pointer = NULL; memcpy(&pointer, source, 8); if (pointer && descriptor->kinds[lane] == 2) xenith_retain(pointer); } if (descriptor) for (int64_t lane = 0; lane < descriptor->count; lane++) { unsigned char *old = entry->value + descriptor->offsets[lane]; void *pointer = NULL; memcpy(&pointer, old, 8); if (pointer && descriptor->kinds[lane] == 2) xenith_release(pointer); } memcpy(entry->value, value, (size_t)map->width); }
 void xenith_map_put(void *raw, int64_t slot, const unsigned char *key, int64_t key_len, const void *value) { XenithMap *map = raw; if (xenith_error_pending() || slot < 0 || slot >= map->length) return; XenithMapEntry *entry = &map->entries[slot]; entry->key = malloc((size_t)key_len + 1); if (!entry->key) { xenith_allocation_failure(); return; } memcpy((unsigned char *)entry->key, key, (size_t)key_len); ((unsigned char *)entry->key)[key_len] = 0; entry->key_len = key_len; entry->value = malloc((size_t)map->width); if (!entry->value) { xenith_allocation_failure(); return; } memcpy(entry->value, value, (size_t)map->width); }
+typedef struct { const unsigned char *p; int64_t n; } XenithSpan;
+static int xenith_span_eq(XenithSpan a, const char *b) { size_t n = strlen(b); return a.n == (int64_t)n && !memcmp(a.p, b, n); }
+static unsigned char *xenith_span_copy(XenithSpan span) { unsigned char *copy = malloc(span.n ? (size_t)span.n : 1); if (!copy) { xenith_allocation_failure(); return NULL; } if (span.n) memcpy(copy, span.p, (size_t)span.n); return copy; }
+void xenith_cli_parse(void *raw, void **pos_out, void **opt_out, void **flag_out, unsigned char **err_out, int64_t *err_len) {
+    XenithList *args = raw;
+    *pos_out = *opt_out = *flag_out = NULL;
+    *err_out = xenith_empty_text;
+    *err_len = 0;
+    if (!args || args->width < 16 || args->length < 0) { xenith_raise("invalid argument list", "XEN300", "CLI Error"); return; }
+    XenithSpan *positionals = calloc((size_t)args->length + 1, sizeof(*positionals));
+    XenithSpan *keys = calloc((size_t)args->length + 1, sizeof(*keys));
+    XenithSpan *values = calloc((size_t)args->length + 1, sizeof(*values));
+    XenithSpan *flags = calloc((size_t)args->length + 1, sizeof(*flags));
+    if (!positionals || !keys || !values || !flags) { free(positionals); free(keys); free(values); free(flags); xenith_allocation_failure(); return; }
+    int64_t positional_count = 0, option_count = 0, flag_count = 0;
+    int options_enabled = 1;
+    for (int64_t i = args->length ? 1 : 0; i < args->length; i++) {
+        unsigned char *text = NULL; int64_t length = 0;
+        memcpy(&text, args->data + i * args->width, 8);
+        memcpy(&length, args->data + i * args->width + 8, 8);
+        XenithSpan arg = {text, length};
+        if (!text || length < 0) { xenith_raise("invalid process argument", "XEN300", "CLI Error"); break; }
+        if (options_enabled && xenith_span_eq(arg, "--")) { options_enabled = 0; continue; }
+        if (!options_enabled || length < 2 || text[0] != '-' || xenith_span_eq(arg, "-")) { positionals[positional_count++] = arg; continue; }
+        int is_long = text[1] == '-';
+        int64_t key_start = is_long ? 2 : 1;
+        int64_t equal = key_start;
+        while (equal < length && text[equal] != '=') equal++;
+        XenithSpan key = {text + key_start, equal - key_start};
+        if (!key.n) { *err_out = (unsigned char *)"option name cannot be empty"; *err_len = 27; break; }
+        if (equal < length) { keys[option_count] = key; values[option_count++] = (XenithSpan){text + equal + 1, length - equal - 1}; continue; }
+        if (!is_long && key.n > 1) { for (int64_t j = 0; j < key.n; j++) flags[flag_count++] = (XenithSpan){key.p + j, 1}; continue; }
+        if (i + 1 < args->length) {
+            unsigned char *next = NULL; int64_t next_length = 0;
+            memcpy(&next, args->data + (i + 1) * args->width, 8);
+            memcpy(&next_length, args->data + (i + 1) * args->width + 8, 8);
+            if (next_length == 0 || next[0] != '-') { keys[option_count] = key; values[option_count++] = (XenithSpan){next, next_length}; i++; continue; }
+        }
+        flags[flag_count++] = key;
+    }
+    if (xenith_error_pending()) { free(positionals); free(keys); free(values); free(flags); return; }
+    int64_t unique_options = 0;
+    for (int64_t i = 0; i < option_count; i++) { int last = 1; for (int64_t j = i + 1; j < option_count; j++) if (keys[i].n == keys[j].n && !memcmp(keys[i].p, keys[j].p, (size_t)keys[i].n)) { last = 0; break; } if (last) unique_options++; }
+    XenithList *pos = xenith_list_new(positional_count, 16);
+    XenithList *flag_list = xenith_list_new(flag_count, 16);
+    XenithMap *option_map = xenith_map_new(unique_options, 16);
+    if (xenith_error_pending()) { free(positionals); free(keys); free(values); free(flags); return; }
+    int64_t string_offset = 0, string_kind = 1;
+    xenith_list_set_managed_descriptor(pos, 1, &string_offset, &string_kind);
+    xenith_list_set_managed_descriptor(flag_list, 1, &string_offset, &string_kind);
+    int64_t value_offset = 0;
+    xenith_map_set_managed_descriptor(option_map, 1, &value_offset, &string_kind);
+    for (int64_t i = 0; i < positional_count; i++) { unsigned char *copy = xenith_span_copy(positionals[i]); if (xenith_error_pending()) break; int64_t length = positionals[i].n; memcpy(pos->data + i * 16, &copy, 8); memcpy(pos->data + i * 16 + 8, &length, 8); }
+    for (int64_t i = 0; i < flag_count && !xenith_error_pending(); i++) { unsigned char *copy = xenith_span_copy(flags[i]); if (xenith_error_pending()) break; int64_t length = flags[i].n; memcpy(flag_list->data + i * 16, &copy, 8); memcpy(flag_list->data + i * 16 + 8, &length, 8); }
+    int64_t slot = 0;
+    for (int64_t i = 0; i < option_count && !xenith_error_pending(); i++) {
+        int last = 1; for (int64_t j = i + 1; j < option_count; j++) if (keys[i].n == keys[j].n && !memcmp(keys[i].p, keys[j].p, (size_t)keys[i].n)) { last = 0; break; }
+        if (!last) continue;
+        unsigned char *key_copy = xenith_span_copy(keys[i]); unsigned char *value_copy = xenith_span_copy(values[i]);
+        if (xenith_error_pending()) break;
+        unsigned char pair[16]; int64_t length = values[i].n;
+        memcpy(pair, &value_copy, 8); memcpy(pair + 8, &length, 8);
+        xenith_map_put(option_map, slot++, key_copy, keys[i].n, pair);
+        free(key_copy);
+    }
+    free(positionals); free(keys); free(values); free(flags);
+    if (xenith_error_pending()) { xenith_release(pos); xenith_release(option_map); xenith_release(flag_list); return; }
+    *pos_out = pos; *opt_out = option_map; *flag_out = flag_list;
+}
+extern char **environ;
+static void xenith_io_result(unsigned char **p,int64_t *n){*p=xenith_empty_text;*n=0;}
+void xenith_io_read_stdin(unsigned char **out,int64_t *len,unsigned char **err,int64_t *errlen){xenith_io_result(err,errlen);size_t cap=4096,n=0;unsigned char *b=malloc(cap);if(!b){xenith_allocation_failure();*out=xenith_empty_text;*len=0;return;}for(;;){if(n==cap){if(cap>=67108864){*err=(unsigned char*)"stdin exceeds 64 MiB limit";*errlen=26;break;}cap*=2;unsigned char *g=realloc(b,cap);if(!g){free(b);xenith_allocation_failure();*out=xenith_empty_text;*len=0;return;}b=g;}size_t got=fread(b+n,1,cap-n,stdin);n+=got;if(!got){if(ferror(stdin)){*err=(unsigned char*)"failed to read stdin";*errlen=20;}break;}}*out=b;*len=(int64_t)n;}
+void xenith_io_write(FILE *f,const unsigned char *p,int64_t n,unsigned char **err,int64_t *errlen){xenith_io_result(err,errlen);if(n<0||fwrite(p,1,(size_t)n,f)!=(size_t)n||fflush(f)){*err=(unsigned char*)"failed to write output";*errlen=22;}}
+void xenith_io_write_stdout(const unsigned char *p,int64_t n,unsigned char **e,int64_t *en){xenith_io_write(stdout,p,n,e,en);}
+void xenith_io_write_stderr(const unsigned char *p,int64_t n,unsigned char **e,int64_t *en){xenith_io_write(stderr,p,n,e,en);}
+typedef struct { int fd; unsigned char **bytes; int64_t *length; size_t capacity; int overflow; } XenithCapture;
+static int xenith_capture_append(XenithCapture *capture, const unsigned char *data, size_t length) {
+    if (capture->overflow) return 1;
+    if ((size_t)*capture->length + length > 67108864) { capture->overflow = 1; return 1; }
+    size_t required = (size_t)*capture->length + length;
+    if (required > capture->capacity) { size_t capacity = capture->capacity ? capture->capacity : 4096; while (capacity < required) capacity = capacity > 33554432 ? 67108864 : capacity * 2; unsigned char *grown = realloc(*capture->bytes, capacity); if (!grown) { capture->overflow = 1; return 1; } *capture->bytes = grown; capture->capacity = capacity; }
+    if (length) memcpy(*capture->bytes + *capture->length, data, length);
+    *capture->length += (int64_t)length;
+    return 1;
+}
+static int xenith_process_capture(int out_fd, int err_fd, unsigned char **out, int64_t *out_len, unsigned char **err, int64_t *err_len) {
+    XenithCapture captures[2] = {{out_fd,out,out_len,0,0},{err_fd,err,err_len,0,0}};
+    unsigned char buffer[8192]; int active = 2;
+    while (active) {
+        struct pollfd descriptors[2];
+        for (int i = 0; i < 2; i++) descriptors[i] = (struct pollfd){captures[i].fd, POLLIN | POLLHUP | POLLERR, 0};
+        int ready; do { ready = poll(descriptors, 2, -1); } while (ready < 0 && errno == EINTR);
+        if (ready < 0) { for (int i = 0; i < 2; i++) if (captures[i].fd >= 0) close(captures[i].fd); return 0; }
+        for (int i = 0; i < 2; i++) {
+            if (captures[i].fd < 0 || !descriptors[i].revents) continue;
+            ssize_t count; do { count = read(captures[i].fd, buffer, sizeof(buffer)); } while (count < 0 && errno == EINTR);
+            if (count > 0) xenith_capture_append(&captures[i], buffer, (size_t)count);
+            else if (count == 0 || (count < 0 && errno != EAGAIN && errno != EWOULDBLOCK)) { close(captures[i].fd); captures[i].fd = -1; active--; if (count < 0) { for (int j = 0; j < 2; j++) if (captures[j].fd >= 0) close(captures[j].fd); return 0; } }
+        }
+    }
+    return !captures[0].overflow && !captures[1].overflow;
+}
+static void xenith_process_error(unsigned char **error, int64_t *length, const char *message) { *length = (int64_t)strlen(message); unsigned char *copy = malloc((size_t)*length); if (!copy) { xenith_allocation_failure(); *error = xenith_empty_text; *length = 0; return; } memcpy(copy,message,(size_t)*length); *error=copy; }
+void xenith_process_run(const unsigned char *program, int64_t program_len, void *raw, int32_t *status, unsigned char **out, int64_t *out_len, unsigned char **err_out, int64_t *err_len, unsigned char **error, int64_t *error_len) {
+    *status=-1; *out=*err_out=*error=xenith_empty_text; *out_len=*err_len=*error_len=0;
+    if (!program || program_len <= 0 || program_len > INT32_MAX || memchr(program,0,(size_t)program_len)) { xenith_process_error(error,error_len,"invalid subprocess program name"); return; }
+    XenithList *arguments=raw;
+    if (!arguments || arguments->width < 16 || arguments->length < 0) { xenith_process_error(error,error_len,"invalid subprocess argument list"); return; }
+    char *name=malloc((size_t)program_len+1);
+    char **argv=calloc((size_t)arguments->length+2,sizeof(char *));
+    if(!name||!argv){free(name);free(argv);xenith_allocation_failure();return;}
+    memcpy(name,program,(size_t)program_len);name[program_len]=0;argv[0]=name;
+    int valid=1;
+    for(int64_t i=0;i<arguments->length;i++){
+        unsigned char *value=NULL;int64_t length=0;memcpy(&value,arguments->data+i*arguments->width,8);memcpy(&length,arguments->data+i*arguments->width+8,8);
+        if(length<0||length>INT32_MAX||(!value&&length)||(length&&memchr(value,0,(size_t)length))){valid=0;break;}
+        argv[i+1]=malloc((size_t)length+1);if(!argv[i+1]){valid=0;break;}if(length)memcpy(argv[i+1],value,(size_t)length);argv[i+1][length]=0;
+    }
+    if(!valid){for(int64_t i=1;i<=arguments->length;i++)free(argv[i]);free(argv);free(name);if(!xenith_error_pending())xenith_process_error(error,error_len,"invalid or unavailable subprocess argument");return;}
+    int stdout_pipe[2]={-1,-1},stderr_pipe[2]={-1,-1};
+    if(pipe(stdout_pipe)||pipe(stderr_pipe)){if(stdout_pipe[0]>=0){close(stdout_pipe[0]);close(stdout_pipe[1]);}if(stderr_pipe[0]>=0){close(stderr_pipe[0]);close(stderr_pipe[1]);}xenith_process_error(error,error_len,"unable to create subprocess pipes");goto cleanup;}
+    posix_spawn_file_actions_t actions;int rc=posix_spawn_file_actions_init(&actions);int actions_ready=rc==0;
+    if(!rc)rc=posix_spawn_file_actions_adddup2(&actions,stdout_pipe[1],STDOUT_FILENO);
+    if(!rc)rc=posix_spawn_file_actions_adddup2(&actions,stderr_pipe[1],STDERR_FILENO);
+    if(!rc)rc=posix_spawn_file_actions_addclose(&actions,stdout_pipe[0]);
+    if(!rc)rc=posix_spawn_file_actions_addclose(&actions,stderr_pipe[0]);
+    pid_t child=-1;if(!rc)rc=posix_spawnp(&child,name,&actions,NULL,argv,environ);
+    if(actions_ready)posix_spawn_file_actions_destroy(&actions);
+    close(stdout_pipe[1]);close(stderr_pipe[1]);stdout_pipe[1]=stderr_pipe[1]=-1;
+    if(rc){close(stdout_pipe[0]);close(stderr_pipe[0]);xenith_process_error(error,error_len,strerror(rc));goto cleanup;}
+    *out=NULL;*out_len=0;*err_out=NULL;*err_len=0;
+    int captured=xenith_process_capture(stdout_pipe[0],stderr_pipe[0],out,out_len,err_out,err_len);
+    if(!*out)*out=xenith_empty_text;if(!*err_out)*err_out=xenith_empty_text;
+    int wait_status=0;pid_t waited;do{waited=waitpid(child,&wait_status,0);}while(waited<0&&errno==EINTR);
+    if(waited<0){xenith_process_error(error,error_len,"unable to wait for subprocess");goto cleanup;}
+    *status=WIFEXITED(wait_status)?WEXITSTATUS(wait_status):WIFSIGNALED(wait_status)?128+WTERMSIG(wait_status):-1;
+    if(!captured)xenith_process_error(error,error_len,"subprocess output exceeded 64 MiB or could not be read");
+cleanup:
+    for(int64_t i=1;i<=arguments->length;i++)free(argv[i]);free(argv);free(name);
+}
 extern char **environ;
 void *xenith_env_vars(void) { int64_t count = 0; for (char **item = environ; item && *item; item++) count++; XenithMap *map = xenith_map_new(count, 16); if (xenith_error_pending()) return map; int64_t slot = 0; for (char **item = environ; item && *item; item++, slot++) { unsigned char *equals = (unsigned char *)strchr(*item, '='); if (!equals) continue; int64_t key_len = (int64_t)(equals - (unsigned char *)*item); const unsigned char *key = (const unsigned char *)*item; const unsigned char *value = equals + 1; int64_t value_len = (int64_t)strlen((const char *)value); unsigned char pair[16]; memcpy(pair, &value, 8); memcpy(pair + 8, &value_len, 8); xenith_map_put(map, slot, key, key_len, pair); } return map; }
 void *xenith_map_at(void *raw, const unsigned char *key, int64_t key_len) { XenithMap *map = raw; if (xenith_error_pending()) return xenith_error_slot; for (int64_t i = 0; i < map->length; i++) if (map->entries[i].key_len == key_len && !memcmp(map->entries[i].key, key, key_len)) return map->entries[i].value; const unsigned char message[] = "map key not found"; const unsigned char code[] = "XEN004"; const unsigned char name[] = "Index Out of Bounds"; xenith_error_raise(message, sizeof(message) - 1, code, sizeof(code) - 1, name, sizeof(name) - 1); memset(xenith_error_slot, 0, sizeof(xenith_error_slot)); return xenith_error_slot; }
@@ -231,7 +374,7 @@ int64_t xenith_db_store(int64_t handle, const unsigned char *table, int64_t tabl
 static void xenith_json_append(char **out, int64_t *length, int64_t *capacity, const char *text) { int64_t add = (int64_t)strlen(text); if (*length > INT64_MAX - add - 1) { xenith_allocation_failure(); return; } while (*length + add + 1 > *capacity) { *capacity *= 2; char *grown = realloc(*out, (size_t)*capacity); if (!grown) { xenith_allocation_failure(); return; } *out = grown; } memcpy(*out + *length, text, (size_t)add); *length += add; (*out)[*length] = 0; }
 void xenith_db_find(int64_t handle, int64_t id, unsigned char **data, int64_t *data_len, unsigned char **error, int64_t *error_len) { *data = xenith_empty_text; *data_len = 0; *error = xenith_empty_text; *error_len = 0; XenithDbStore *store = (XenithDbStore *)(intptr_t)handle; if (!store || !store->database) { xenith_fs_error("database store is closed", error, error_len); return; } char query[256]; snprintf(query, sizeof(query), "SELECT * FROM \"%s\" WHERE \"id\" = %lld LIMIT 1", store->table, (long long)id); char **table = NULL; int rows = 0, columns = 0; char *message = NULL; int result = sqlite3_get_table(store->database, query, &table, &rows, &columns, &message); if (result != SQLITE_OK) { xenith_fs_error(message ? message : "database query failed", error, error_len); if (message && sqlite3_free) sqlite3_free(message); return; } if (rows == 0) { if (sqlite3_free_table) sqlite3_free_table(table); xenith_fs_error("record not found", error, error_len); return; } int64_t capacity = 256, length = 0; char *json = malloc((size_t)capacity); if (!json) { if (sqlite3_free_table) sqlite3_free_table(table); xenith_allocation_failure(); return; } json[0] = 0; xenith_json_append(&json, &length, &capacity, "{"); for (int column = 0; column < columns; column++) { if (column) xenith_json_append(&json, &length, &capacity, ","); xenith_json_append(&json, &length, &capacity, "\""); xenith_json_append(&json, &length, &capacity, table[column] ? table[column] : ""); xenith_json_append(&json, &length, &capacity, "\":\""); xenith_json_append(&json, &length, &capacity, table[columns + column] ? table[columns + column] : ""); xenith_json_append(&json, &length, &capacity, "\""); } xenith_json_append(&json, &length, &capacity, "}"); if (sqlite3_free_table) sqlite3_free_table(table); if (xenith_error_pending()) { free(json); return; } *data = (unsigned char *)json; *data_len = length; }
 static XenithMap *xenith_db_map_from_row(char **table, int columns, int row) { XenithMap *map = xenith_rc_alloc(sizeof(XenithMap) + (int64_t)columns * (int64_t)sizeof(XenithMapEntry)); if (!map) return NULL; map->length = columns; map->width = 16; map->owner = NULL; for (int column = 0; column < columns; column++) { const char *key = table[column] ? table[column] : ""; const char *value = table[(row + 1) * columns + column] ? table[(row + 1) * columns + column] : ""; int64_t key_len = (int64_t)strlen(key), value_len = (int64_t)strlen(value); unsigned char *key_copy = key_len ? malloc((size_t)key_len) : xenith_empty_text; unsigned char *value_copy = value_len ? malloc((size_t)value_len) : xenith_empty_text; if ((key_len && !key_copy) || (value_len && !value_copy)) { xenith_allocation_failure(); return map; } if (key_len) memcpy(key_copy, key, (size_t)key_len); if (value_len) memcpy(value_copy, value, (size_t)value_len); map->entries[column].key = key_copy; map->entries[column].key_len = key_len; map->entries[column].value = malloc(16); if (!map->entries[column].value) { xenith_allocation_failure(); return map; } memcpy(map->entries[column].value, &value_copy, 8); memcpy(map->entries[column].value + 8, &value_len, 8); } return map; }
-void *xenith_db_find_map(int64_t handle, int64_t id) { XenithDbStore *store = (XenithDbStore *)(intptr_t)handle; if (!store || !store->database || !sqlite3_get_table) { xenith_raise("database store is closed", "XEN300", "Database Error"); return NULL; } char query[256]; snprintf(query, sizeof(query), "SELECT * FROM \"%s\" WHERE \"id\" = %lld LIMIT 1", store->table, (long long)id); char **table = NULL; int rows = 0, columns = 0; char *message = NULL; int result = sqlite3_get_table(store->database, query, &table, &rows, &columns, &message); if (result != SQLITE_OK || rows == 0) { const char *detail = result == SQLITE_OK ? "record not found" : (message ? message : "database query failed"); xenith_error_raise((const unsigned char *)detail, (int64_t)strlen(detail), (const unsigned char *)"XEN300", 6, (const unsigned char *)"Database Error", 14); if (message && sqlite3_free) sqlite3_free(message); if (table && sqlite3_free_table) sqlite3_free_table(table); return NULL; } XenithMap *map = xenith_rc_alloc(sizeof(XenithMap) + (int64_t)columns * (int64_t)sizeof(XenithMapEntry)); if (!map) { if (sqlite3_free_table) sqlite3_free_table(table); return NULL; } map->length = columns; map->width = 16; map->owner = NULL; for (int column = 0; column < columns; column++) { const char *key = table[column] ? table[column] : ""; const char *value = table[columns + column] ? table[columns + column] : ""; int64_t key_len = (int64_t)strlen(key), value_len = (int64_t)strlen(value); unsigned char *key_copy = malloc((size_t)key_len); unsigned char *value_copy = malloc((size_t)value_len); if ((key_len && !key_copy) || (value_len && !value_copy)) { free(key_copy); free(value_copy); if (sqlite3_free_table) sqlite3_free_table(table); xenith_allocation_failure(); return map; } if (key_len) memcpy(key_copy, key, (size_t)key_len); if (value_len) memcpy(value_copy, value, (size_t)value_len); map->entries[column].key = key_copy ? key_copy : xenith_empty_text; map->entries[column].key_len = key_len; map->entries[column].value = malloc(16); if (!map->entries[column].value) { if (sqlite3_free_table) sqlite3_free_table(table); xenith_allocation_failure(); return map; } memcpy(map->entries[column].value, &value_copy, 8); memcpy(map->entries[column].value + 8, &value_len, 8); } if (sqlite3_free_table) sqlite3_free_table(table); return map; }
+void *xenith_db_find_map(int64_t handle, int64_t id) { XenithDbStore *store = (XenithDbStore *)(intptr_t)handle; if (!store || !store->database || !sqlite3_get_table) { xenith_raise("database store is closed", "XEN300", "Database Error"); return NULL; } char query[256]; snprintf(query, sizeof(query), "SELECT * FROM \"%s\" WHERE \"id\" = %lld LIMIT 1", store->table, (long long)id); char **table = NULL; int rows = 0, columns = 0; char *message = NULL; int result = sqlite3_get_table(store->database, query, &table, &rows, &columns, &message); if (result != SQLITE_OK || rows == 0) { const char *detail = result == SQLITE_OK ? "record not found" : (message ? message : "database query failed"); xenith_error_raise((const unsigned char *)detail, (int64_t)strlen(detail), (const unsigned char *)"XEN300", 6, (const unsigned char *)"Database Error", 14); if (message && sqlite3_free) sqlite3_free(message); if (table && sqlite3_free_table) sqlite3_free_table(table); return NULL; } XenithMap *map = xenith_rc_alloc(sizeof(XenithMap) + (int64_t)columns * (int64_t)sizeof(XenithMapEntry)); if (!map) { if (sqlite3_free_table) sqlite3_free_table(table); return NULL; } map->length = columns; map->width = 16; map->owner = NULL; for (int column = 0; column < columns; column++) { const char *key = table[column] ? table[column] : ""; const char *value = table[columns + column] ? table[columns + column] : ""; int64_t key_len = (int64_t)strlen(key), value_len = (int64_t)strlen(value); unsigned char *key_copy = malloc((size_t)key_len); unsigned char *value_copy = malloc((size_t)value_len); if ((key_len && !key_copy) || (value_len && !value_copy)) { free(key_copy); if (sqlite3_free_table) sqlite3_free_table(table); xenith_allocation_failure(); return map; } if (key_len) memcpy(key_copy, key, (size_t)key_len); if (value_len) memcpy(value_copy, value, (size_t)value_len); map->entries[column].key = key_copy ? key_copy : xenith_empty_text; map->entries[column].key_len = key_len; map->entries[column].value = malloc(16); if (!map->entries[column].value) { if (sqlite3_free_table) sqlite3_free_table(table); xenith_allocation_failure(); return map; } memcpy(map->entries[column].value, &value_copy, 8); memcpy(map->entries[column].value + 8, &value_len, 8); } if (sqlite3_free_table) sqlite3_free_table(table); return map; }
 void *xenith_db_all(int64_t handle) { XenithDbStore *store = (XenithDbStore *)(intptr_t)handle; if (!store || !store->database || !sqlite3_get_table) { xenith_raise("database store is closed", "XEN300", "Database Error"); return xenith_list_new(0, 8); } char query[256]; snprintf(query, sizeof(query), "SELECT * FROM \"%s\"", store->table); char **table = NULL; int rows = 0, columns = 0; char *message = NULL; int result = sqlite3_get_table(store->database, query, &table, &rows, &columns, &message); if (result != SQLITE_OK) { const char *detail = message ? message : "database query failed"; xenith_error_raise((const unsigned char *)detail, (int64_t)strlen(detail), (const unsigned char *)"XEN300", 6, (const unsigned char *)"Database Error", 14); if (message && sqlite3_free) sqlite3_free(message); if (table && sqlite3_free_table) sqlite3_free_table(table); return xenith_list_new(0, 8); } XenithList *list = xenith_list_new(rows, 8); if (xenith_error_pending()) { if (table && sqlite3_free_table) sqlite3_free_table(table); return list; } for (int row = 0; row < rows; row++) { XenithMap *map = xenith_db_map_from_row(table, columns, row); if (!map) { if (table && sqlite3_free_table) sqlite3_free_table(table); return list; } memcpy(list->data + (int64_t)row * 8, &map, 8); } if (table && sqlite3_free_table) sqlite3_free_table(table); return list; }
 void *xenith_db_filter(int64_t handle, const unsigned char *column, int64_t column_len, const unsigned char *value, int64_t value_len) { XenithDbStore *store = (XenithDbStore *)(intptr_t)handle; if (!store || !store->database || !sqlite3_get_table) { xenith_raise("database store is closed", "XEN300", "Database Error"); return xenith_list_new(0, 8); } if (column_len <= 0 || column_len > 128) { xenith_raise("invalid database column name", "XEN300", "Database Error"); return xenith_list_new(0, 8); } for (int64_t i = 0; i < column_len; i++) if (!((column[i] >= 'a' && column[i] <= 'z') || (column[i] >= 'A' && column[i] <= 'Z') || (column[i] >= '0' && column[i] <= '9') || column[i] == '_')) { xenith_raise("invalid database column name", "XEN300", "Database Error"); return xenith_list_new(0, 8); } int64_t capacity = 256, length = 0; char *query = malloc((size_t)capacity); if (!query) { xenith_allocation_failure(); return xenith_list_new(0, 8); } query[0] = 0; xenith_json_append(&query, &length, &capacity, "SELECT * FROM \""); xenith_json_append(&query, &length, &capacity, store->table); xenith_json_append(&query, &length, &capacity, "\" WHERE \""); char *column_copy = malloc((size_t)column_len + 1); if (!column_copy) { free(query); xenith_allocation_failure(); return xenith_list_new(0, 8); } memcpy(column_copy, column, (size_t)column_len); column_copy[column_len] = 0; xenith_json_append(&query, &length, &capacity, column_copy); free(column_copy); xenith_json_append(&query, &length, &capacity, "\" = '"); for (int64_t i = 0; i < value_len; i++) { char character[3] = {value[i], 0, 0}; if (value[i] == '\'') xenith_json_append(&query, &length, &capacity, "''"); else xenith_json_append(&query, &length, &capacity, character); } xenith_json_append(&query, &length, &capacity, "'"); char **table = NULL; int rows = 0, columns = 0; char *message = NULL; int result = sqlite3_get_table(store->database, query, &table, &rows, &columns, &message); free(query); if (result != SQLITE_OK) { const char *detail = message ? message : "database query failed"; xenith_error_raise((const unsigned char *)detail, (int64_t)strlen(detail), (const unsigned char *)"XEN300", 6, (const unsigned char *)"Database Error", 14); if (message && sqlite3_free) sqlite3_free(message); if (table && sqlite3_free_table) sqlite3_free_table(table); return xenith_list_new(0, 8); } XenithList *list = xenith_list_new(rows, 8); if (xenith_error_pending()) { if (table && sqlite3_free_table) sqlite3_free_table(table); return list; } for (int row = 0; row < rows; row++) { XenithMap *map = xenith_db_map_from_row(table, columns, row); if (!map) { if (table && sqlite3_free_table) sqlite3_free_table(table); return list; } memcpy(list->data + (int64_t)row * 8, &map, 8); } if (table && sqlite3_free_table) sqlite3_free_table(table); return list; }
 void *xenith_db_order(int64_t handle, const unsigned char *column, int64_t column_len, int8_t descending) { XenithDbStore *store = (XenithDbStore *)(intptr_t)handle; if (!store || !store->database || !sqlite3_get_table) { xenith_raise("database store is closed", "XEN300", "Database Error"); return xenith_list_new(0, 8); } if (column_len <= 0 || column_len > 128) { xenith_raise("invalid database column name", "XEN300", "Database Error"); return xenith_list_new(0, 8); } for (int64_t i = 0; i < column_len; i++) if (!((column[i] >= 'a' && column[i] <= 'z') || (column[i] >= 'A' && column[i] <= 'Z') || (column[i] >= '0' && column[i] <= '9') || column[i] == '_')) { xenith_raise("invalid database column name", "XEN300", "Database Error"); return xenith_list_new(0, 8); } char query[512]; char column_name[130]; memcpy(column_name, column, (size_t)column_len); column_name[column_len] = 0; snprintf(query, sizeof(query), "SELECT * FROM \"%s\" ORDER BY \"%s\" %s", store->table, column_name, descending ? "DESC" : "ASC"); char **table = NULL; int rows = 0, columns = 0; char *message = NULL; int result = sqlite3_get_table(store->database, query, &table, &rows, &columns, &message); if (result != SQLITE_OK) { const char *detail = message ? message : "database query failed"; xenith_error_raise((const unsigned char *)detail, (int64_t)strlen(detail), (const unsigned char *)"XEN300", 6, (const unsigned char *)"Database Error", 14); if (message && sqlite3_free) sqlite3_free(message); if (table && sqlite3_free_table) sqlite3_free_table(table); return xenith_list_new(0, 8); } XenithList *list = xenith_list_new(rows, 8); if (xenith_error_pending()) { if (table && sqlite3_free_table) sqlite3_free_table(table); return list; } for (int row = 0; row < rows; row++) { XenithMap *map = xenith_db_map_from_row(table, columns, row); if (!map) { if (table && sqlite3_free_table) sqlite3_free_table(table); return list; } memcpy(list->data + (int64_t)row * 8, &map, 8); } if (table && sqlite3_free_table) sqlite3_free_table(table); return list; }
