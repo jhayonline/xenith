@@ -65,23 +65,7 @@ registers the language server.
 
 ## What the server does
 
-- **Diagnostics** on every keystroke, from the same lexer and parser the
-  interpreter uses, so the message in the editor is the message you get on the
-  command line.
-- **Hover** over a definition for its type or signature, and over a built-in or
-  keyword for its documentation.
-- **Go to definition**, **find references**, and **rename** across the file.
-- **Document symbols** for the outline, nested so a method's parameters and
-  locals sit under it.
-- **Completion** for keywords, types, built-ins, and everything the file
-  defines.
-
-### Known limits
-
-Symbol resolution is by name and file-local. Two variables with the same name in
-different scopes are treated as one symbol, so rename over a common name like
-`i` will rewrite all of them. Cross-file `grab` imports are not followed. Both
-are waiting on the resolver pass in the interpreter.
-
-Diagnostics are lexer and parser errors only. Type errors still surface at
-runtime until the static checker lands.
+`xenith-lsp` publishes syntax and type diagnostics as you edit. It uses the
+compiler's parser and checker, so those diagnostics follow the same rules as
+`xenith check`. Completion, hover, navigation, and rename are not implemented
+yet.

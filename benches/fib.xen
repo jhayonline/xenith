@@ -1,8 +1,13 @@
-# The spec's third success criterion: `fib(25)` in under 60ms on an idle
-# machine. Recursive on purpose -- this benchmark measures calls and frames,
-# where the counting loop measures arithmetic and jumps.
-method fib(n: int) -> int {
-    when n < 2 { release n }
-    release fib(n - 1) + fib(n - 2)
+# Native compiler benchmark: recursive calls and integer arithmetic.
+function fib(n: i32) -> i32 {
+    if n < 2 {
+        return n
+    }
+    return fib(n - 1) + fib(n - 2)
 }
-echo(fib(25))
+
+function main() -> i32 {
+    let answer: i32 = fib(25)
+    echo("fib(25) = {answer}")
+    return 0
+}
