@@ -1,0 +1,45 @@
+grab { args } from "std::env"
+grab { read, write } from "std::fs"
+grab { object as decode_object, string as parse_string, i64 as parse_i64, escape as escape_json } from "std::json"
+
+function main() -> i32 {
+    let arguments = args()
+    if (len(arguments) != 3) {
+        echo("usage: json_transformer <input.json> <output.json>")
+        return 2
+    }
+
+    try {
+        let input = read(arguments[1])
+        if (len(input[1]) != 0) {
+            panic("could not read input file")
+        }
+
+        let decoded = decode_object(input[0])
+        if (len(decoded[1]) != 0) {
+            panic("input must contain a valid JSON object")
+        }
+
+        let name = parse_string(decoded[0]["name"])
+        if (len(name[1]) != 0) {
+            panic("the name field must be a JSON string")
+        }
+
+        let score = parse_i64(decoded[0]["score"])
+        if (len(score[1]) != 0) {
+            panic("the score field must be a JSON integer")
+        }
+
+        let escaped_name = escape_json(name[0])
+        let updated_score = score[0] + 2i64
+        let output = "{{\"name\":{escaped_name},\"score\":{updated_score}}}\n"
+        let write_error = write(arguments[2], output)
+        if (len(write_error) != 0) {
+            panic("could not write output file")
+        }
+        return 0
+    } catch (error) {
+        echo(error.message)
+        return 1
+    }
+}
