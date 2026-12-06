@@ -67,6 +67,18 @@ function first<T>(items: list<T>) -> T {
 }
 ```
 
+Closures can be passed to collection operations and can capture immutable
+locals. Capturing a mutable binding is currently rejected; update mutable state
+outside the closure instead. Xenith manages captured collections and other
+managed values with reference counting. It detects closure reference cycles and
+raises a catchable error; it does not collect cycles. External resources such
+as database handles and prepared statements still need explicit `close` and
+`finalize` calls.
+
+The [`data_summary` example](../../examples/data_summary/README.md) combines a
+generic function, captured threshold, `filter`/`map`, and explicit SQLite
+resource cleanup in one compiled data program.
+
 ## Error handling
 
 Use `try` and `catch` to recover from runtime errors. The catch binding is an

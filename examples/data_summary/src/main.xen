@@ -1,0 +1,52 @@
+grab { open, execute, prepare, bind_i64, step, column_i64, reset, finalize, close } from "std::db"
+
+function first<T>(values: list<T>) -> T {
+    return values[0]
+}
+
+function identity<T>(value: T) -> T {
+    return value
+}
+
+function main() -> i32 {
+    let minimum_score: i32 = 70
+    let scores: list<i32> = [55, 82, 91, 63, 77, 68]
+    let passing: list<i32> = filter(scores, fn(score: i32) -> bool => score >= minimum_score)
+    let adjusted: list<i32> = map(passing, fn(score: i32) -> i32 => score + 1)
+    let rows: list<i32> = identity(adjusted)
+    if (len(rows) == 0) {
+        echo("no passing scores")
+        return 0
+    }
+
+    let database: i64 = open(":memory:")
+    let schema_error: string = execute(database, "CREATE TABLE scores (score INTEGER NOT NULL)")
+    if (len(schema_error) != 0) {
+        close(database)
+        panic(schema_error)
+    }
+
+    let insert: i64 = prepare(database, "INSERT INTO scores (score) VALUES (?1)")
+    for (score in rows) {
+        bind_i64(insert, 1, i64(score))
+        step(insert)
+        reset(insert)
+    }
+    finalize(insert)
+
+    let query: i64 = prepare(database, "SELECT score FROM scores ORDER BY score")
+    let mut total: i64 = 0i64
+    let mut count: i32 = 0
+    while (step(query)) {
+        total = total + column_i64(query, 0)
+        count = count + 1
+    }
+    finalize(query)
+    close(database)
+
+    let lowest: i32 = first(rows)
+    let count_value: i64 = i64(count)
+    let lowest_value: i64 = i64(lowest)
+    echo("passing: {count_value}, first adjusted score: {lowest_value}, total: {total}")
+    return 0
+}
