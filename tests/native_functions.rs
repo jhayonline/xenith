@@ -102,6 +102,71 @@ fn compiles_native_capturing_closures() {
 }
 
 #[test]
+fn compiles_closure_capturing_an_inferred_local() {
+    let source = "fn main() -> i32 { let value = 41 let get: fn() -> i32 = fn() -> i32 => value + 1 return get() }";
+    let program = parse(Path::new("main.xen"), source).unwrap();
+    let checked = check(&program).unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let object = directory.path().join("main.o");
+    let executable = directory.path().join("main");
+    emit_object(&checked, &object).unwrap();
+    link_host(&object, &executable).unwrap();
+    assert_eq!(Command::new(executable).status().unwrap().code(), Some(42));
+}
+
+#[test]
+fn compiles_closure_capturing_an_inferred_collection_result() {
+    let source = "fn main() -> i32 { let values = map([41], fn(value: i32) -> i32 => value + 1) let get: fn() -> i32 = fn() -> i32 => values[0] return get() }";
+    let program = parse(Path::new("main.xen"), source).unwrap();
+    let checked = check(&program).unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let object = directory.path().join("main.o");
+    let executable = directory.path().join("main");
+    emit_object(&checked, &object).unwrap();
+    link_host(&object, &executable).unwrap();
+    assert_eq!(Command::new(executable).status().unwrap().code(), Some(42));
+}
+
+#[test]
+fn compiles_nested_closure_capturing_outer_closure_parameter() {
+    let source = "fn make() -> fn(i32) -> fn() -> i32 { return fn(value: i32) -> fn() -> i32 => fn() -> i32 => value + 1 } fn main() -> i32 { let outer: fn(i32) -> fn() -> i32 = make() let inner: fn() -> i32 = outer(41) return inner() }";
+    let program = parse(Path::new("main.xen"), source).unwrap();
+    let checked = check(&program).unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let object = directory.path().join("main.o");
+    let executable = directory.path().join("main");
+    emit_object(&checked, &object).unwrap();
+    link_host(&object, &executable).unwrap();
+    assert_eq!(Command::new(executable).status().unwrap().code(), Some(42));
+}
+
+#[test]
+fn compiles_closure_capturing_an_interpolated_name() {
+    let source = "fn main() -> i32 { let label = \"ready\" let get: fn() -> string = fn() -> string => \"status: {label}\" echo(get()) return 42 }";
+    let program = parse(Path::new("main.xen"), source).unwrap();
+    let checked = check(&program).unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let object = directory.path().join("main.o");
+    let executable = directory.path().join("main");
+    emit_object(&checked, &object).unwrap();
+    link_host(&object, &executable).unwrap();
+    assert_eq!(Command::new(executable).status().unwrap().code(), Some(42));
+}
+
+#[test]
+fn compiles_closure_capturing_a_for_in_binding() {
+    let source = "fn main() -> i32 { for (item in [\"ready\"]) { let get: fn() -> string = fn() -> string => item echo(get()) } return 42 }";
+    let program = parse(Path::new("main.xen"), source).unwrap();
+    let checked = check(&program).unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let object = directory.path().join("main.o");
+    let executable = directory.path().join("main");
+    emit_object(&checked, &object).unwrap();
+    link_host(&object, &executable).unwrap();
+    assert_eq!(Command::new(executable).status().unwrap().code(), Some(42));
+}
+
+#[test]
 fn compiles_native_closure_captures_with_arc_cleanup() {
     let source = "fn main() -> i32 { let values: list<i32> = [41] let f: fn() -> i32 = fn() -> i32 => values[0] return f() }";
     let dir = tempfile::tempdir().unwrap();

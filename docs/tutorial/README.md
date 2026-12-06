@@ -29,7 +29,10 @@ count = count + 1
 
 Types are explicit where inference is not enough. `i32`, `i64`, `float`,
 `bool`, `string`, and `bytes` are distinct. Conversions must be written
-explicitly. Conditions require `bool`:
+explicitly. Use `i64(value)` to widen an integer or `i32(value)` to narrow it;
+narrowing checks the range and raises a catchable integer overflow if the value
+does not fit. Integer casts accept only `i32` and `i64`. Conditions require
+`bool`:
 
 ```xenith
 if count > 0 {

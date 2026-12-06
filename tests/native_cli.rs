@@ -70,9 +70,51 @@ fn native_nested_generic_calls_propagate_inferred_types() {
 }
 
 #[test]
+fn native_generic_function_can_return_a_capturing_closure() {
+    let dir = fixture_project(
+        "function make<T>(value: T) -> fn() -> T { return fn() -> T => value }\nfunction main() -> i32 { let get: fn() -> i32 = make(42) return get() }",
+    );
+    let output = xenith(&dir.path().join("app")).arg("run").output().unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(42),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
 fn native_generic_function_can_be_passed_as_a_typed_value() {
     let dir = fixture_project(
         "function apply(op: fn(i32) -> i32, value: i32) -> i32 { return op(value) }\nfunction identity<T>(value: T) -> T { return value }\nfunction main() -> i32 { return apply(identity, 42) }",
+    );
+    let output = xenith(&dir.path().join("app")).arg("run").output().unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(42),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn native_generic_function_can_be_assigned_to_a_concrete_function_type() {
+    let dir = fixture_project(
+        "function identity<T>(value: T) -> T { return value }\nfunction main() -> i32 { let apply: fn(i32) -> i32 = identity return apply(42) }",
+    );
+    let output = xenith(&dir.path().join("app")).arg("run").output().unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(42),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn generic_specializations_use_distinct_keys_for_nested_and_named_types() {
+    let dir = fixture_project(
+        "struct Foo { value: i32 }\nstruct list_Foo { value: i32 }\nfunction identity<T>(value: T) -> T { return value }\nfunction main() -> i32 { let named: list_Foo = identity(list_Foo { value: 40 }) let values: list<Foo> = identity([Foo { value: 2 }]) if (named.value == 40 && values[0].value == 2) { return 42 } return 1 }",
     );
     let output = xenith(&dir.path().join("app")).arg("run").output().unwrap();
     assert_eq!(

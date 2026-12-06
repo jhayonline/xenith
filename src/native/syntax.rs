@@ -1327,10 +1327,14 @@ impl Parser {
         if let Some(literal) = non_decimal_integer_literal(&s, span) {
             return literal;
         }
-        if matches!(s.as_str(), "string" | "i64") {
+        if matches!(s.as_str(), "i32" | "i64") && self.peek() != Some("(") {
             return Ok(Expr::Name(s));
         }
-        if let Some(n) = s.strip_suffix("i64").or_else(|| s.strip_suffix("i32")) {
+        if let Some(n) = s
+            .strip_suffix("i64")
+            .filter(|number| !number.is_empty())
+            .or_else(|| s.strip_suffix("i32").filter(|number| !number.is_empty()))
+        {
             if n.chars().enumerate().all(|(index, character)| {
                 character.is_ascii_digit() || (index == 0 && character == '-')
             }) {
@@ -1387,7 +1391,7 @@ impl Parser {
         {
             return Err(vec![Diagnostic::at("invalid numeric literal", span)]);
         }
-        if !is_identifier(&s) {
+        if !is_identifier(&s) && !(s == "i32" && self.peek() == Some("(")) {
             return Err(vec![Diagnostic::at("invalid identifier", span)]);
         }
         let mut s = s;

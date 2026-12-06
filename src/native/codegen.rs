@@ -70,7 +70,14 @@ fn emit_object_on_this_thread(program: &TypedProgram, output: &Path) -> Result<(
             .iter()
             .map(|parameter| (parameter.name.clone(), parameter.ty.clone()))
             .collect();
-        collect_closures(&f.body, &mut synthetic, &mut closure_captures, &scope);
+        collect_closures(
+            &f.body,
+            &mut synthetic,
+            &mut closure_captures,
+            &scope,
+            &program.1,
+            &program.2,
+        );
     }
     let mut all_functions = program.0.functions.clone();
     all_functions.extend(synthetic);
@@ -139,6 +146,8 @@ fn collect_closures(
     out: &mut Vec<Function>,
     captures: &mut HashMap<String, Vec<(String, Type)>>,
     scope: &HashMap<String, Type>,
+    signatures: &HashMap<String, super::check::FunctionSignature>,
+    layouts: &HashMap<String, StructLayout>,
 ) {
     let mut scope = scope.clone();
     for statement in statements {
@@ -159,12 +168,12 @@ fn collect_closures(
                 else_body,
             } => {
                 collect_closure_expr(condition, out, captures, &scope);
-                collect_closures(then_body, out, captures, &scope);
-                collect_closures(else_body, out, captures, &scope);
+                collect_closures(then_body, out, captures, &scope, signatures, layouts);
+                collect_closures(else_body, out, captures, &scope, signatures, layouts);
             }
             Stmt::While { condition, body } => {
                 collect_closure_expr(condition, out, captures, &scope);
-                collect_closures(body, out, captures, &scope);
+                collect_closures(body, out, captures, &scope, signatures, layouts);
             }
             Stmt::For {
                 init,
@@ -172,29 +181,198 @@ fn collect_closures(
                 step,
                 body,
             } => {
-                collect_closures(std::slice::from_ref(init), out, captures, &scope);
-                collect_closure_expr(condition, out, captures, &scope);
-                collect_closures(std::slice::from_ref(step), out, captures, &scope);
-                collect_closures(body, out, captures, &scope);
+                collect_closures(
+                    std::slice::from_ref(init),
+                    out,
+                    captures,
+                    &scope,
+                    signatures,
+                    layouts,
+                );
+                let mut loop_scope = scope.clone();
+                if let Stmt::Let {
+                    name, ty, value, ..
+                } = init.as_ref()
+                {
+                    if let Some(ty) = ty
+                        .clone()
+                        .or_else(|| capture_expr_type(value, &loop_scope, signatures, layouts))
+                    {
+                        loop_scope.insert(name.clone(), ty);
+                    }
+                }
+                collect_closure_expr(condition, out, captures, &loop_scope);
+                collect_closures(
+                    std::slice::from_ref(step),
+                    out,
+                    captures,
+                    &loop_scope,
+                    signatures,
+                    layouts,
+                );
+                collect_closures(body, out, captures, &loop_scope, signatures, layouts);
             }
-            Stmt::ForIn { iterable, body, .. } => {
+            Stmt::ForIn {
+                names,
+                iterable,
+                body,
+            } => {
                 collect_closure_expr(iterable, out, captures, &scope);
-                collect_closures(body, out, captures, &scope);
+                let mut loop_scope = scope.clone();
+                match (
+                    names.as_slice(),
+                    capture_expr_type(iterable, &scope, signatures, layouts),
+                ) {
+                    ([name], Some(Type::List(item))) => {
+                        loop_scope.insert(name.clone(), *item);
+                    }
+                    ([name], Some(Type::Map(key, _))) => {
+                        loop_scope.insert(name.clone(), *key);
+                    }
+                    ([key_name, value_name], Some(Type::Map(key, value))) => {
+                        loop_scope.insert(key_name.clone(), *key);
+                        loop_scope.insert(value_name.clone(), *value);
+                    }
+                    _ => {}
+                }
+                collect_closures(body, out, captures, &loop_scope, signatures, layouts);
             }
             Stmt::Panic { value, .. } => collect_closure_expr(value, out, captures, &scope),
             Stmt::TryCatch {
                 body, catch_body, ..
             } => {
-                collect_closures(body, out, captures, &scope);
-                collect_closures(catch_body, out, captures, &scope);
+                collect_closures(body, out, captures, &scope, signatures, layouts);
+                let mut catch_scope = scope.clone();
+                if let Stmt::TryCatch { binding, .. } = statement {
+                    catch_scope.insert(binding.clone(), Type::Named("Error".into()));
+                }
+                collect_closures(catch_body, out, captures, &catch_scope, signatures, layouts);
             }
             Stmt::Stop | Stmt::Skip => {}
         }
         if let Stmt::Let {
-            name, ty: Some(ty), ..
+            name, ty, value, ..
         } = statement
         {
-            scope.insert(name.clone(), ty.clone());
+            if let Some(ty) = ty
+                .clone()
+                .or_else(|| capture_expr_type(value, &scope, signatures, layouts))
+            {
+                scope.insert(name.clone(), ty);
+            }
+        }
+    }
+}
+
+fn capture_expr_type(
+    expression: &Expr,
+    scope: &HashMap<String, Type>,
+    signatures: &HashMap<String, super::check::FunctionSignature>,
+    layouts: &HashMap<String, StructLayout>,
+) -> Option<Type> {
+    match expression {
+        Expr::Int(_, ty) => Some(ty.clone()),
+        Expr::Float(_) => Some(Type::Float),
+        Expr::Bool(_) => Some(Type::Bool),
+        Expr::Null => Some(Type::Null),
+        Expr::String(_) | Expr::Interpolated(_, _) => Some(Type::String),
+        Expr::Bytes(_, _) => Some(Type::Bytes),
+        Expr::Name(name) => scope.get(name).cloned().or_else(|| {
+            signatures.get(name).map(|signature| {
+                Type::Function(
+                    signature.parameters.clone(),
+                    Box::new(signature.result.clone()),
+                )
+            })
+        }),
+        Expr::List(items, _) => Some(Type::List(Box::new(capture_expr_type(
+            items.first()?,
+            scope,
+            signatures,
+            layouts,
+        )?))),
+        Expr::Map(items, _) => Some(Type::Map(
+            Box::new(capture_expr_type(
+                &items.first()?.0,
+                scope,
+                signatures,
+                layouts,
+            )?),
+            Box::new(capture_expr_type(
+                &items.first()?.1,
+                scope,
+                signatures,
+                layouts,
+            )?),
+        )),
+        Expr::Tuple(items) => Some(Type::Tuple(
+            items
+                .iter()
+                .map(|item| capture_expr_type(item, scope, signatures, layouts))
+                .collect::<Option<Vec<_>>>()?,
+        )),
+        Expr::Closure { params, result, .. } => Some(Type::Function(
+            params
+                .iter()
+                .map(|parameter| parameter.ty.clone())
+                .collect(),
+            Box::new(result.clone()),
+        )),
+        Expr::Call {
+            name, arguments, ..
+        } => match name.as_str() {
+            "i32" => Some(Type::I32),
+            "i64" => Some(Type::I64),
+            "map" if arguments.len() == 2 => {
+                let Type::List(element) =
+                    capture_expr_type(&arguments[0], scope, signatures, layouts)?
+                else {
+                    return None;
+                };
+                let Type::Function(parameters, result) =
+                    capture_expr_type(&arguments[1], scope, signatures, layouts)?
+                else {
+                    return None;
+                };
+                (parameters == vec![*element]).then_some(Type::List(result))
+            }
+            "filter" if arguments.len() == 2 => {
+                match capture_expr_type(&arguments[0], scope, signatures, layouts)? {
+                    Type::List(element) => Some(Type::List(element)),
+                    _ => None,
+                }
+            }
+            "find" => Some(Type::I32),
+            "contains" => Some(Type::Bool),
+            _ => signatures
+                .get(name)
+                .map(|signature| signature.result.clone()),
+        },
+        Expr::StructLiteral { name, .. } => Some(Type::Named(name.clone())),
+        Expr::EnumVariant { enum_name, .. } => Some(Type::Named(enum_name.clone())),
+        Expr::Field { base, name } => {
+            let Type::Named(base_name) = capture_expr_type(base, scope, signatures, layouts)?
+            else {
+                return None;
+            };
+            layouts
+                .get(&base_name)?
+                .fields
+                .iter()
+                .find(|(field, _)| field == name)
+                .map(|(_, ty)| ty.clone())
+        }
+        Expr::Index { base, .. } => match capture_expr_type(base, scope, signatures, layouts)? {
+            Type::List(item) | Type::Map(_, item) => Some(*item),
+            Type::Bytes => Some(Type::I32),
+            _ => None,
+        },
+        Expr::Neg(value) | Expr::Binary(value, _, _, _) => {
+            capture_expr_type(value, scope, signatures, layouts)
+        }
+        Expr::Not(_) | Expr::Compare(_, _, _) | Expr::Logical(_, _, _) => Some(Type::Bool),
+        Expr::Match { arms, .. } => {
+            capture_expr_type(&arms.first()?.body, scope, signatures, layouts)
         }
     }
 }
@@ -223,6 +401,11 @@ fn collect_closure_expr(
                 .filter_map(|name| scope.get(&name).cloned().map(|ty| (name, ty)))
                 .collect();
             names.sort_by(|left, right| left.0.cmp(&right.0));
+            let mut nested_scope = scope.clone();
+            nested_scope.extend(names.iter().cloned());
+            for parameter in params {
+                nested_scope.insert(parameter.name.clone(), parameter.ty.clone());
+            }
             captures.insert(name.clone(), names);
             if !out.iter().any(|function: &Function| function.name == name) {
                 out.push(Function {
@@ -237,7 +420,7 @@ fn collect_closure_expr(
                     body: vec![Stmt::Return((**body).clone())],
                 });
             }
-            collect_closure_expr(body, out, captures, scope);
+            collect_closure_expr(body, out, captures, &nested_scope);
         }
         Expr::Call { arguments, .. } | Expr::Tuple(arguments) | Expr::List(arguments, _) => {
             for argument in arguments {
@@ -293,6 +476,13 @@ fn collect_names(expression: &Expr, names: &mut HashSet<String>) {
     match expression {
         Expr::Name(name) => {
             names.insert(name.clone());
+        }
+        Expr::Interpolated(parts, _) => {
+            for part in parts {
+                if let InterpolationPart::Name(name) = part {
+                    names.insert(name.clone());
+                }
+            }
         }
         Expr::Closure { body, .. } => collect_names(body, names),
         Expr::Call { arguments, .. } | Expr::Tuple(arguments) | Expr::List(arguments, _) => {
@@ -2539,21 +2729,6 @@ fn lower_inner(
             (vec![b.block_params(merge)[0]], Type::Bool)
         }
         Expr::Name(n) => {
-            if n == "required" {
-                return (vec![b.ins().iconst(types::I64, 1)], Type::I64);
-            }
-            if n == "optional" {
-                return (vec![b.ins().iconst(types::I64, 2)], Type::I64);
-            }
-            if n == "string" {
-                return (vec![b.ins().iconst(types::I64, 4)], Type::I64);
-            }
-            if n == "i64" {
-                return (vec![b.ins().iconst(types::I64, 8)], Type::I64);
-            }
-            if n == "email" {
-                return (vec![b.ins().iconst(types::I64, 16)], Type::I64);
-            }
             if let Some(value) = v.get(n) {
                 return value.clone();
             }
@@ -2816,6 +2991,26 @@ fn lower_inner(
                 vec![],
                 &[location],
             );
+            if name == "i32" || name == "i64" {
+                let (value, source_type) = lower(b, &arguments[0], v, ids, m, l);
+                return match (name.as_str(), source_type) {
+                    ("i32", Type::I32) => (value, Type::I32),
+                    ("i64", Type::I64) => (value, Type::I64),
+                    ("i64", Type::I32) => (vec![b.ins().sextend(types::I64, value[0])], Type::I64),
+                    ("i32", Type::I64) => {
+                        let narrowed = runtime_call(
+                            b,
+                            m,
+                            "xenith_i32_checked",
+                            vec![AbiParam::new(types::I64)],
+                            vec![AbiParam::new(types::I32)],
+                            &[value[0]],
+                        )[0];
+                        (vec![narrowed], Type::I32)
+                    }
+                    _ => unreachable!("integer conversion was type checked"),
+                };
+            }
             if name == "__xenith_map_key" {
                 let (map, _) = lower(b, &arguments[0], v, ids, m, l);
                 let index_value = lower(b, &arguments[1], v, ids, m, l).0[0];
@@ -4502,53 +4697,6 @@ fn lower_inner(
                     &[code],
                 );
                 return (vec![b.ins().iconst(types::I8, 0)], Type::Null);
-            }
-            if name == "required"
-                || name == "optional"
-                || name == "string"
-                || name == "i64"
-                || name == "email"
-                || name == "min"
-                || name == "max"
-                || name == "rules"
-            {
-                if name == "required" {
-                    return (vec![b.ins().iconst(types::I64, 1)], Type::I64);
-                }
-                if name == "optional" {
-                    return (vec![b.ins().iconst(types::I64, 2)], Type::I64);
-                }
-                if name == "string" {
-                    return (vec![b.ins().iconst(types::I64, 4)], Type::I64);
-                }
-                if name == "i64" {
-                    return (vec![b.ins().iconst(types::I64, 8)], Type::I64);
-                }
-                if name == "email" {
-                    return (vec![b.ins().iconst(types::I64, 16)], Type::I64);
-                }
-                if name == "min" || name == "max" {
-                    let value = lower(b, &arguments[0], v, ids, m, l).0[0];
-                    let value = b.ins().sextend(types::I64, value);
-                    let shifted = b.ins().ishl_imm(value, 32);
-                    return (
-                        vec![b.ins().bor_imm(
-                            shifted,
-                            if name == "min" {
-                                0x100000000i64
-                            } else {
-                                0x200000000i64
-                            },
-                        )],
-                        Type::I64,
-                    );
-                }
-                let mut result = b.ins().iconst(types::I64, 0);
-                for argument in arguments {
-                    let lowered = lower(b, argument, v, ids, m, l).0[0];
-                    result = b.ins().bor(result, lowered);
-                }
-                return (vec![result], Type::I64);
             }
             if let Some((_, Type::Function(parameters, result))) = v.get(name) {
                 let argument_stack_start =

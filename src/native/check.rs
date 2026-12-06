@@ -214,6 +214,16 @@ fn unify_generic(pattern: &Type, actual: &Type, substitutions: &mut HashMap<Stri
     }
 }
 
+fn specialization_key(types: &[Type]) -> String {
+    types
+        .iter()
+        .map(|ty| {
+            let key = type_key(ty);
+            format!("{}_{}", key.len(), key)
+        })
+        .collect::<String>()
+}
+
 fn type_key(ty: &Type) -> String {
     match ty {
         Type::I32 => "i32".into(),
@@ -223,18 +233,41 @@ fn type_key(ty: &Type) -> String {
         Type::Null => "null".into(),
         Type::String => "string".into(),
         Type::Bytes => "bytes".into(),
-        Type::Named(n) | Type::Generic(n) => n.clone(),
-        Type::List(t) => format!("list_{}", type_key(t)),
-        Type::Map(k, v) => format!("map_{}_{}", type_key(k), type_key(v)),
-        Type::Tuple(ts) => format!(
-            "tuple_{}",
-            ts.iter().map(type_key).collect::<Vec<_>>().join("_")
-        ),
-        Type::Function(ps, r) => format!(
-            "fn_{}_{}",
-            ps.iter().map(type_key).collect::<Vec<_>>().join("_"),
-            type_key(r)
-        ),
+        Type::Named(n) | Type::Generic(n) => format!("n{}_{n}", n.len()),
+        Type::List(t) => {
+            let key = type_key(t);
+            format!("l{}_{}", key.len(), key)
+        }
+        Type::Map(k, v) => {
+            let key = type_key(k);
+            let value = type_key(v);
+            format!("m{}_{}_{}_{}", key.len(), key, value.len(), value)
+        }
+        Type::Tuple(ts) => {
+            let items = ts.iter().map(type_key).collect::<Vec<_>>();
+            format!(
+                "t{}_{}",
+                items.len(),
+                items
+                    .iter()
+                    .map(|key| format!("{}_{}", key.len(), key))
+                    .collect::<String>()
+            )
+        }
+        Type::Function(ps, r) => {
+            let params = ps.iter().map(type_key).collect::<Vec<_>>();
+            let result = type_key(r);
+            format!(
+                "f{}_{}r{}_{}",
+                params.len(),
+                params
+                    .iter()
+                    .map(|key| format!("{}_{}", key.len(), key))
+                    .collect::<String>(),
+                result.len(),
+                result
+            )
+        }
     }
 }
 
@@ -406,7 +439,7 @@ fn specialize_call(
         });
         return name.into();
     }
-    let concrete_key = concrete.iter().map(type_key).collect::<Vec<_>>().join("_");
+    let concrete_key = specialization_key(&concrete);
     let key = (name.into(), concrete_key.clone());
     if let Some(existing) = cache.get(&key) {
         return existing.clone();
@@ -479,12 +512,21 @@ fn specialize_function_value(
         });
         return None;
     }
-    let concrete: Vec<_> = template
+    let concrete = template
         .type_params
         .iter()
         .map(|n| substitutions.get(n).cloned())
-        .collect::<Option<Vec<_>>>()?;
-    let key_text = concrete.iter().map(type_key).collect::<Vec<_>>().join("_");
+        .collect::<Option<Vec<_>>>();
+    let Some(concrete) = concrete else {
+        errors.push(Diagnostic {
+            message: format!(
+                "cannot infer all type parameters for `{name}` from its function type"
+            ),
+            span: None,
+        });
+        return None;
+    };
+    let key_text = specialization_key(&concrete);
     let key = (name.to_owned(), key_text.clone());
     if let Some(existing) = cache.get(&key) {
         return Some(existing.clone());
@@ -638,8 +680,29 @@ fn specialize_statements(
                 ty,
                 value,
             } => {
-                let value =
-                    specialize_expr(value, env, generic, signatures, cache, generated, errors);
+                let value = if let (Expr::Name(generic_name), Some(expected)) = (value, ty) {
+                    if generic.contains_key(generic_name) {
+                        specialize_function_value(
+                            generic_name,
+                            expected,
+                            generic,
+                            signatures,
+                            cache,
+                            generated,
+                            errors,
+                        )
+                        .map(Expr::Name)
+                        .unwrap_or_else(|| {
+                            specialize_expr(
+                                value, env, generic, signatures, cache, generated, errors,
+                            )
+                        })
+                    } else {
+                        specialize_expr(value, env, generic, signatures, cache, generated, errors)
+                    }
+                } else {
+                    specialize_expr(value, env, generic, signatures, cache, generated, errors)
+                };
                 let inferred = ty
                     .clone()
                     .or_else(|| infer_generic_expr(&value, env, signatures));
@@ -653,10 +716,37 @@ fn specialize_statements(
                     value,
                 }
             }
-            Stmt::Assign { name, value } => Stmt::Assign {
-                name: name.clone(),
-                value: specialize_expr(value, env, generic, signatures, cache, generated, errors),
-            },
+            Stmt::Assign { name, value } => {
+                let value = if let (Expr::Name(generic_name), Some(expected)) =
+                    (value, env.get(name))
+                {
+                    if generic.contains_key(generic_name) {
+                        specialize_function_value(
+                            generic_name,
+                            expected,
+                            generic,
+                            signatures,
+                            cache,
+                            generated,
+                            errors,
+                        )
+                        .map(Expr::Name)
+                        .unwrap_or_else(|| {
+                            specialize_expr(
+                                value, env, generic, signatures, cache, generated, errors,
+                            )
+                        })
+                    } else {
+                        specialize_expr(value, env, generic, signatures, cache, generated, errors)
+                    }
+                } else {
+                    specialize_expr(value, env, generic, signatures, cache, generated, errors)
+                };
+                Stmt::Assign {
+                    name: name.clone(),
+                    value,
+                }
+            }
             Stmt::IndexAssign { base, index, value } => Stmt::IndexAssign {
                 base: specialize_expr(base, env, generic, signatures, cache, generated, errors),
                 index: specialize_expr(index, env, generic, signatures, cache, generated, errors),
@@ -2566,10 +2656,24 @@ fn expr(
                 }
                 return Some((**result).clone());
             }
-            if matches!(
-                name.as_str(),
-                "map" | "filter" | "find" | "contains" | "validate"
-            ) {
+            if name == "i32" || name == "i64" {
+                if arguments.len() != 1 {
+                    errors.push(Diagnostic {
+                        message: format!("{name} conversion expects one integer argument"),
+                        span: None,
+                    });
+                    return Some(if name == "i32" { Type::I32 } else { Type::I64 });
+                }
+                let argument_type = expr(&arguments[0], names, signatures, layouts, errors);
+                if !matches!(argument_type, Some(Type::I32 | Type::I64)) {
+                    errors.push(Diagnostic {
+                        message: format!("{name} conversion expects i32 or i64"),
+                        span: None,
+                    });
+                }
+                return Some(if name == "i32" { Type::I32 } else { Type::I64 });
+            }
+            if matches!(name.as_str(), "map" | "filter" | "find" | "contains") {
                 if let Some(signature) = signatures.get(name) {
                     if arguments.len() != signature.parameters.len() {
                         errors.push(Diagnostic {
@@ -2626,61 +2730,6 @@ fn expr(
                     });
                 }
                 return Some(Type::I32);
-            }
-            if matches!(
-                name.as_str(),
-                "required" | "optional" | "string" | "i64" | "email"
-            ) {
-                if !arguments.is_empty() {
-                    errors.push(Diagnostic {
-                        message: format!("rule `{name}` takes no arguments"),
-                        span: None,
-                    });
-                }
-                return Some(Type::I64);
-            }
-            if name == "min" || name == "max" {
-                if arguments.len() != 1
-                    || expr(&arguments[0], names, signatures, layouts, errors) != Some(Type::I32)
-                        && expr(&arguments[0], names, signatures, layouts, errors)
-                            != Some(Type::I64)
-                {
-                    errors.push(Diagnostic {
-                        message: format!("rule `{name}` expects one integer"),
-                        span: None,
-                    });
-                }
-                return Some(Type::I64);
-            }
-            if name == "rules" {
-                for argument in arguments {
-                    expr(argument, names, signatures, layouts, errors);
-                }
-                return Some(Type::I64);
-            }
-            if name == "validate" {
-                if arguments.len() != 2 {
-                    errors.push(Diagnostic {
-                        message: "validate expects input and schema".into(),
-                        span: None,
-                    });
-                    return Some(Type::Map(Box::new(Type::String), Box::new(Type::String)));
-                }
-                let input = expr(&arguments[0], names, signatures, layouts, errors);
-                let schema = expr(&arguments[1], names, signatures, layouts, errors);
-                if input != Some(Type::Map(Box::new(Type::String), Box::new(Type::String))) {
-                    errors.push(Diagnostic {
-                        message: "validate input must be map<string, string>".into(),
-                        span: None,
-                    });
-                }
-                if schema != Some(Type::Map(Box::new(Type::String), Box::new(Type::I64))) {
-                    errors.push(Diagnostic {
-                        message: "validate schema must map field names to rules".into(),
-                        span: None,
-                    });
-                }
-                return Some(Type::Map(Box::new(Type::String), Box::new(Type::String)));
             }
             if name == "map" {
                 if arguments.len() != 2 {

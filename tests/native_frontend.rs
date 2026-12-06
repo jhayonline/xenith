@@ -243,6 +243,37 @@ fn native_program_preserves_i64_arithmetic_type_through_if() {
 }
 
 #[test]
+fn native_program_converts_integer_widths_explicitly() {
+    let artifact = build_source(
+        "fn main() -> i32 { let small: i32 = 40 let wide: i64 = i64(small) let back: i32 = i32(wide + 2i64) return back }",
+    );
+    assert_eq!(
+        Command::new(artifact.executable).status().unwrap().code(),
+        Some(42)
+    );
+}
+
+#[test]
+fn integer_casts_reject_non_integer_and_wrong_arity() {
+    assert_error(
+        "fn main() -> i32 { return i32(true) }",
+        "expects i32 or i64",
+    );
+    assert_error(
+        "fn main() -> i32 { return i64(1, 2) }",
+        "expects one integer argument",
+    );
+}
+
+#[test]
+fn generic_function_values_require_every_type_parameter_to_be_inferred() {
+    assert_error(
+        "fn unused<T>(value: i32) -> i32 { return value } fn main() -> i32 { let f: fn(i32) -> i32 = unused return f(42) }",
+        "cannot infer all type parameters",
+    );
+}
+
+#[test]
 fn parses_struct_literal_and_field_access() {
     let program = parse(
         Path::new("main.xen"),
