@@ -715,6 +715,17 @@ fn emit(
 type Values = HashMap<String, (Vec<Value>, Type)>;
 
 #[derive(Clone)]
+struct InFlightArgument {
+    lanes: Vec<Value>,
+    ty: Type,
+    owned_temporary: bool,
+}
+
+thread_local! {
+    static IN_FLIGHT_ARGUMENTS: std::cell::RefCell<Vec<InFlightArgument>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[derive(Clone)]
 struct LoopTarget {
     continue_to: Block,
     exit: Block,
@@ -907,8 +918,9 @@ fn retain_call_argument(
     lowered: &[Value],
     ty: &Type,
     m: &mut ObjectModule,
+    layouts: &HashMap<String, StructLayout>,
 ) {
-    if let Some(lane) = managed_lane(ty) {
+    for lane in managed_lanes(ty, layouts) {
         let _ = runtime_call(
             b,
             m,
@@ -1201,6 +1213,13 @@ fn emit_error_check(
     b.seal_block(raised);
     if let Some((lanes, ty)) = in_flight {
         emit_release_one_with_layouts(b, lanes, ty, m, layouts);
+    }
+    let in_flight_arguments = IN_FLIGHT_ARGUMENTS.with(|arguments| arguments.borrow().clone());
+    for argument in in_flight_arguments.iter().rev() {
+        emit_release_one_with_layouts(b, &argument.lanes, &argument.ty, m, layouts);
+        if argument.owned_temporary {
+            emit_release_one_with_layouts(b, &argument.lanes, &argument.ty, m, layouts);
+        }
     }
     if let Some((catch, names, keep)) = target {
         emit_release_extras_with_layouts(b, values, &keep, m, layouts);
@@ -2068,6 +2087,34 @@ fn lower_if(
     LowerFlow::FallsThrough
 }
 fn lower(
+    b: &mut FunctionBuilder,
+    expression: &Expr,
+    values: &HashMap<String, (Vec<Value>, Type)>,
+    ids: &HashMap<String, (FuncId, Type)>,
+    m: &mut ObjectModule,
+    layouts: &HashMap<String, StructLayout>,
+) -> (Vec<Value>, Type) {
+    let lowered = lower_inner(b, expression, values, ids, m, layouts);
+    let may_raise = match expression {
+        Expr::Call { .. }
+        | Expr::Index { .. }
+        | Expr::Interpolated(_, _)
+        | Expr::Bytes(_, _)
+        | Expr::List(_, _)
+        | Expr::Map(_, _)
+        | Expr::Closure { .. } => true,
+        Expr::Binary(_, _, _, _) | Expr::Neg(_) => {
+            matches!(&lowered.1, Type::I32 | Type::I64)
+        }
+        _ => false,
+    };
+    if may_raise {
+        emit_error_check(b, values, Some((&lowered.0, &lowered.1)), m, layouts);
+    }
+    lowered
+}
+
+fn lower_inner(
     b: &mut FunctionBuilder,
     x: &Expr,
     v: &HashMap<String, (Vec<Value>, Type)>,
@@ -5120,20 +5167,33 @@ fn lower(
                 return (vec![result], Type::I64);
             }
             if let Some((_, Type::Function(parameters, result))) = v.get(name) {
+                let argument_stack_start =
+                    IN_FLIGHT_ARGUMENTS.with(|arguments| arguments.borrow().len());
                 let mut args = Vec::new();
                 args.push(v[name].0[1]);
-                retain_call_argument(
-                    b,
-                    &v[name].0,
-                    &Type::Function(parameters.clone(), result.clone()),
-                    m,
-                );
+                let closure_type = Type::Function(parameters.clone(), result.clone());
+                retain_call_argument(b, &v[name].0, &closure_type, m, l);
+                IN_FLIGHT_ARGUMENTS.with(|arguments| {
+                    arguments.borrow_mut().push(InFlightArgument {
+                        lanes: v[name].0.clone(),
+                        ty: closure_type.clone(),
+                        owned_temporary: false,
+                    })
+                });
                 let mut temporary_arguments = Vec::new();
                 for argument in arguments {
                     let lowered = lower(b, argument, v, ids, m, l);
                     let ty = lowered.1.clone();
-                    retain_call_argument(b, &lowered.0, &ty, m);
-                    if !matches!(argument, Expr::Name(_)) {
+                    retain_call_argument(b, &lowered.0, &ty, m, l);
+                    let owned_temporary = projection_is_owned(argument);
+                    IN_FLIGHT_ARGUMENTS.with(|arguments| {
+                        arguments.borrow_mut().push(InFlightArgument {
+                            lanes: lowered.0.clone(),
+                            ty: ty.clone(),
+                            owned_temporary,
+                        })
+                    });
+                    if owned_temporary {
                         temporary_arguments.push((lowered.0.clone(), ty));
                     }
                     args.extend(lowered.0);
@@ -5172,10 +5232,12 @@ fn lower(
                 }
                 let sig_ref = b.func.dfg.signatures.push(signature);
                 let call = b.ins().call_indirect(sig_ref, v[name].0[0], &args);
-                emit_error_check(b, v, None, m, l);
                 for (lowered, ty) in temporary_arguments {
-                    release_managed(b, &lowered, &ty, m);
+                    release_managed_with_layouts(b, &lowered, &ty, m, l);
                 }
+                emit_release_one_with_layouts(b, &v[name].0, &closure_type, m, l);
+                IN_FLIGHT_ARGUMENTS
+                    .with(|arguments| arguments.borrow_mut().truncate(argument_stack_start));
                 let values = if let Some(return_buffer) = return_buffer {
                     return_layout(result, l)
                         .1
@@ -5972,20 +6034,37 @@ fn lower(
             } else {
                 (name.as_str(), None)
             };
+            let argument_stack_start =
+                IN_FLIGHT_ARGUMENTS.with(|arguments| arguments.borrow().len());
             let mut a = vec![];
             let mut temporary_arguments = Vec::new();
             if let Some(receiver) = receiver {
                 let expression = Expr::Name(receiver.into());
                 let lowered = lower(b, &expression, v, ids, m, l);
                 let ty = infer_lowered_type(&expression, v, ids, l);
-                retain_call_argument(b, &lowered.0, &ty, m);
+                retain_call_argument(b, &lowered.0, &ty, m, l);
+                IN_FLIGHT_ARGUMENTS.with(|arguments| {
+                    arguments.borrow_mut().push(InFlightArgument {
+                        lanes: lowered.0.clone(),
+                        ty: ty.clone(),
+                        owned_temporary: false,
+                    })
+                });
                 a.extend(lowered.0);
             }
             for x in arguments {
                 let lowered = lower(b, x, v, ids, m, l);
                 let ty = lowered.1.clone();
-                retain_call_argument(b, &lowered.0, &ty, m);
-                if !matches!(x, Expr::Name(_)) {
+                retain_call_argument(b, &lowered.0, &ty, m, l);
+                let owned_temporary = projection_is_owned(x);
+                IN_FLIGHT_ARGUMENTS.with(|arguments| {
+                    arguments.borrow_mut().push(InFlightArgument {
+                        lanes: lowered.0.clone(),
+                        ty: ty.clone(),
+                        owned_temporary,
+                    })
+                });
+                if owned_temporary {
                     temporary_arguments.push((lowered.0.clone(), ty));
                 }
                 a.extend(lowered.0)
@@ -6012,7 +6091,6 @@ fn lower(
             };
             let callee = m.declare_func_in_func(ids[callee_name].0, b.func);
             let call = b.ins().call(callee, &a);
-            emit_error_check(b, v, None, m, l);
             let values = if let Some(return_buffer) = return_buffer {
                 return_layout(result_type, l)
                     .1
@@ -6023,8 +6101,10 @@ fn lower(
                 b.inst_results(call).to_vec()
             };
             for (lowered, ty) in temporary_arguments {
-                release_managed(b, &lowered, &ty, m);
+                release_managed_with_layouts(b, &lowered, &ty, m, l);
             }
+            IN_FLIGHT_ARGUMENTS
+                .with(|arguments| arguments.borrow_mut().truncate(argument_stack_start));
             (values, result_type.clone())
         }
         Expr::Compare(a, operator, c) => {

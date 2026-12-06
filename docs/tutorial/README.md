@@ -60,6 +60,26 @@ function first<T>(items: list<T>) -> T {
 }
 ```
 
+## Error handling
+
+Use `try` and `catch` to recover from runtime errors. The catch binding is an
+`Error` value with `message`, `code`, `name`, `hint`, `function`, `file`,
+`offset`, `line`, and `column` fields. `panic(message)` raises a catchable
+`XEN300` error. An error that reaches `main` uncaught is printed with its
+location and hint, then exits with a failure status.
+
+```xenith
+function main() -> i32 {
+    let divisor: i32 = 0
+    try {
+        return 12 / divisor
+    } catch (err) {
+        echo("{err.code}: {err.message}")
+        return 1
+    }
+}
+```
+
 ## Projects and modules
 
 `xenith new name` creates a project with `src/main.xen`. `grab` imports
