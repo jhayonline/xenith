@@ -3994,6 +3994,155 @@ fn lower_inner(
                     Type::Tuple(vec![Type::String, Type::String]),
                 );
             }
+            if name == "json_kind" {
+                let value = lower(b, &arguments[0], v, ids, m, l).0;
+                let output = b.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    8,
+                    3,
+                ));
+                let output_len = b.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    8,
+                    3,
+                ));
+                let error = b.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    8,
+                    3,
+                ));
+                let error_len = b.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    8,
+                    3,
+                ));
+                let args = [
+                    value[0],
+                    value[1],
+                    b.ins().stack_addr(types::I64, output, 0),
+                    b.ins().stack_addr(types::I64, output_len, 0),
+                    b.ins().stack_addr(types::I64, error, 0),
+                    b.ins().stack_addr(types::I64, error_len, 0),
+                ];
+                let _ = runtime_call(
+                    b,
+                    m,
+                    "xenith_json_kind",
+                    vec![AbiParam::new(types::I64); 6],
+                    vec![],
+                    &args,
+                );
+                return (
+                    vec![
+                        b.ins().load(types::I64, MemFlags::new(), args[2], 0),
+                        b.ins().load(types::I64, MemFlags::new(), args[3], 0),
+                        b.ins().load(types::I64, MemFlags::new(), args[4], 0),
+                        b.ins().load(types::I64, MemFlags::new(), args[5], 0),
+                    ],
+                    Type::Tuple(vec![Type::String, Type::String]),
+                );
+            }
+            if name == "json_get" {
+                let value = lower(b, &arguments[0], v, ids, m, l).0;
+                let key = lower(b, &arguments[1], v, ids, m, l).0;
+                let output = b.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    8,
+                    3,
+                ));
+                let output_len = b.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    8,
+                    3,
+                ));
+                let error = b.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    8,
+                    3,
+                ));
+                let error_len = b.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    8,
+                    3,
+                ));
+                let args = [
+                    value[0],
+                    value[1],
+                    key[0],
+                    key[1],
+                    b.ins().stack_addr(types::I64, output, 0),
+                    b.ins().stack_addr(types::I64, output_len, 0),
+                    b.ins().stack_addr(types::I64, error, 0),
+                    b.ins().stack_addr(types::I64, error_len, 0),
+                ];
+                let _ = runtime_call(
+                    b,
+                    m,
+                    "xenith_json_get",
+                    vec![AbiParam::new(types::I64); 8],
+                    vec![],
+                    &args,
+                );
+                return (
+                    vec![
+                        b.ins().load(types::I64, MemFlags::new(), args[4], 0),
+                        b.ins().load(types::I64, MemFlags::new(), args[5], 0),
+                        b.ins().load(types::I64, MemFlags::new(), args[6], 0),
+                        b.ins().load(types::I64, MemFlags::new(), args[7], 0),
+                    ],
+                    Type::Tuple(vec![Type::String, Type::String]),
+                );
+            }
+            if name == "json_at" {
+                let value = lower(b, &arguments[0], v, ids, m, l).0;
+                let index = lower(b, &arguments[1], v, ids, m, l).0[0];
+                let output = b.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    8,
+                    3,
+                ));
+                let output_len = b.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    8,
+                    3,
+                ));
+                let error = b.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    8,
+                    3,
+                ));
+                let error_len = b.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    8,
+                    3,
+                ));
+                let args = [
+                    value[0],
+                    value[1],
+                    index,
+                    b.ins().stack_addr(types::I64, output, 0),
+                    b.ins().stack_addr(types::I64, output_len, 0),
+                    b.ins().stack_addr(types::I64, error, 0),
+                    b.ins().stack_addr(types::I64, error_len, 0),
+                ];
+                let _ = runtime_call(
+                    b,
+                    m,
+                    "xenith_json_at",
+                    vec![AbiParam::new(types::I64); 7],
+                    vec![],
+                    &args,
+                );
+                return (
+                    vec![
+                        b.ins().load(types::I64, MemFlags::new(), args[3], 0),
+                        b.ins().load(types::I64, MemFlags::new(), args[4], 0),
+                        b.ins().load(types::I64, MemFlags::new(), args[5], 0),
+                        b.ins().load(types::I64, MemFlags::new(), args[6], 0),
+                    ],
+                    Type::Tuple(vec![Type::String, Type::String]),
+                );
+            }
             if name == "json_object" {
                 let body = lower(b, &arguments[0], v, ids, m, l).0;
                 let map = b.create_sized_stack_slot(StackSlotData::new(

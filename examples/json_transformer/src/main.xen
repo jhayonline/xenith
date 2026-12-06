@@ -1,6 +1,6 @@
 grab { args } from "std::env"
 grab { read, write } from "std::fs"
-grab { object as decode_object, string as parse_string, i64 as parse_i64, escape as escape_json, format as format_json } from "std::json"
+grab { Value, parse as parse_json, get as get_field, kind as kind_of, as_string, as_i64, escape as escape_json, stringify as stringify_json } from "std::json"
 
 function main() -> i32 {
     let arguments = args()
@@ -15,17 +15,30 @@ function main() -> i32 {
             panic("could not read input file")
         }
 
-        let decoded = decode_object(input[0])
+        let decoded = parse_json(input[0])
         if (len(decoded[1]) != 0) {
-            panic("input must contain a valid JSON object")
+            panic("input must contain valid JSON")
         }
 
-        let name = parse_string(decoded[0]["name"])
+        let root_kind = kind_of(decoded[0])
+        if (root_kind[0] != "object" || len(root_kind[1]) != 0) {
+            panic("input must be a JSON object")
+        }
+
+        let name_value = get_field(decoded[0], "name")
+        if (len(name_value[1]) != 0) {
+            panic("the name field is missing")
+        }
+        let name = as_string(name_value[0])
         if (len(name[1]) != 0) {
             panic("the name field must be a JSON string")
         }
 
-        let score = parse_i64(decoded[0]["score"])
+        let score_value = get_field(decoded[0], "score")
+        if (len(score_value[1]) != 0) {
+            panic("the score field is missing")
+        }
+        let score = as_i64(score_value[0])
         if (len(score[1]) != 0) {
             panic("the score field must be a JSON integer")
         }
@@ -33,7 +46,11 @@ function main() -> i32 {
         let escaped_name = escape_json(name[0])
         let updated_score = score[0] + 2i64
         let output = "{{\"name\":{escaped_name},\"score\":{updated_score}}}"
-        let formatted = format_json(output)
+        let output_value = parse_json(output)
+        if (len(output_value[1]) != 0) {
+            panic("could not build output JSON")
+        }
+        let formatted = stringify_json(output_value[0])
         if (len(formatted[1]) != 0) {
             panic("could not format output JSON")
         }

@@ -5,6 +5,8 @@ A small Xenith command line program that reads a JSON object, escapes its
 result to the terminal and a new file.
 It exercises process arguments, file I/O, JSON decoding, escaping and pretty
 formatting, collections, and catchable runtime errors.
+The program uses `std::json.Value` to parse the object, access its fields,
+convert scalar values, and serialize the result.
 
 From this directory, build and run it with Xenith installed:
 

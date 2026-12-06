@@ -1649,6 +1649,21 @@ fn signatures(
         ("json_validate", vec![Type::String], Type::String),
         ("json_escape", vec![Type::String], Type::String),
         (
+            "json_kind",
+            vec![Type::String],
+            Type::Tuple(vec![Type::String, Type::String]),
+        ),
+        (
+            "json_get",
+            vec![Type::String, Type::String],
+            Type::Tuple(vec![Type::String, Type::String]),
+        ),
+        (
+            "json_at",
+            vec![Type::String, Type::I64],
+            Type::Tuple(vec![Type::String, Type::String]),
+        ),
+        (
             "json_format",
             vec![Type::String],
             Type::Tuple(vec![Type::String, Type::String]),

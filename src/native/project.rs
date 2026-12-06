@@ -304,7 +304,16 @@ fn standard_native_source(name: &str) -> Option<&'static str> {
              export function close(handle: i64) -> null { return db_close(handle) }",
         ),
         "json" => Some(
-            "export function validate(value: string) -> string { return json_validate(value) }\n\
+            "export struct Value { raw: string }\n\
+             export function parse(value: string) -> tuple<Value, string> { let error: string = json_validate(value); return (Value { raw: value }, error) }\n\
+             export function get(value: Value, key: string) -> tuple<Value, string> { let result: tuple<string, string> = json_get(value.raw, key); return (Value { raw: result[0] }, result[1]) }\n\
+             export function at(value: Value, index: i64) -> tuple<Value, string> { let result: tuple<string, string> = json_at(value.raw, index); return (Value { raw: result[0] }, result[1]) }\n\
+             export function kind(value: Value) -> tuple<string, string> { return json_kind(value.raw) }\n\
+             export function as_string(value: Value) -> tuple<string, string> { return json_string(value.raw) }\n\
+             export function as_i64(value: Value) -> tuple<i64, string> { return json_i64(value.raw) }\n\
+             export function as_boolean(value: Value) -> tuple<bool, string> { return json_bool(value.raw) }\n\
+             export function stringify(value: Value) -> tuple<string, string> { return json_format(value.raw) }\n\
+             export function validate(value: string) -> string { return json_validate(value) }\n\
              export function escape(value: string) -> string { return json_escape(value) }\n\
              export function format(value: string) -> tuple<string, string> { return json_format(value) }\n\
              export function object(value: string) -> tuple<map<string, string>, string> { return json_object(value) }\n\
