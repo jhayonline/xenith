@@ -4088,6 +4088,7 @@ fn lower_inner(
                 || name == "json_keys"
                 || name == "json_array_append"
                 || name == "json_array_set"
+                || name == "json_array_remove"
             {
                 let value = lower(b, &arguments[0], v, ids, m, l).0;
                 let output = b.create_sized_stack_slot(StackSlotData::new(
@@ -4121,6 +4122,9 @@ fn lower_inner(
                     let index = lower(b, &arguments[1], v, ids, m, l).0[0];
                     let child = lower(b, &arguments[2], v, ids, m, l).0;
                     args.extend([index, child[0], child[1]]);
+                } else if name == "json_array_remove" {
+                    let index = lower(b, &arguments[1], v, ids, m, l).0[0];
+                    args.push(index);
                 }
                 args.extend([
                     b.ins().stack_addr(types::I64, output, 0),
@@ -4132,6 +4136,7 @@ fn lower_inner(
                     "json_object_remove" => "xenith_json_object_remove",
                     "json_keys" => "xenith_json_keys",
                     "json_array_append" => "xenith_json_array_append",
+                    "json_array_remove" => "xenith_json_array_remove",
                     _ => "xenith_json_array_set",
                 };
                 let _ = runtime_call(

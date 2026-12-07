@@ -348,6 +348,7 @@ fn standard_native_source(name: &str) -> Option<&'static str> {
              export function remove(value: Value, key: string) -> tuple<Value, string> { let result: tuple<string, string> = json_object_remove(value.raw, key); return (Value { raw: result[0] }, result[1]) }\n\
              export function append(value: Value, child: Value) -> tuple<Value, string> { let result: tuple<string, string> = json_array_append(value.raw, child.raw); return (Value { raw: result[0] }, result[1]) }\n\
              export function set_at(value: Value, index: i64, child: Value) -> tuple<Value, string> { let result: tuple<string, string> = json_array_set(value.raw, index, child.raw); return (Value { raw: result[0] }, result[1]) }\n\
+             export function remove_at(value: Value, index: i64) -> tuple<Value, string> { let result: tuple<string, string> = json_array_remove(value.raw, index); return (Value { raw: result[0] }, result[1]) }\n\
              export function length(value: Value) -> tuple<i64, string> { return json_size(value.raw) }\n\
              export function keys(value: Value) -> tuple<Value, string> { let result: tuple<string, string> = json_keys(value.raw); return (Value { raw: result[0] }, result[1]) }\n\
              export function kind(value: Value) -> tuple<string, string> { return json_kind(value.raw) }\n\

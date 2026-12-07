@@ -47,7 +47,7 @@ shapes as documented.
   an error. `parse` returns an immutable `Value` view over a JSON value;
   `get` and `at` traverse object fields and array elements recursively. Create
   objects and arrays with `create_object` and `create_array`; update them with
-  `set`, `remove`, `append`, and `set_at`. `length` counts object fields or
+  `set`, object `remove`, `append`, `set_at`, and array `remove_at`. `length` counts object fields or
   array elements, and `keys` returns an array `Value` that can be traversed
   with `at`. Create scalar values with `string_value`, `integer`,
   `float_value`, `boolean_value`, and `null_value`. Use `kind`, `is_null`,
@@ -55,10 +55,10 @@ shapes as documented.
   values. `stringify` produces formatted JSON.
   Access, mutation, and conversion helpers return `(value, error)` tuples.
   These operations return new immutable values, leaving the original intact.
-  The current parser and formatter accept up to 512 nested containers to keep
-  recursive parsing bounded. `Value` remains an immutable source-text view, so
-  repeated traversal reparses portions of that text; a stored tree is a future
-  optimization rather than part of the current representation.
+  Parsing and traversal validate nested containers iteratively, without a fixed
+  nesting-depth limit. `Value` remains an immutable source-text view, so each
+  traversal scans the source text; this keeps the representation simple and
+  avoids allocating a second tree for small CLI and data programs.
 - **`std::db`** works with SQLite connections, SQL execution, transactions,
   table queries, and typed row helpers. `prepare` creates a reusable SQLite
   statement; bind values by 1-based parameter index with `bind_i64`,

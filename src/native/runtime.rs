@@ -425,12 +425,127 @@ static void xenith_tcp_storage_text(const struct sockaddr_storage *endpoint, uns
 void xenith_tcp_local(int64_t connection, unsigned char **out, int64_t *out_len) { *out = xenith_empty_text; *out_len = 0; struct sockaddr_storage endpoint; socklen_t size = sizeof(endpoint); if (connection < 0 || getsockname((int)connection, (struct sockaddr *)&endpoint, &size) < 0) { xenith_raise("unable to read local TCP address", "XEN300", "TCP Error"); return; } xenith_tcp_storage_text(&endpoint, out, out_len); }
 void xenith_tcp_peer(int64_t connection, unsigned char **out, int64_t *out_len) { *out = xenith_empty_text; *out_len = 0; struct sockaddr_storage endpoint; socklen_t size = sizeof(endpoint); if (connection < 0 || getpeername((int)connection, (struct sockaddr *)&endpoint, &size) < 0) { xenith_raise("unable to read peer TCP address", "XEN300", "TCP Error"); return; } xenith_tcp_storage_text(&endpoint, out, out_len); }
 static void xenith_json_ws(const unsigned char *text, int64_t length, int64_t *cursor) { while (*cursor < length && (text[*cursor] == ' ' || text[*cursor] == '\t' || text[*cursor] == '\r' || text[*cursor] == '\n')) (*cursor)++; }
-#define XENITH_JSON_MAX_DEPTH 512
-static int xenith_json_value(const unsigned char *text, int64_t length, int64_t *cursor, int depth) { if (depth > XENITH_JSON_MAX_DEPTH) return 0; xenith_json_ws(text, length, cursor); if (*cursor >= length) return 0; unsigned char c = text[*cursor]; if (c == '"') { (*cursor)++; while (*cursor < length) { c = text[(*cursor)++]; if (c == '"') return 1; if (c == '\\') { if (*cursor >= length) return 0; c = text[(*cursor)++]; if (c == 'u') { for (int i = 0; i < 4; i++) if (*cursor >= length || !((text[*cursor] >= '0' && text[*cursor] <= '9') || (text[*cursor] >= 'a' && text[*cursor] <= 'f') || (text[*cursor] >= 'A' && text[*cursor] <= 'F'))) return 0; else (*cursor)++; } else if (!(c == '"' || c == '\\' || c == '/' || c == 'b' || c == 'f' || c == 'n' || c == 'r' || c == 't')) return 0; } else if (c < 0x20) return 0; } return 0; } if (c == '{') { (*cursor)++; xenith_json_ws(text, length, cursor); if (*cursor < length && text[*cursor] == '}') { (*cursor)++; return 1; } for (;;) { xenith_json_ws(text, length, cursor); if (*cursor >= length || text[*cursor] != '"' || !xenith_json_value(text, length, cursor, depth + 1)) return 0; xenith_json_ws(text, length, cursor); if (*cursor >= length || text[(*cursor)++] != ':') return 0; if (!xenith_json_value(text, length, cursor, depth + 1)) return 0; xenith_json_ws(text, length, cursor); if (*cursor >= length) return 0; c = text[(*cursor)++]; if (c == '}') return 1; if (c != ',') return 0; } } if (c == '[') { (*cursor)++; xenith_json_ws(text, length, cursor); if (*cursor < length && text[*cursor] == ']') { (*cursor)++; return 1; } for (;;) { if (!xenith_json_value(text, length, cursor, depth + 1)) return 0; xenith_json_ws(text, length, cursor); if (*cursor >= length) return 0; c = text[(*cursor)++]; if (c == ']') return 1; if (c != ',') return 0; } } if ((c == 't' && *cursor + 4 <= length && !memcmp(text + *cursor, "true", 4)) || (c == 'f' && *cursor + 5 <= length && !memcmp(text + *cursor, "false", 5)) || (c == 'n' && *cursor + 4 <= length && !memcmp(text + *cursor, "null", 4))) { *cursor += c == 'f' ? 5 : 4; return 1; } if (c == '-' || (c >= '0' && c <= '9')) { int64_t start = *cursor; if (text[*cursor] == '-') (*cursor)++; if (*cursor >= length) return 0; if (text[*cursor] == '0') (*cursor)++; else { if (text[*cursor] < '1' || text[*cursor] > '9') return 0; while (*cursor < length && text[*cursor] >= '0' && text[*cursor] <= '9') (*cursor)++; } if (*cursor < length && text[*cursor] == '.') { (*cursor)++; if (*cursor >= length || text[*cursor] < '0' || text[*cursor] > '9') return 0; while (*cursor < length && text[*cursor] >= '0' && text[*cursor] <= '9') (*cursor)++; } if (*cursor < length && (text[*cursor] == 'e' || text[*cursor] == 'E')) { (*cursor)++; if (*cursor < length && (text[*cursor] == '+' || text[*cursor] == '-')) (*cursor)++; if (*cursor >= length || text[*cursor] < '0' || text[*cursor] > '9') return 0; while (*cursor < length && text[*cursor] >= '0' && text[*cursor] <= '9') (*cursor)++; } return *cursor > start; } return 0; }
+static int xenith_json_string_token(const unsigned char *text, int64_t length, int64_t *cursor) {
+    if (*cursor >= length || text[(*cursor)++] != '"') return 0;
+    while (*cursor < length) {
+        unsigned char c = text[(*cursor)++];
+        if (c == '"') return 1;
+        if (c < 0x20) return 0;
+        if (c != '\\') continue;
+        if (*cursor >= length) return 0;
+        c = text[(*cursor)++];
+        if (c == 'u') {
+            for (int i = 0; i < 4; i++) {
+                if (*cursor >= length || !((text[*cursor] >= '0' && text[*cursor] <= '9') || (text[*cursor] >= 'a' && text[*cursor] <= 'f') || (text[*cursor] >= 'A' && text[*cursor] <= 'F'))) return 0;
+                (*cursor)++;
+            }
+        } else if (!(c == '"' || c == '\\' || c == '/' || c == 'b' || c == 'f' || c == 'n' || c == 'r' || c == 't')) return 0;
+    }
+    return 0;
+}
+typedef struct { unsigned char kind; unsigned char state; } XenithJsonFrame;
+static int xenith_json_value(const unsigned char *text, int64_t length, int64_t *cursor, int depth) {
+    (void)depth;
+    XenithJsonFrame local[64];
+    XenithJsonFrame *stack = local;
+    size_t stack_capacity = 64;
+    size_t stack_length = 0;
+    int heap_stack = 0;
+    int need_value = 1;
+    int complete = 0;
+    for (;;) {
+        if (need_value) {
+            xenith_json_ws(text, length, cursor);
+            if (*cursor >= length) goto invalid;
+            unsigned char c = text[*cursor];
+            if (c == '{' || c == '[') {
+                (*cursor)++;
+                if (stack_length == stack_capacity) {
+                    size_t next_capacity = stack_capacity * 2;
+                    XenithJsonFrame *grown = malloc(next_capacity * sizeof(*stack));
+                    if (!grown) { if (heap_stack) free(stack); xenith_allocation_failure(); return 0; }
+                    memcpy(grown, stack, stack_length * sizeof(*stack));
+                    if (heap_stack) free(stack);
+                    stack = grown; stack_capacity = next_capacity; heap_stack = 1;
+                }
+                stack[stack_length++] = (XenithJsonFrame){c, 0};
+                need_value = 0;
+                continue;
+            }
+            if (c == '"') {
+                if (!xenith_json_string_token(text, length, cursor)) goto invalid;
+            } else if ((c == 't' && *cursor + 4 <= length && !memcmp(text + *cursor, "true", 4)) || (c == 'f' && *cursor + 5 <= length && !memcmp(text + *cursor, "false", 5)) || (c == 'n' && *cursor + 4 <= length && !memcmp(text + *cursor, "null", 4))) {
+                *cursor += c == 'f' ? 5 : 4;
+            } else if (c == '-' || (c >= '0' && c <= '9')) {
+                int64_t start = *cursor;
+                if (text[*cursor] == '-') (*cursor)++;
+                if (*cursor >= length) goto invalid;
+                if (text[*cursor] == '0') (*cursor)++;
+                else {
+                    if (text[*cursor] < '1' || text[*cursor] > '9') goto invalid;
+                    while (*cursor < length && text[*cursor] >= '0' && text[*cursor] <= '9') (*cursor)++;
+                }
+                if (*cursor < length && text[*cursor] == '.') {
+                    (*cursor)++;
+                    if (*cursor >= length || text[*cursor] < '0' || text[*cursor] > '9') goto invalid;
+                    while (*cursor < length && text[*cursor] >= '0' && text[*cursor] <= '9') (*cursor)++;
+                }
+                if (*cursor < length && (text[*cursor] == 'e' || text[*cursor] == 'E')) {
+                    (*cursor)++;
+                    if (*cursor < length && (text[*cursor] == '+' || text[*cursor] == '-')) (*cursor)++;
+                    if (*cursor >= length || text[*cursor] < '0' || text[*cursor] > '9') goto invalid;
+                    while (*cursor < length && text[*cursor] >= '0' && text[*cursor] <= '9') (*cursor)++;
+                }
+                if (*cursor <= start) goto invalid;
+            } else goto invalid;
+            complete = 1;
+            need_value = 0;
+        }
+        if (complete) {
+            if (!stack_length) { if (heap_stack) free(stack); return 1; }
+            XenithJsonFrame *parent = &stack[stack_length - 1];
+            parent->state = parent->kind == '[' ? 2 : 5;
+            complete = 0;
+        }
+        xenith_json_ws(text, length, cursor);
+        if (!stack_length) goto invalid;
+        XenithJsonFrame *frame = &stack[stack_length - 1];
+        if (frame->kind == '[') {
+            if (frame->state == 0) {
+                if (*cursor < length && text[*cursor] == ']') { (*cursor)++; stack_length--; complete = 1; continue; }
+                frame->state = 1; need_value = 1; continue;
+            }
+            if (frame->state == 1) goto invalid;
+            if (*cursor < length && text[*cursor] == ',') { (*cursor)++; frame->state = 1; need_value = 1; continue; }
+            if (*cursor < length && text[*cursor] == ']') { (*cursor)++; stack_length--; complete = 1; continue; }
+            goto invalid;
+        }
+        if (frame->state == 0 || frame->state == 4) {
+            if (frame->state == 0 && *cursor < length && text[*cursor] == '}') { (*cursor)++; stack_length--; complete = 1; continue; }
+            frame->state = 1;
+            if (!xenith_json_string_token(text, length, cursor)) goto invalid;
+            frame->state = 2;
+            continue;
+        }
+        if (frame->state == 2) {
+            xenith_json_ws(text, length, cursor);
+            if (*cursor >= length || text[(*cursor)++] != ':') goto invalid;
+            frame->state = 3; need_value = 1; continue;
+        }
+        if (frame->state == 3) { frame->state = 5; need_value = 1; continue; }
+        if (frame->state != 5) goto invalid;
+        if (*cursor < length && text[*cursor] == ',') { (*cursor)++; frame->state = 4; continue; }
+        if (*cursor < length && text[*cursor] == '}') { (*cursor)++; stack_length--; complete = 1; continue; }
+        goto invalid;
+    }
+invalid:
+    if (heap_stack) free(stack);
+    return 0;
+}
 static int xenith_json_is_valid(const unsigned char *text, int64_t length) { int64_t cursor = 0; if (!xenith_json_value(text, length, &cursor, 0)) return 0; xenith_json_ws(text, length, &cursor); return cursor == length; }
 static int xenith_json_append_n(char **out, int64_t *length, int64_t *capacity, const unsigned char *text, int64_t add) { if (add < 0 || *length > INT64_MAX - add - 1) { xenith_allocation_failure(); return 0; } while (*length + add + 1 > *capacity) { if (*capacity > INT64_MAX / 2) { xenith_allocation_failure(); return 0; } int64_t next = *capacity * 2; char *grown = realloc(*out, (size_t)next); if (!grown) { xenith_allocation_failure(); return 0; } *out = grown; *capacity = next; } if (add) memcpy(*out + *length, text, (size_t)add); *length += add; (*out)[*length] = 0; return 1; }
 static int xenith_json_indent(char **out, int64_t *length, int64_t *capacity, int depth) { for (int i = 0; i < depth; i++) if (!xenith_json_append_n(out, length, capacity, (const unsigned char *)"  ", 2)) return 0; return 1; }
-static int xenith_json_format_value(const unsigned char *text, int64_t text_len, int64_t *cursor, int depth, char **out, int64_t *out_len, int64_t *capacity) { xenith_json_ws(text, text_len, cursor); if (*cursor >= text_len || depth > XENITH_JSON_MAX_DEPTH) return 0; int64_t start = *cursor; unsigned char opener = text[*cursor]; if (opener != '{' && opener != '[') { if (!xenith_json_value(text, text_len, cursor, depth)) return 0; return xenith_json_append_n(out, out_len, capacity, text + start, *cursor - start); } unsigned char closer = opener == '{' ? '}' : ']'; (*cursor)++; xenith_json_ws(text, text_len, cursor); if (*cursor < text_len && text[*cursor] == closer) { (*cursor)++; return xenith_json_append_n(out, out_len, capacity, text + start, 1) && xenith_json_append_n(out, out_len, capacity, text + *cursor - 1, 1); } if (!xenith_json_append_n(out, out_len, capacity, text + start, 1) || !xenith_json_append_n(out, out_len, capacity, (const unsigned char *)"\n", 1)) return 0; for (;;) { if (!xenith_json_indent(out, out_len, capacity, depth + 1)) return 0; if (opener == '{') { if (!xenith_json_format_value(text, text_len, cursor, depth + 1, out, out_len, capacity)) return 0; xenith_json_ws(text, text_len, cursor); if (*cursor >= text_len || text[(*cursor)++] != ':') return 0; if (!xenith_json_append_n(out, out_len, capacity, (const unsigned char *)": ", 2)) return 0; } if (!xenith_json_format_value(text, text_len, cursor, depth + 1, out, out_len, capacity)) return 0; xenith_json_ws(text, text_len, cursor); if (*cursor >= text_len) return 0; unsigned char delimiter = text[(*cursor)++]; if (delimiter == closer) { if (!xenith_json_append_n(out, out_len, capacity, (const unsigned char *)"\n", 1) || !xenith_json_indent(out, out_len, capacity, depth)) return 0; return xenith_json_append_n(out, out_len, capacity, &closer, 1); } if (delimiter != ',' || !xenith_json_append_n(out, out_len, capacity, (const unsigned char *)",\n", 2)) return 0; } }
+static int xenith_json_format_value(const unsigned char *text, int64_t text_len, int64_t *cursor, int depth, char **out, int64_t *out_len, int64_t *capacity) { xenith_json_ws(text, text_len, cursor); if (*cursor >= text_len) return 0; int64_t start = *cursor; unsigned char opener = text[*cursor]; if (opener != '{' && opener != '[') { if (!xenith_json_value(text, text_len, cursor, depth)) return 0; return xenith_json_append_n(out, out_len, capacity, text + start, *cursor - start); } unsigned char closer = opener == '{' ? '}' : ']'; (*cursor)++; xenith_json_ws(text, text_len, cursor); if (*cursor < text_len && text[*cursor] == closer) { (*cursor)++; return xenith_json_append_n(out, out_len, capacity, text + start, 1) && xenith_json_append_n(out, out_len, capacity, text + *cursor - 1, 1); } if (!xenith_json_append_n(out, out_len, capacity, text + start, 1) || !xenith_json_append_n(out, out_len, capacity, (const unsigned char *)"\n", 1)) return 0; for (;;) { if (!xenith_json_indent(out, out_len, capacity, depth + 1)) return 0; if (opener == '{') { if (!xenith_json_format_value(text, text_len, cursor, depth + 1, out, out_len, capacity)) return 0; xenith_json_ws(text, text_len, cursor); if (*cursor >= text_len || text[(*cursor)++] != ':') return 0; if (!xenith_json_append_n(out, out_len, capacity, (const unsigned char *)": ", 2)) return 0; } if (!xenith_json_format_value(text, text_len, cursor, depth + 1, out, out_len, capacity)) return 0; xenith_json_ws(text, text_len, cursor); if (*cursor >= text_len) return 0; unsigned char delimiter = text[(*cursor)++]; if (delimiter == closer) { if (!xenith_json_append_n(out, out_len, capacity, (const unsigned char *)"\n", 1) || !xenith_json_indent(out, out_len, capacity, depth)) return 0; return xenith_json_append_n(out, out_len, capacity, &closer, 1); } if (delimiter != ',' || !xenith_json_append_n(out, out_len, capacity, (const unsigned char *)",\n", 2)) return 0; } }
 void xenith_json_format(const unsigned char *body, int64_t body_len, unsigned char **out, int64_t *out_len, unsigned char **error, int64_t *error_len) { *out = xenith_empty_text; *out_len = 0; *error = xenith_empty_text; *error_len = 0; if (!xenith_json_is_valid(body, body_len)) { xenith_fs_error("invalid JSON: expected a complete JSON value", error, error_len); return; } int64_t capacity = 256, length = 0, cursor = 0; char *result = malloc((size_t)capacity); if (!result) { xenith_allocation_failure(); return; } result[0] = 0; if (!xenith_json_format_value(body, body_len, &cursor, 0, &result, &length, &capacity) || xenith_error_pending()) { free(result); return; } xenith_json_ws(body, body_len, &cursor); if (cursor != body_len) { free(result); xenith_fs_error("invalid JSON: expected a complete JSON value", error, error_len); return; } *out = (unsigned char *)result; *out_len = length; }
 static int xenith_json_hex(unsigned char c) { if (c >= '0' && c <= '9') return c - '0'; if (c >= 'a' && c <= 'f') return c - 'a' + 10; if (c >= 'A' && c <= 'F') return c - 'A' + 10; return -1; }
 static int xenith_json_key_matches(const unsigned char *text, int64_t start, int64_t end, const unsigned char *key, int64_t key_len) { int64_t i = start + 1, k = 0; while (i < end - 1) { unsigned char c = text[i++]; if (c == '\\') { c = text[i++]; if (c == 'u') { int cp = 0; for (int n = 0; n < 4; n++) { int digit = xenith_json_hex(text[i++]); if (digit < 0) return 0; cp = (cp << 4) | digit; } if (cp >= 0xd800 && cp <= 0xdbff && i + 5 < end && text[i] == '\\' && text[i + 1] == 'u') { i += 2; int low = 0; for (int n = 0; n < 4; n++) { int digit = xenith_json_hex(text[i++]); if (digit < 0) return 0; low = (low << 4) | digit; } if (low < 0xdc00 || low > 0xdfff) return 0; cp = 0x10000 + ((cp - 0xd800) << 10) + (low - 0xdc00); } unsigned char encoded[4]; int size; if (cp < 0x80) { encoded[0] = cp; size = 1; } else if (cp < 0x800) { encoded[0] = 0xc0 | (cp >> 6); encoded[1] = 0x80 | (cp & 0x3f); size = 2; } else if (cp < 0x10000) { encoded[0] = 0xe0 | (cp >> 12); encoded[1] = 0x80 | ((cp >> 6) & 0x3f); encoded[2] = 0x80 | (cp & 0x3f); size = 3; } else { encoded[0] = 0xf0 | (cp >> 18); encoded[1] = 0x80 | ((cp >> 12) & 0x3f); encoded[2] = 0x80 | ((cp >> 6) & 0x3f); encoded[3] = 0x80 | (cp & 0x3f); size = 4; } if (k + size > key_len || memcmp(key + k, encoded, (size_t)size)) return 0; k += size; continue; } if (c == 'b') c = '\b'; else if (c == 'f') c = '\f'; else if (c == 'n') c = '\n'; else if (c == 'r') c = '\r'; else if (c == 't') c = '\t'; } if (k >= key_len || key[k++] != c) return 0; } return k == key_len; }
@@ -486,8 +601,32 @@ void xenith_json_string(const unsigned char *value, int64_t value_len, unsigned 
     }
     free(result); xenith_fs_error("JSON string is not terminated", error, error_len);
 }
-void xenith_json_i64(const unsigned char *value, int64_t value_len, int64_t *out, unsigned char **error, int64_t *error_len) { *out = 0; *error = xenith_empty_text; *error_len = 0; if (value_len <= 0 || value_len >= 64) { xenith_fs_error("JSON value is not an i64", error, error_len); return; } char buffer[64]; memcpy(buffer, value, (size_t)value_len); buffer[value_len] = 0; char *end = NULL; errno = 0; long long parsed = strtoll(buffer, &end, 10); if (errno || end == buffer || *end) { xenith_fs_error("JSON value is not an i64", error, error_len); return; } *out = (int64_t)parsed; }
-void xenith_json_bool(const unsigned char *value, int64_t value_len, int8_t *out, unsigned char **error, int64_t *error_len) { *out = 0; *error = xenith_empty_text; *error_len = 0; int64_t cursor = 0; xenith_json_ws(value, value_len, &cursor); if (cursor + 4 == value_len && !memcmp(value + cursor, "true", 4)) { *out = 1; return; } if (cursor + 5 == value_len && !memcmp(value + cursor, "false", 5)) return; xenith_fs_error("JSON value is not a bool", error, error_len); }
+void xenith_json_i64(const unsigned char *value, int64_t value_len, int64_t *out, unsigned char **error, int64_t *error_len) {
+    *out = 0; *error = xenith_empty_text; *error_len = 0;
+    if (!xenith_json_is_valid(value, value_len)) { xenith_fs_error("JSON value is not an i64", error, error_len); return; }
+    int64_t start = 0; xenith_json_ws(value, value_len, &start);
+    int64_t end = start;
+    if (end < value_len && value[end] == '-') end++;
+    if (end >= value_len || value[end] < '0' || value[end] > '9') { xenith_fs_error("JSON value is not an i64", error, error_len); return; }
+    while (end < value_len && value[end] >= '0' && value[end] <= '9') end++;
+    if (end < value_len && (value[end] == '.' || value[end] == 'e' || value[end] == 'E')) { xenith_fs_error("JSON value is not an i64", error, error_len); return; }
+    char buffer[64]; int64_t token_len = end - start;
+    if (token_len <= 0 || token_len >= (int64_t)sizeof(buffer)) { xenith_fs_error("JSON value is not an i64", error, error_len); return; }
+    memcpy(buffer, value + start, (size_t)token_len); buffer[token_len] = 0;
+    char *parsed_end = NULL; errno = 0; long long parsed = strtoll(buffer, &parsed_end, 10);
+    if (errno || parsed_end == buffer || *parsed_end) { xenith_fs_error("JSON value is not an i64", error, error_len); return; }
+    *out = (int64_t)parsed;
+}
+void xenith_json_bool(const unsigned char *value, int64_t value_len, int8_t *out, unsigned char **error, int64_t *error_len) {
+    *out = 0; *error = xenith_empty_text; *error_len = 0;
+    if (!xenith_json_is_valid(value, value_len)) { xenith_fs_error("JSON value is not a bool", error, error_len); return; }
+    int64_t cursor = 0; xenith_json_ws(value, value_len, &cursor);
+    if (cursor + 4 <= value_len && !memcmp(value + cursor, "true", 4)) { cursor += 4; *out = 1; }
+    else if (cursor + 5 <= value_len && !memcmp(value + cursor, "false", 5)) cursor += 5;
+    else { xenith_fs_error("JSON value is not a bool", error, error_len); return; }
+    xenith_json_ws(value, value_len, &cursor);
+    if (cursor != value_len) { *out = 0; xenith_fs_error("JSON value is not a bool", error, error_len); }
+}
 void xenith_json_escape(const unsigned char *value, int64_t value_len, unsigned char **out, int64_t *out_len) { *out = xenith_empty_text; *out_len = 0; if (value_len < 0 || value_len > (INT64_MAX - 3) / 2) { xenith_allocation_failure(); return; } int64_t capacity = value_len * 2 + 3; unsigned char *result = malloc((size_t)capacity); if (!result) { xenith_allocation_failure(); return; } int64_t cursor = 0; result[cursor++] = '"'; for (int64_t i = 0; i < value_len; i++) { unsigned char c = value[i]; if (c == '"' || c == '\\') { result[cursor++] = '\\'; result[cursor++] = c; } else if (c == '\b' || c == '\f' || c == '\n' || c == '\r' || c == '\t') { result[cursor++] = '\\'; result[cursor++] = c == '\b' ? 'b' : c == '\f' ? 'f' : c == '\n' ? 'n' : c == '\r' ? 'r' : 't'; } else if (c < 0x20) { snprintf((char *)result + cursor, 7, "\\u%04x", c); cursor += 6; } else result[cursor++] = c; } result[cursor++] = '"'; result[cursor] = 0; *out = result; *out_len = cursor; }
 static void xenith_json_result_error(const char *message, unsigned char **error, int64_t *error_len) { *error_len = (int64_t)strlen(message); unsigned char *copy = malloc((size_t)*error_len); if (!copy) { *error_len = 0; *error = xenith_empty_text; xenith_allocation_failure(); return; } memcpy(copy, message, (size_t)*error_len); *error = copy; }
 static void xenith_json_result_text(const char *text, unsigned char **out, int64_t *out_len) { *out_len = (int64_t)strlen(text); unsigned char *copy = malloc((size_t)*out_len); if (!copy) { *out_len = 0; *out = xenith_empty_text; xenith_allocation_failure(); return; } memcpy(copy, text, (size_t)*out_len); *out = copy; }
@@ -498,9 +637,49 @@ void xenith_json_object_remove(const unsigned char *body, int64_t body_len, cons
 static void xenith_json_array_edit(const unsigned char *body, int64_t body_len, int64_t index, const unsigned char *replacement, int64_t replacement_len, int append_value, unsigned char **out, int64_t *out_len, unsigned char **error, int64_t *error_len) { *out = *error = xenith_empty_text; *out_len = *error_len = 0; if (!xenith_json_is_valid(body, body_len) || !xenith_json_is_valid(replacement, replacement_len)) { xenith_json_result_error("array and replacement must be valid JSON", error, error_len); return; } int64_t cursor = 0; xenith_json_ws(body, body_len, &cursor); if (cursor >= body_len || body[cursor++] != '[') { xenith_json_result_error("JSON value is not an array", error, error_len); return; } if (!append_value && index < 0) { xenith_json_result_error("JSON array index is out of bounds", error, error_len); return; } int64_t capacity = body_len + replacement_len + 16, length = 0; char *result = malloc((size_t)capacity); if (!result) { xenith_allocation_failure(); return; } result[0] = 0; xenith_json_append_n(&result, &length, &capacity, (const unsigned char *)"[", 1); xenith_json_ws(body, body_len, &cursor); int64_t current = 0; while (cursor < body_len && body[cursor] != ']') { int64_t start = cursor; if (!xenith_json_value(body, body_len, &cursor, 0)) break; int64_t end = cursor; if (current == index && !append_value) { xenith_json_append_n(&result, &length, &capacity, replacement, replacement_len); } else xenith_json_append_n(&result, &length, &capacity, body + start, end - start); current++; xenith_json_ws(body, body_len, &cursor); if (cursor < body_len && body[cursor] == ',') { cursor++; xenith_json_ws(body, body_len, &cursor); } else break; if (cursor < body_len && body[cursor] != ']') xenith_json_append_n(&result, &length, &capacity, (const unsigned char *)",", 1); } if (!append_value && index >= current) { free(result); xenith_json_result_error("JSON array index is out of bounds", error, error_len); return; } if (append_value) { if (current) xenith_json_append_n(&result, &length, &capacity, (const unsigned char *)",", 1); xenith_json_append_n(&result, &length, &capacity, replacement, replacement_len); } xenith_json_append_n(&result, &length, &capacity, (const unsigned char *)"]", 1); if (xenith_error_pending()) { free(result); return; } *out = (unsigned char *)result; *out_len = length; }
 void xenith_json_array_append(const unsigned char *body, int64_t body_len, const unsigned char *replacement, int64_t replacement_len, unsigned char **out, int64_t *out_len, unsigned char **error, int64_t *error_len) { xenith_json_array_edit(body, body_len, -1, replacement, replacement_len, 1, out, out_len, error, error_len); }
 void xenith_json_array_set(const unsigned char *body, int64_t body_len, int64_t index, const unsigned char *replacement, int64_t replacement_len, unsigned char **out, int64_t *out_len, unsigned char **error, int64_t *error_len) { xenith_json_array_edit(body, body_len, index, replacement, replacement_len, 0, out, out_len, error, error_len); }
+void xenith_json_array_remove(const unsigned char *body, int64_t body_len, int64_t index, unsigned char **out, int64_t *out_len, unsigned char **error, int64_t *error_len) {
+    *out = *error = xenith_empty_text; *out_len = *error_len = 0;
+    if (!xenith_json_is_valid(body, body_len)) { xenith_json_result_error("value must be valid JSON", error, error_len); return; }
+    if (index < 0) { xenith_json_result_error("JSON array index is out of bounds", error, error_len); return; }
+    int64_t cursor = 0; xenith_json_ws(body, body_len, &cursor);
+    if (cursor >= body_len || body[cursor++] != '[') { xenith_json_result_error("JSON value is not an array", error, error_len); return; }
+    int64_t capacity = body_len + 16, length = 0, current = 0, written = 0;
+    char *result = malloc((size_t)capacity);
+    if (!result) { xenith_allocation_failure(); return; }
+    result[0] = 0; xenith_json_append_n(&result, &length, &capacity, (const unsigned char *)"[", 1);
+    xenith_json_ws(body, body_len, &cursor);
+    while (cursor < body_len && body[cursor] != ']') {
+        int64_t start = cursor;
+        if (!xenith_json_value(body, body_len, &cursor, 0)) { free(result); xenith_json_result_error("invalid JSON array", error, error_len); return; }
+        int64_t end = cursor;
+        if (current != index) {
+            if (written++) xenith_json_append_n(&result, &length, &capacity, (const unsigned char *)",", 1);
+            xenith_json_append_n(&result, &length, &capacity, body + start, end - start);
+        }
+        current++;
+        xenith_json_ws(body, body_len, &cursor);
+        if (cursor < body_len && body[cursor] == ',') { cursor++; xenith_json_ws(body, body_len, &cursor); }
+        else break;
+    }
+    if (index >= current) { free(result); xenith_json_result_error("JSON array index is out of bounds", error, error_len); return; }
+    xenith_json_append_n(&result, &length, &capacity, (const unsigned char *)"]", 1);
+    if (xenith_error_pending()) { free(result); return; }
+    *out = (unsigned char *)result; *out_len = length;
+}
 void xenith_json_size(const unsigned char *body, int64_t body_len, int64_t *out, unsigned char **error, int64_t *error_len) { *out = 0; *error = xenith_empty_text; *error_len = 0; if (!xenith_json_is_valid(body, body_len)) { xenith_json_result_error("value must be valid JSON", error, error_len); return; } int64_t cursor = 0; xenith_json_ws(body, body_len, &cursor); unsigned char open = body[cursor]; if (open != '[' && open != '{') { xenith_json_result_error("JSON value is not an array or object", error, error_len); return; } cursor++; xenith_json_ws(body, body_len, &cursor); unsigned char close = open == '[' ? ']' : '}'; while (cursor < body_len && body[cursor] != close) { if (open == '{') { if (!xenith_json_value(body, body_len, &cursor, 0)) return; xenith_json_ws(body, body_len, &cursor); cursor++; xenith_json_ws(body, body_len, &cursor); } if (!xenith_json_value(body, body_len, &cursor, 0)) return; (*out)++; xenith_json_ws(body, body_len, &cursor); if (cursor < body_len && body[cursor] == ',') { cursor++; xenith_json_ws(body, body_len, &cursor); } else break; } }
 void xenith_json_keys(const unsigned char *body, int64_t body_len, unsigned char **out, int64_t *out_len, unsigned char **error, int64_t *error_len) { *out = *error = xenith_empty_text; *out_len = *error_len = 0; if (!xenith_json_is_valid(body, body_len)) { xenith_json_result_error("value must be valid JSON", error, error_len); return; } int64_t cursor = 0; xenith_json_ws(body, body_len, &cursor); if (cursor >= body_len || body[cursor++] != '{') { xenith_json_result_error("JSON value is not an object", error, error_len); return; } int64_t capacity = body_len + 16, length = 0; char *result = malloc((size_t)capacity); if (!result) { xenith_allocation_failure(); return; } result[0] = 0; xenith_json_append_n(&result, &length, &capacity, (const unsigned char *)"[", 1); xenith_json_ws(body, body_len, &cursor); int count = 0; while (cursor < body_len && body[cursor] != '}') { int64_t start = cursor; if (!xenith_json_value(body, body_len, &cursor, 0)) break; int64_t end = cursor; if (count++) xenith_json_append_n(&result, &length, &capacity, (const unsigned char *)",", 1); xenith_json_append_n(&result, &length, &capacity, body + start, end - start); xenith_json_ws(body, body_len, &cursor); cursor++; xenith_json_ws(body, body_len, &cursor); if (!xenith_json_value(body, body_len, &cursor, 0)) break; xenith_json_ws(body, body_len, &cursor); if (cursor < body_len && body[cursor] == ',') { cursor++; xenith_json_ws(body, body_len, &cursor); } else break; } xenith_json_append_n(&result, &length, &capacity, (const unsigned char *)"]", 1); if (xenith_error_pending()) { free(result); return; } *out = (unsigned char *)result; *out_len = length; }
-void xenith_json_float(const unsigned char *value, int64_t value_len, double *out, unsigned char **error, int64_t *error_len) { *out = 0.0; *error = xenith_empty_text; *error_len = 0; if (!xenith_json_is_valid(value, value_len)) { xenith_json_result_error("JSON value is not a number", error, error_len); return; } int64_t cursor = 0; xenith_json_ws(value, value_len, &cursor); if (cursor >= value_len || !(value[cursor] == '-' || (value[cursor] >= '0' && value[cursor] <= '9'))) { xenith_json_result_error("JSON value is not a number", error, error_len); return; } char *buffer = malloc((size_t)(value_len - cursor + 1)); if (!buffer) { xenith_allocation_failure(); return; } memcpy(buffer, value + cursor, (size_t)(value_len - cursor)); buffer[value_len - cursor] = 0; char *end = NULL; errno = 0; double parsed = strtod(buffer, &end); if (errno || !end || *end || !isfinite(parsed)) { free(buffer); xenith_json_result_error("JSON value is not a finite float", error, error_len); return; } free(buffer); *out = parsed; }
+void xenith_json_float(const unsigned char *value, int64_t value_len, double *out, unsigned char **error, int64_t *error_len) {
+    *out = 0.0; *error = xenith_empty_text; *error_len = 0;
+    if (!xenith_json_is_valid(value, value_len)) { xenith_json_result_error("JSON value is not a number", error, error_len); return; }
+    int64_t cursor = 0; xenith_json_ws(value, value_len, &cursor);
+    char *buffer = malloc((size_t)(value_len - cursor + 1));
+    if (!buffer) { xenith_allocation_failure(); return; }
+    memcpy(buffer, value + cursor, (size_t)(value_len - cursor)); buffer[value_len - cursor] = 0;
+    char *end = NULL; errno = 0; double parsed = strtod(buffer, &end);
+    while (end && (*end == ' ' || *end == '\t' || *end == '\r' || *end == '\n')) end++;
+    if (errno || !end || end == buffer || *end || !isfinite(parsed)) { free(buffer); xenith_json_result_error("JSON value is not a finite float", error, error_len); return; }
+    free(buffer); *out = parsed;
+}
 void xenith_json_float_text(double value, unsigned char **out, int64_t *out_len, unsigned char **error, int64_t *error_len) { *out = *error = xenith_empty_text; *out_len = *error_len = 0; if (!isfinite(value)) { xenith_json_result_error("JSON float must be finite", error, error_len); return; } char buffer[64]; int length = snprintf(buffer, sizeof(buffer), "%.17g", value); if (length <= 0 || length >= (int)sizeof(buffer)) { xenith_json_result_error("unable to format JSON float", error, error_len); return; } unsigned char *copy = malloc((size_t)length); if (!copy) { xenith_allocation_failure(); return; } memcpy(copy, buffer, (size_t)length); *out = copy; *out_len = length; }
 void xenith_fs_write_bytes(const unsigned char *path, int64_t path_len, void *raw, unsigned char **error, int64_t *error_len) { XenithList *bytes = raw; xenith_fs_write(path, path_len, bytes->data, bytes->length, error, error_len); }
 void xenith_fs_append_bytes(const unsigned char *path, int64_t path_len, void *raw, unsigned char **error, int64_t *error_len) { XenithList *bytes = raw; xenith_fs_append(path, path_len, bytes->data, bytes->length, error, error_len); }

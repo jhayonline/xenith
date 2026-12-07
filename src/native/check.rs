@@ -1723,6 +1723,11 @@ fn signatures(
             Type::Tuple(vec![Type::String, Type::String]),
         ),
         (
+            "json_array_remove",
+            vec![Type::String, Type::I64],
+            Type::Tuple(vec![Type::String, Type::String]),
+        ),
+        (
             "json_size",
             vec![Type::String],
             Type::Tuple(vec![Type::I64, Type::String]),

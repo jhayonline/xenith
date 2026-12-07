@@ -71,7 +71,7 @@ function main() -> i32 {
 #[test]
 fn std_json_array_replacement_object_removal_and_json_scalar_kinds_work() {
     let source = r#"
-grab { Value, parse, at, as_i64, set_at, remove, kind, length } from "std::json"
+grab { Value, parse, at, as_i64, set_at, remove_at, remove, kind, length } from "std::json"
 function main() -> i32 {
     let array = parse("[1,2,3]")
     let replacement = parse("9")
@@ -79,9 +79,12 @@ function main() -> i32 {
     if (len(updated[1]) != 0) { return 1 }
     let middle = at(updated[0], 1i64)
     if (as_i64(middle[0])[0] != 9i64) { return 2 }
+    let shortened = remove_at(updated[0], 1i64)
+    if (len(shortened[1]) != 0 || length(shortened[0])[0] != 2i64 || as_i64(at(shortened[0], 1i64)[0])[0] != 3i64) { return 3 }
+    if (len(remove_at(shortened[0], 2i64)[1]) == 0) { return 4 }
     let removed = remove(parse("{{\"a\":1,\"b\":2}}")[0], "a")
-    if (len(removed[1]) != 0 || length(removed[0])[0] != 1i64) { return 3 }
-    if (kind(parse("null")[0])[0] != "null") { return 4 }
+    if (len(removed[1]) != 0 || length(removed[0])[0] != 1i64) { return 5 }
+    if (kind(parse("null")[0])[0] != "null") { return 6 }
     return 0
 }
 "#;
@@ -101,6 +104,27 @@ function main() -> i32 {
     if (decoded[0] != "é" || len(decoded[1]) != 0) { return 2 }
     let unmatched = as_string(parse("\"\\uD800\"")[0])
     if (len(unmatched[1]) == 0) { return 3 }
+    return 0
+}
+"#;
+    assert_eq!(run_json_program(source), 0);
+}
+
+#[test]
+fn std_json_scalar_conversions_follow_json_number_and_whitespace_rules() {
+    let source = r#"
+grab { Value, parse, as_i64, as_float, as_boolean, i64 as parse_i64 } from "std::json"
+function main() -> i32 {
+    let integer_value = parse("  -42 \n")
+    let integer_result = as_i64(integer_value[0])
+    if (len(integer_value[1]) != 0 || len(integer_result[1]) != 0 || integer_result[0] != -42i64) { return 1 }
+    let float_value = parse(" 1.25e2 \t")
+    let float_result = as_float(float_value[0])
+    if (len(float_value[1]) != 0 || len(float_result[1]) != 0 || float_result[0] != 125.0) { return 2 }
+    let bool_value = parse(" true \n")
+    let bool_result = as_boolean(bool_value[0])
+    if (len(bool_value[1]) != 0 || len(bool_result[1]) != 0 || !bool_result[0]) { return 3 }
+    if (len(parse_i64("+1")[1]) == 0 || len(parse_i64("1.0")[1]) == 0) { return 4 }
     return 0
 }
 "#;
@@ -139,12 +163,14 @@ function main() -> i32 {{
     );
     assert_eq!(run_json_program(&source), 0);
 
-    let too_deep = format!("{}0{}", "[".repeat(513), "]".repeat(513));
+    let deeper = format!("{}0{}", "[".repeat(700), "]".repeat(700));
     let source = format!(
         r#"
-grab {{ validate }} from "std::json"
+grab {{ validate, format }} from "std::json"
 function main() -> i32 {{
-    if (len(validate("{too_deep}")) == 0) {{ return 1 }}
+    if (len(validate("{deeper}")) != 0) {{ return 1 }}
+    let formatted = format("{deeper}")
+    if (len(formatted[1]) != 0) {{ return 2 }}
     return 0
 }}
 "#
