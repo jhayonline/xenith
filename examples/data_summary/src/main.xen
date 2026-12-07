@@ -20,11 +20,7 @@ function main() -> i32 {
     }
 
     let database: i64 = open(":memory:")
-    let schema_error: string = execute(database, "CREATE TABLE scores (score INTEGER NOT NULL)")
-    if (len(schema_error) != 0) {
-        close(database)
-        panic(schema_error)
-    }
+    execute(database, "CREATE TABLE scores (score INTEGER NOT NULL)")
 
     let insert: i64 = prepare(database, "INSERT INTO scores (score) VALUES (?1)")
     for (score in rows) {

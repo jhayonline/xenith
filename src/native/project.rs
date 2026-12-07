@@ -247,23 +247,23 @@ fn standard_native_source(name: &str) -> Option<&'static str> {
              export function unset(name: string) -> null { return env_unset(name) }\n\
              export function all() -> map<string, string> { return env_vars() }\n\
              export function args() -> list<string> { return env_args() }\n\
-             export function cwd() -> tuple<string, string> { return env_cwd() }\n\
+             export function cwd() -> string { let result: tuple<string, string> = env_cwd(); if (len(result[1]) != 0) { panic(result[1]) } return result[0] }\n\
              export function exit(code: i32) -> null { return env_exit(code) }",
         ),
         "cli" => Some(
-            "export function parse(arguments: list<string>) -> tuple<list<string>, map<string, string>, list<string>, string> { return cli_parse(arguments) }\n\
+            "export function parse(arguments: list<string>) -> tuple<list<string>, map<string, string>, list<string>> { return cli_parse(arguments) }\n\
              export function has_flag(flags: list<string>, name: string) -> bool { return contains(flags, name) }\n\
              export function option(options: map<string, string>, name: string, fallback: string) -> string { if (contains(options, name)) { return options[name] } return fallback }",
         ),
         "io" => Some(
-            "export function read_stdin() -> tuple<string, string> { return io_read_stdin() }\n\
-             export function write_stdout(value: string) -> string { return io_write_stdout(value) }\n\
-             export function write_stderr(value: string) -> string { return io_write_stderr(value) }\n\
-             export function write_stdout_line(value: string) -> string { return io_write_stdout(\"{value}\\n\") }\n\
-             export function write_stderr_line(value: string) -> string { return io_write_stderr(\"{value}\\n\") }",
+            "export function read_stdin() -> string { let result: tuple<string, string> = io_read_stdin(); if (len(result[1]) != 0) { panic(result[1]) } return result[0] }\n\
+             export function write_stdout(value: string) -> null { let error: string = io_write_stdout(value); if (len(error) != 0) { panic(error) } return null }\n\
+             export function write_stderr(value: string) -> null { let error: string = io_write_stderr(value); if (len(error) != 0) { panic(error) } return null }\n\
+             export function write_stdout_line(value: string) -> null { let error: string = io_write_stdout(\"{value}\\n\"); if (len(error) != 0) { panic(error) } return null }\n\
+             export function write_stderr_line(value: string) -> null { let error: string = io_write_stderr(\"{value}\\n\"); if (len(error) != 0) { panic(error) } return null }",
         ),
         "process" => Some(
-            "export function run(program: string, arguments: list<string>) -> tuple<i32, string, string, string> { return process_run(program, arguments) }",
+            "export function run(program: string, arguments: list<string>) -> tuple<i32, string, string> { let result: tuple<i32, string, string, string> = process_run(program, arguments); if (len(result[3]) != 0) { panic(result[3]) } return (result[0], result[1], result[2]) }",
         ),
         "config" => Some(
             "export function load_config(path: string) -> i64 { return config_load(path) }\n\
@@ -275,24 +275,24 @@ fn standard_native_source(name: &str) -> Option<&'static str> {
              export function close_config(config: i64) -> null { return config_close(config) }",
         ),
         "fs" => Some(
-            "export function read(path: string) -> tuple<string, string> { return fs_read(path) }\n\
-             export function write(path: string, contents: string) -> string { return fs_write(path, contents) }\n\
-             export function append(path: string, contents: string) -> string { return fs_append(path, contents) }\n\
-             export function read_bytes(path: string) -> tuple<bytes, string> { return fs_read_bytes(path) }\n\
-             export function write_bytes(path: string, contents: bytes) -> string { return fs_write_bytes(path, contents) }\n\
-             export function append_bytes(path: string, contents: bytes) -> string { return fs_append_bytes(path, contents) }\n\
-             export function remove(path: string) -> string { return fs_remove(path) }\n\
+            "export function read(path: string) -> string { let result: tuple<string, string> = fs_read(path); if (len(result[1]) != 0) { panic(result[1]) } return result[0] }\n\
+             export function write(path: string, contents: string) -> null { let error: string = fs_write(path, contents); if (len(error) != 0) { panic(error) } return null }\n\
+             export function append(path: string, contents: string) -> null { let error: string = fs_append(path, contents); if (len(error) != 0) { panic(error) } return null }\n\
+             export function read_bytes(path: string) -> bytes { let result: tuple<bytes, string> = fs_read_bytes(path); if (len(result[1]) != 0) { panic(result[1]) } return result[0] }\n\
+             export function write_bytes(path: string, contents: bytes) -> null { let error: string = fs_write_bytes(path, contents); if (len(error) != 0) { panic(error) } return null }\n\
+             export function append_bytes(path: string, contents: bytes) -> null { let error: string = fs_append_bytes(path, contents); if (len(error) != 0) { panic(error) } return null }\n\
+             export function remove(path: string) -> null { let error: string = fs_remove(path); if (len(error) != 0) { panic(error) } return null }\n\
              export function exists(path: string) -> bool { return fs_exists(path) }\n\
              export function is_file(path: string) -> bool { return fs_is_file(path) }\n\
              export function is_dir(path: string) -> bool { return fs_is_dir(path) }\n\
-             export function size(path: string) -> tuple<i64, string> { return fs_size(path) }\n\
-             export function list_dir(path: string) -> tuple<list<string>, string> { return fs_list(path) }\n\
-             export function create_dir(path: string) -> string { return fs_create_dir(path) }\n\
-             export function remove_dir(path: string) -> string { return fs_remove_dir(path) }",
+             export function size(path: string) -> i64 { let result: tuple<i64, string> = fs_size(path); if (len(result[1]) != 0) { panic(result[1]) } return result[0] }\n\
+             export function list_dir(path: string) -> list<string> { let result: tuple<list<string>, string> = fs_list(path); if (len(result[1]) != 0) { panic(result[1]) } return result[0] }\n\
+             export function create_dir(path: string) -> null { let error: string = fs_create_dir(path); if (len(error) != 0) { panic(error) } return null }\n\
+             export function remove_dir(path: string) -> null { let error: string = fs_remove_dir(path); if (len(error) != 0) { panic(error) } return null }",
         ),
         "db" => Some(
             "export function open(path: string) -> i64 { return db_open(path) }\n\
-             export function execute(handle: i64, sql: string) -> string { return db_exec(handle, sql) }\n\
+             export function execute(handle: i64, sql: string) -> null { let error: string = db_exec(handle, sql); if (len(error) != 0) { panic(error) } return null }\n\
              export function prepare(handle: i64, sql: string) -> i64 { return db_prepare(handle, sql) }\n\
              export function bind_i64(statement: i64, index: i32, value: i64) -> null { return db_bind_i64(statement, index, value) }\n\
              export function bind_float(statement: i64, index: i32, value: float) -> null { return db_bind_float(statement, index, value) }\n\
@@ -309,7 +309,7 @@ fn standard_native_source(name: &str) -> Option<&'static str> {
              export function finalize(statement: i64) -> null { return db_finalize(statement) }\n\
              export function error_detail(error: string) -> tuple<string, string> { return db_error_detail(error) }\n\
              export function store(handle: i64, table: string) -> i64 { return db_store(handle, table) }\n\
-             export function find(store: i64, id: i64) -> tuple<string, string> { return db_find(store, id) }\n\
+             export function find(store: i64, id: i64) -> string { let result: tuple<string, string> = db_find(store, id); if (len(result[1]) != 0) { panic(result[1]) } return result[0] }\n\
              export function find_map(store: i64, id: i64) -> map<string, string> { return db_find_map(store, id) }\n\
              export function as_i64(row: map<string, string>, key: string) -> i64 { return db_map_i64(row, key) }\n\
              export function as_i32(row: map<string, string>, key: string) -> i32 { return db_map_i32(row, key) }\n\
@@ -320,51 +320,51 @@ fn standard_native_source(name: &str) -> Option<&'static str> {
              export function set_bool(row: map<string, string>, key: string, value: bool) -> null { return db_set_bool(row, key, value) }\n\
              export function set_string(row: map<string, string>, key: string, value: string) -> null { return db_set_string(row, key, value) }\n\
              export function insert(store: i64, row: map<string, string>) -> i64 { return db_insert(store, row) }\n\
-             export function delete(store: i64, id: i64) -> string { return db_delete(store, id) }\n\
-             export function update(store: i64, id: i64, row: map<string, string>) -> string { return db_update(store, id, row) }\n\
+             export function delete(store: i64, id: i64) -> null { let error: string = db_delete(store, id); if (len(error) != 0) { panic(error) } return null }\n\
+             export function update(store: i64, id: i64, row: map<string, string>) -> null { let error: string = db_update(store, id, row); if (len(error) != 0) { panic(error) } return null }\n\
              export function all(store: i64) -> list<map<string, string>> { return db_all(store) }\n\
              export function filter(store: i64, column: string, value: string) -> list<map<string, string>> { return db_filter(store, column, value) }\n\
              export function order(store: i64, column: string, descending: bool) -> list<map<string, string>> { return db_order(store, column, descending) }\n\
              export function page(store: i64, limit: i64, offset: i64) -> list<map<string, string>> { return db_page(store, limit, offset) }\n\
              export function query(store: i64, filter_column: string, filter_value: string, order_column: string, descending: bool, limit: i64, offset: i64) -> list<map<string, string>> { return db_query(store, filter_column, filter_value, order_column, descending, limit, offset) }\n\
-             export function begin(handle: i64) -> string { return db_begin(handle) }\n\
-             export function commit(handle: i64) -> string { return db_commit(handle) }\n\
-             export function rollback(handle: i64) -> string { return db_rollback(handle) }\n\
+             export function begin(handle: i64) -> null { let error: string = db_begin(handle); if (len(error) != 0) { panic(error) } return null }\n\
+             export function commit(handle: i64) -> null { let error: string = db_commit(handle); if (len(error) != 0) { panic(error) } return null }\n\
+             export function rollback(handle: i64) -> null { let error: string = db_rollback(handle); if (len(error) != 0) { panic(error) } return null }\n\
              export function close(handle: i64) -> null { return db_close(handle) }",
         ),
         "json" => Some(
             "export struct Value { raw: string }\n\
-             export function parse(value: string) -> tuple<Value, string> { let error: string = json_validate(value); return (Value { raw: value }, error) }\n\
-             export function get(value: Value, key: string) -> tuple<Value, string> { let result: tuple<string, string> = json_get(value.raw, key); return (Value { raw: result[0] }, result[1]) }\n\
-             export function at(value: Value, index: i64) -> tuple<Value, string> { let result: tuple<string, string> = json_at(value.raw, index); return (Value { raw: result[0] }, result[1]) }\n\
+             export function parse(value: string) -> Value { let error: string = json_validate(value); if (len(error) != 0) { panic(error) } return Value { raw: value } }\n\
+             export function get(value: Value, key: string) -> Value { let result: tuple<string, string> = json_get(value.raw, key); if (len(result[1]) != 0) { panic(result[1]) } return Value { raw: result[0] } }\n\
+             export function at(value: Value, index: i64) -> Value { let result: tuple<string, string> = json_at(value.raw, index); if (len(result[1]) != 0) { panic(result[1]) } return Value { raw: result[0] } }\n\
              export function create_object() -> Value { return Value { raw: json_object_new() } }\n\
              export function create_array() -> Value { return Value { raw: json_array_new() } }\n\
              export function string_value(value: string) -> Value { return Value { raw: json_escape(value) } }\n\
              export function integer(value: i64) -> Value { return Value { raw: \"{value}\" } }\n\
-             export function float_value(value: float) -> tuple<Value, string> { let result: tuple<string, string> = json_float_text(value); return (Value { raw: result[0] }, result[1]) }\n\
+             export function float_value(value: float) -> Value { let result: tuple<string, string> = json_float_text(value); if (len(result[1]) != 0) { panic(result[1]) } return Value { raw: result[0] } }\n\
              export function boolean_value(value: bool) -> Value { if (value) { return Value { raw: \"true\" } } else { return Value { raw: \"false\" } } }\n\
              export function null_value() -> Value { return Value { raw: \"null\" } }\n\
-             export function set(value: Value, key: string, child: Value) -> tuple<Value, string> { let result: tuple<string, string> = json_object_set(value.raw, key, child.raw); return (Value { raw: result[0] }, result[1]) }\n\
-             export function remove(value: Value, key: string) -> tuple<Value, string> { let result: tuple<string, string> = json_object_remove(value.raw, key); return (Value { raw: result[0] }, result[1]) }\n\
-             export function append(value: Value, child: Value) -> tuple<Value, string> { let result: tuple<string, string> = json_array_append(value.raw, child.raw); return (Value { raw: result[0] }, result[1]) }\n\
-             export function set_at(value: Value, index: i64, child: Value) -> tuple<Value, string> { let result: tuple<string, string> = json_array_set(value.raw, index, child.raw); return (Value { raw: result[0] }, result[1]) }\n\
-             export function remove_at(value: Value, index: i64) -> tuple<Value, string> { let result: tuple<string, string> = json_array_remove(value.raw, index); return (Value { raw: result[0] }, result[1]) }\n\
-             export function length(value: Value) -> tuple<i64, string> { return json_size(value.raw) }\n\
-             export function keys(value: Value) -> tuple<Value, string> { let result: tuple<string, string> = json_keys(value.raw); return (Value { raw: result[0] }, result[1]) }\n\
-             export function kind(value: Value) -> tuple<string, string> { return json_kind(value.raw) }\n\
-             export function is_null(value: Value) -> bool { let result: tuple<string, string> = json_kind(value.raw); return len(result[1]) == 0 && result[0] == \"null\" }\n\
-             export function as_string(value: Value) -> tuple<string, string> { return json_string(value.raw) }\n\
-             export function as_i64(value: Value) -> tuple<i64, string> { return json_i64(value.raw) }\n\
-             export function as_float(value: Value) -> tuple<float, string> { return json_float(value.raw) }\n\
-             export function as_boolean(value: Value) -> tuple<bool, string> { return json_bool(value.raw) }\n\
-             export function stringify(value: Value) -> tuple<string, string> { return json_format(value.raw) }\n\
-             export function validate(value: string) -> string { return json_validate(value) }\n\
+             export function set(value: Value, key: string, child: Value) -> Value { let result: tuple<string, string> = json_object_set(value.raw, key, child.raw); if (len(result[1]) != 0) { panic(result[1]) } return Value { raw: result[0] } }\n\
+             export function remove(value: Value, key: string) -> Value { let result: tuple<string, string> = json_object_remove(value.raw, key); if (len(result[1]) != 0) { panic(result[1]) } return Value { raw: result[0] } }\n\
+             export function append(value: Value, child: Value) -> Value { let result: tuple<string, string> = json_array_append(value.raw, child.raw); if (len(result[1]) != 0) { panic(result[1]) } return Value { raw: result[0] } }\n\
+             export function set_at(value: Value, index: i64, child: Value) -> Value { let result: tuple<string, string> = json_array_set(value.raw, index, child.raw); if (len(result[1]) != 0) { panic(result[1]) } return Value { raw: result[0] } }\n\
+             export function remove_at(value: Value, index: i64) -> Value { let result: tuple<string, string> = json_array_remove(value.raw, index); if (len(result[1]) != 0) { panic(result[1]) } return Value { raw: result[0] } }\n\
+             export function length(value: Value) -> i64 { let result: tuple<i64, string> = json_size(value.raw); if (len(result[1]) != 0) { panic(result[1]) } return result[0] }\n\
+             export function keys(value: Value) -> Value { let result: tuple<string, string> = json_keys(value.raw); if (len(result[1]) != 0) { panic(result[1]) } return Value { raw: result[0] } }\n\
+             export function kind(value: Value) -> string { let result: tuple<string, string> = json_kind(value.raw); if (len(result[1]) != 0) { panic(result[1]) } return result[0] }\n\
+             export function is_null(value: Value) -> bool { return kind(value) == \"null\" }\n\
+             export function as_string(value: Value) -> string { let result: tuple<string, string> = json_string(value.raw); if (len(result[1]) != 0) { panic(result[1]) } return result[0] }\n\
+             export function as_i64(value: Value) -> i64 { let result: tuple<i64, string> = json_i64(value.raw); if (len(result[1]) != 0) { panic(result[1]) } return result[0] }\n\
+             export function as_float(value: Value) -> float { let result: tuple<float, string> = json_float(value.raw); if (len(result[1]) != 0) { panic(result[1]) } return result[0] }\n\
+             export function as_boolean(value: Value) -> bool { let result: tuple<bool, string> = json_bool(value.raw); if (len(result[1]) != 0) { panic(result[1]) } return result[0] }\n\
+             export function stringify(value: Value) -> string { let result: tuple<string, string> = json_format(value.raw); if (len(result[1]) != 0) { panic(result[1]) } return result[0] }\n\
+             export function validate(value: string) -> null { let error: string = json_validate(value); if (len(error) != 0) { panic(error) } return null }\n\
              export function escape(value: string) -> string { return json_escape(value) }\n\
-             export function format(value: string) -> tuple<string, string> { return json_format(value) }\n\
-             export function object(value: string) -> tuple<map<string, string>, string> { return json_object(value) }\n\
-             export function string(value: string) -> tuple<string, string> { return json_string(value) }\n\
-             export function i64(value: string) -> tuple<i64, string> { return json_i64(value) }\n\
-             export function boolean(value: string) -> tuple<bool, string> { return json_bool(value) }",
+             export function format(value: string) -> string { let result: tuple<string, string> = json_format(value); if (len(result[1]) != 0) { panic(result[1]) } return result[0] }\n\
+             export function object(value: string) -> map<string, string> { let result: tuple<map<string, string>, string> = json_object(value); if (len(result[1]) != 0) { panic(result[1]) } return result[0] }\n\
+             export function string(value: string) -> string { let result: tuple<string, string> = json_string(value); if (len(result[1]) != 0) { panic(result[1]) } return result[0] }\n\
+             export function i64(value: string) -> i64 { let result: tuple<i64, string> = json_i64(value); if (len(result[1]) != 0) { panic(result[1]) } return result[0] }\n\
+             export function boolean(value: string) -> bool { let result: tuple<bool, string> = json_bool(value); if (len(result[1]) != 0) { panic(result[1]) } return result[0] }",
         ),
         "time" => Some(
             "export function unix_seconds() -> i64 { return time_unix_seconds() }\n\
@@ -379,11 +379,11 @@ fn standard_native_source(name: &str) -> Option<&'static str> {
         "net" => Some(
             "export function bind(address: string, backlog: i64) -> i64 { return tcp_bind(address, backlog) }\n\
              export function accept(listener: i64) -> i64 { return tcp_accept(listener) }\n\
-             export function read(connection: i64, maximum: i64) -> tuple<bytes, string> { return tcp_read(connection, maximum) }\n\
-             export function write(connection: i64, data: bytes) -> string { return tcp_write(connection, data) }\n\
+             export function read(connection: i64, maximum: i64) -> bytes { let result: tuple<bytes, string> = tcp_read(connection, maximum); if (len(result[1]) != 0) { panic(result[1]) } return result[0] }\n\
+             export function write(connection: i64, data: bytes) -> null { let error: string = tcp_write(connection, data); if (len(error) != 0) { panic(error) } return null }\n\
              export function close(connection: i64) -> null { return tcp_close(connection) }\n\
              export function connect(address: string) -> i64 { return tcp_connect(address) }\n\
-             export function timeout(connection: i64, read_ms: i64, write_ms: i64) -> string { return tcp_timeout(connection, read_ms, write_ms) }\n\
+             export function timeout(connection: i64, read_ms: i64, write_ms: i64) -> null { let error: string = tcp_timeout(connection, read_ms, write_ms); if (len(error) != 0) { panic(error) } return null }\n\
              export function local_address(listener: i64) -> string { return tcp_local(listener) }\n\
              export function peer_address(connection: i64) -> string { return tcp_peer(connection) }",
         ),

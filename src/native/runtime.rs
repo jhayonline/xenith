@@ -207,7 +207,7 @@ void xenith_cli_parse(void *raw, void **pos_out, void **opt_out, void **flag_out
         int64_t equal = key_start;
         while (equal < length && text[equal] != '=') equal++;
         XenithSpan key = {text + key_start, equal - key_start};
-        if (!key.n) { *err_out = (unsigned char *)"option name cannot be empty"; *err_len = 27; break; }
+        if (!key.n) { xenith_raise("option name cannot be empty", "XEN300", "CLI Error"); break; }
         if (equal < length) { keys[option_count] = key; values[option_count++] = (XenithSpan){text + equal + 1, length - equal - 1}; continue; }
         if (!is_long && key.n > 1) { for (int64_t j = 0; j < key.n; j++) flags[flag_count++] = (XenithSpan){key.p + j, 1}; continue; }
         if (i + 1 < args->length) {

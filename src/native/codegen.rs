@@ -5312,6 +5312,7 @@ fn lower_inner(
                 );
                 let values: Vec<_> = slots
                     .iter()
+                    .take(3)
                     .map(|s| {
                         let a = b.ins().stack_addr(types::I64, *s, 0);
                         b.ins().load(types::I64, MemFlags::new(), a, 0)
@@ -5323,7 +5324,6 @@ fn lower_inner(
                         Type::List(Box::new(Type::String)),
                         Type::Map(Box::new(Type::String), Box::new(Type::String)),
                         Type::List(Box::new(Type::String)),
-                        Type::String,
                     ]),
                 );
             }

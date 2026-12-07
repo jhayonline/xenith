@@ -166,11 +166,8 @@ function main() -> i32 {
     let address: string = local_address(listener)
     let client: i64 = connect(address)
     let server: i64 = accept(listener)
-    let sent: string = write(client, bytes("hello"))
-    if (len(sent) != 0) { return 10 }
-    let received: tuple<bytes, string> = read(server, 64i64)
-    if (len(received[1]) != 0) { return 20 }
-    let data: bytes = received[0]
+    write(client, bytes("hello"))
+    let data: bytes = read(server, 64i64)
     if (len(data) != 5) { return 30 }
     if (data[0] != 104) { return 40 }
     let peer: string = peer_address(server)
@@ -196,14 +193,16 @@ function main() -> i32 {
     let address: string = local_address(listener)
     let client: i64 = connect(address)
     let server: i64 = accept(listener)
-    let applied: string = timeout(server, 50i64, 50i64)
-    if (len(applied) != 0) { return 10 }
-    let received: tuple<bytes, string> = read(server, 64i64)
-    close(client)
-    close(server)
-    close(listener)
-    if (len(received[1]) == 0) { return 20 }
-    return 42
+    timeout(server, 50i64, 50i64)
+    try {
+        read(server, 64i64)
+        return 20
+    } catch (error) {
+        close(client)
+        close(server)
+        close(listener)
+        return 42
+    }
 }
 
 "#,

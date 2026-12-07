@@ -11,54 +11,26 @@ function main() -> i32 {
 
     try {
         let input = read(arguments[1])
-        if (len(input[1]) != 0) {
-            panic("could not read input file")
-        }
 
-        let decoded = parse_json(input[0])
-        if (len(decoded[1]) != 0) {
-            panic("input must contain valid JSON")
-        }
+        let decoded = parse_json(input)
 
-        let root_kind = kind_of(decoded[0])
-        if (root_kind[0] != "object" || len(root_kind[1]) != 0) {
+        let root_kind = kind_of(decoded)
+        if (root_kind != "object") {
             panic("input must be a JSON object")
         }
 
-        let name_value = get_field(decoded[0], "name")
-        if (len(name_value[1]) != 0) {
-            panic("the name field is missing")
-        }
-        let name = as_string(name_value[0])
-        if (len(name[1]) != 0) {
-            panic("the name field must be a JSON string")
-        }
+        let name_value = get_field(decoded, "name")
+        let name = as_string(name_value)
 
-        let score_value = get_field(decoded[0], "score")
-        if (len(score_value[1]) != 0) {
-            panic("the score field is missing")
-        }
-        let score = as_i64(score_value[0])
-        if (len(score[1]) != 0) {
-            panic("the score field must be a JSON integer")
-        }
+        let score_value = get_field(decoded, "score")
+        let score = as_i64(score_value)
 
-        let escaped_name = escape_json(name[0])
-        let updated_score = score[0] + 2i64
+        let escaped_name = escape_json(name)
+        let updated_score = score + 2i64
         let output = "{{\"name\":{escaped_name},\"score\":{updated_score}}}"
         let output_value = parse_json(output)
-        if (len(output_value[1]) != 0) {
-            panic("could not build output JSON")
-        }
-        let formatted = stringify_json(output_value[0])
-        if (len(formatted[1]) != 0) {
-            panic("could not format output JSON")
-        }
-        let pretty_json = formatted[0]
-        let write_error = write(arguments[2], "{pretty_json}\n")
-        if (len(write_error) != 0) {
-            panic("could not write output file")
-        }
+        let pretty_json = stringify_json(output_value)
+        write(arguments[2], "{pretty_json}\n")
         echo(pretty_json)
         return 0
     } catch (error) {

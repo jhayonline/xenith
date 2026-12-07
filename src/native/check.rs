@@ -1447,7 +1447,6 @@ fn signatures(
                 Type::List(Box::new(Type::String)),
                 Type::Map(Box::new(Type::String), Box::new(Type::String)),
                 Type::List(Box::new(Type::String)),
-                Type::String,
             ]),
         ),
         (

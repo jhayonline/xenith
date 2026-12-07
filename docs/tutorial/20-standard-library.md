@@ -19,32 +19,20 @@ are implemented in the generated native runtime.
 
 ## Error handling conventions
 
-Standard-library operations use the return shape that matches their successful
-result:
-
-- If success produces a value, fallible operations return `(value, error)`.
-  The error is an empty string on success. Check it before using the value.
-- If success has no useful value to return, fallible side-effect operations
-  return an error string. An empty string means success.
-- If the call violates its contract or the runtime cannot safely continue, it
-  raises a catchable Xenith `Error`. Use `try/catch` for these failures.
-- Lookup APIs use a boolean `found` field when absence is normal. For example,
-  `std::env.get` returns `(value, found)`; the boolean is not an error flag.
-
-This means a file read returns `(contents, error)`, while a file write returns
-an error string. Both are checked with `len(result[1]) == 0` or
-`len(error) == 0`. Database connection and prepared-statement failures raise
-catchable errors; APIs that return error strings or `(value, error)` keep those
-shapes as documented.
+Fallible standard-library calls return their successful value directly and
+raise a catchable Xenith `Error` on failure. Side-effect calls return `null` on
+success. Use `try/catch` when a program can recover from an I/O, parsing,
+database, network, or process-launch failure. Tuples remain for ordinary
+results with multiple parts, such as `(value, found)` for an optional
+environment variable or `(status, stdout, stderr)` for a completed subprocess.
+Those fields are data, not error indicators.
 
 ## Data and storage
 
 - **`std::json`** validates JSON, pretty-prints arbitrary JSON with `format`,
   returns a quoted JSON string from `escape`, decodes objects, and converts
-  string, integer, and boolean scalar values. `format` returns a
-  `tuple<string, string>` containing formatted JSON and an error string; valid
-  input is formatted with two-space indentation, while invalid input returns
-  an error. `parse` returns an immutable `Value` view over a JSON value;
+  string, integer, floating-point, and boolean scalar values. `parse` returns
+  an immutable `Value` view over a JSON value;
   `get` and `at` traverse object fields and array elements recursively. Create
   objects and arrays with `create_object` and `create_array`; update them with
   `set`, object `remove`, `append`, `set_at`, and array `remove_at`. `length` counts object fields or
@@ -52,9 +40,9 @@ shapes as documented.
   with `at`. Create scalar values with `string_value`, `integer`,
   `float_value`, `boolean_value`, and `null_value`. Use `kind`, `is_null`,
   `as_string`, `as_i64`, `as_float`, and `as_boolean` to inspect and read
-  values. `stringify` produces formatted JSON.
-  Access, mutation, and conversion helpers return `(value, error)` tuples.
-  These operations return new immutable values, leaving the original intact.
+  values. `stringify` produces formatted JSON. Access, mutation, conversion,
+  validation, and formatting failures raise catchable errors. These operations
+  return new immutable values, leaving the original intact.
   Parsing and traversal validate nested containers iteratively, without a fixed
   nesting-depth limit. `Value` remains an immutable source-text view, so each
   traversal scans the source text; this keeps the representation simple and
@@ -66,28 +54,36 @@ shapes as documented.
   for a row and false when the statement is done. Read result columns by
   0-based index with `column_i64`, `column_float`, `column_string`, and
   `column_is_null`; use `reset` to reuse a statement and `finalize` when done.
-  Create schemas with SQL. Prepared statement failures raise catchable runtime
-  errors. Bind user-provided values instead of interpolating them into SQL.
+  Create schemas with SQL. Database failures, including SQL execution and
+  transaction failures, raise catchable errors. Bind user-provided values
+  instead of interpolating them into SQL.
 - **`std::config`** reads application configuration.
 
 ## Operating system and network
 
-- **`std::fs`** reads, writes, and manages files and directories.
-- **`std::env`** reads process arguments and environment variables.
+- **`std::fs`** reads, writes, and manages files and directories. Reads return
+  contents directly; writes and directory changes return `null` on success.
+  File and directory failures raise catchable errors.
+- **`std::env`** reads process arguments and environment variables. `get`
+  returns `(value, found)` because an unset variable is a normal lookup result;
+  `cwd` returns a string and raises if it cannot read the working directory.
 - **`std::cli`** parses `std::env.args()` into positional arguments, valued
   options, and flags. It accepts `--key=value`, `--key value`, short options,
-  grouped short flags, and `--` to end option parsing. `parse` returns a tuple
-  of positional arguments, an option map, flags, and an error string. Repeated
-  options use the last value; short option names are one-character keys such as
-  `"n"`. Use `--key=value` when a value begins with `-`.
+  grouped short flags, and `--` to end option parsing. `parse` returns the
+  tuple `(positionals, options, flags)` and raises on malformed arguments.
+  Repeated options use the last value; short option names are one-character
+  keys such as `"n"`. Use `--key=value` when a value begins with `-`.
 - **`std::io`** reads all standard input and writes to standard output or
-  standard error. Writes return an empty string on success or an error message.
+  standard error. Read and write failures raise catchable errors; writes return
+  `null` on success.
 - **`std::process`** runs a program directly with an argument list (without a
   shell), captures stdout and stderr, and reports its exit status. `run` returns
-  `(status, stdout, stderr, error)`; a launch or capture error uses status `-1`.
+  `(status, stdout, stderr)`; launch or capture failures raise. A nonzero child
+  exit status is a normal result and does not raise.
 - **`std::net`** provides raw TCP listeners and connections, byte reads and
-  writes, timeouts, and local and peer addresses. It does not implement
-  application protocols.
+  writes, timeouts, and local and peer addresses. Fallible operations raise
+  catchable errors; successful writes and timeout changes return `null`. It
+  does not implement application protocols.
 - **`std::time`** provides Unix seconds and milliseconds, monotonic elapsed
   milliseconds, and millisecond sleep. Use monotonic time for measuring
   durations; Unix time can change when the system clock is adjusted.

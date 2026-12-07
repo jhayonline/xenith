@@ -25,7 +25,6 @@ grab { args } from "std::env"
 grab { parse, has_flag, option } from "std::cli"
 function main() -> i32 {
     let parsed = parse(args())
-    if (len(parsed[3]) != 0) { return 1 }
     if (!has_flag(parsed[2], "verbose")) { return 2 }
     if (!has_flag(parsed[2], "a") || !has_flag(parsed[2], "b") || !has_flag(parsed[2], "c")) { return 3 }
     if (option(parsed[1], "output", "") != "new name.txt") { return 4 }
@@ -70,9 +69,7 @@ fn cli_reports_malformed_options_without_crashing() {
 grab { args } from "std::env"
 grab { parse } from "std::cli"
 function main() -> i32 {
-    let parsed = parse(args())
-    if (len(parsed[3]) == 0) { return 1 }
-    return 0
+    try { parse(args()) return 1 } catch (error) { return 0 }
 }
 "#;
     let executable = compile(source, dir.path(), "invalid_option");
@@ -93,9 +90,9 @@ fn standard_io_reads_stdin_and_writes_stdout_and_stderr() {
 grab { read_stdin, write_stdout_line, write_stderr_line } from "std::io"
 function main() -> i32 {
     let input = read_stdin()
-    if (len(input[1]) != 0 || input[0] != "payload") { return 1 }
-    if (len(write_stdout_line("out")) != 0) { return 2 }
-    if (len(write_stderr_line("err")) != 0) { return 3 }
+    if (input != "payload") { return 1 }
+    write_stdout_line("out")
+    write_stderr_line("err")
     return 0
 }
 "#;
@@ -138,12 +135,10 @@ function main() -> i32 {{
     let no_args: list<string> = []
     let arguments: list<string> = ["one argument; still one"]
     let child = run("{}", arguments)
-    if (len(child[3]) != 0) {{ return 1 }}
     if (child[0] != 7) {{ return 2 }}
     if (child[1] != "one argument; still one\n") {{ return 3 }}
     if (len(child[2]) != 120000) {{ return 4 }}
-    let missing = run("/definitely/not/a/xenith-command", no_args)
-    if (len(missing[3]) == 0 || missing[0] != -1) {{ return 5 }}
+    try {{ run("/definitely/not/a/xenith-command", no_args) return 5 }} catch (error) {{ }}
     return 0
 }}
 "#,

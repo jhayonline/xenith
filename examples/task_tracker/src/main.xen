@@ -14,15 +14,13 @@ function main() -> i32 {
         let command = arguments[1]
 
         if (command == "init") {
-            let error = execute(database, "CREATE TABLE IF NOT EXISTS tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, description TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0)")
-            if (len(error) != 0) { panic(error) }
+            execute(database, "CREATE TABLE IF NOT EXISTS tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, description TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0)")
             close(database)
             echo("initialized tasks.db")
             return 0
         }
 
-        let schema_error = execute(database, "CREATE TABLE IF NOT EXISTS tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, description TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0)")
-        if (len(schema_error) != 0) { panic(schema_error) }
+        execute(database, "CREATE TABLE IF NOT EXISTS tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, description TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0)")
         if (command == "add") {
             if (len(arguments) != 3) {
                 close(database)
@@ -62,18 +60,18 @@ function main() -> i32 {
                 echo("usage: task_tracker done <id>")
                 return 2
             }
-            let parsed_id = parse_i64(arguments[2])
-            if (len(parsed_id[1]) != 0) {
+            let mut parsed_id: i64 = 0i64
+            try { parsed_id = parse_i64(arguments[2]) } catch (error) {
                 close(database)
                 echo("task id must be an integer")
                 return 2
             }
             let statement: i64 = prepare(database, "UPDATE tasks SET done = ?1 WHERE id = ?2")
             bind_i64(statement, 1, 1i64)
-            bind_i64(statement, 2, parsed_id[0])
+            bind_i64(statement, 2, parsed_id)
             step(statement)
             finalize(statement)
-            let task_id = parsed_id[0]
+            let task_id = parsed_id
             close(database)
             echo("marked task {task_id} done")
             return 0
