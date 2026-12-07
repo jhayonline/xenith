@@ -27,6 +27,7 @@ syn keyword xenithConditional if else match
 syn keyword xenithRepeat for while in
 syn keyword xenithStatement return panic
 syn keyword xenithBranch skip stop
+syn keyword xenithException try catch
 syn keyword xenithInclude grab from export
 syn keyword xenithConversion as
 
@@ -51,10 +52,9 @@ syn match xenithNumber "\<\d\+\>"
 syn match xenithFloat "\<\d\+\.\d*"
 
 " --- Built-ins ------------------------------------------------------------
-syn keyword xenithBuiltin echo len map filter find contains validate
-
 " --- Functions ------------------------------------------------------------
 syn match xenithFunctionCall "\<\w\+\ze\s*("
+syn match xenithBuiltin "\<\%(echo\|len\|map\|filter\|find\|contains\|append\|remove\|validate\)\>\ze\s*("
 " A field after a dot reads as a member, not a call.
 syn match xenithMember "\.\zs\w\+"
 
@@ -81,6 +81,7 @@ hi def link xenithConditional   Conditional
 hi def link xenithRepeat        Repeat
 hi def link xenithStatement     Statement
 hi def link xenithBranch        Statement
+hi def link xenithException     Exception
 hi def link xenithInclude       Include
 hi def link xenithConversion    Keyword
 

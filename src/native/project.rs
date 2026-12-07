@@ -1,6 +1,6 @@
 use super::{
     NativeError,
-    syntax::{self, Diagnostic, Program},
+    syntax::{self, Diagnostic, Enum, Expr, Function, Program, Stmt, Struct, Type},
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -119,20 +119,46 @@ fn load_module(
                     }],
                 ));
             }
+            let exported_functions: HashSet<String> = dependency
+                .functions
+                .iter()
+                .filter(|item| item.exported)
+                .map(|item| item.name.clone())
+                .collect();
+            let exported_types: HashSet<String> = dependency
+                .structs
+                .iter()
+                .filter(|item| item.exported)
+                .map(|item| item.name.clone())
+                .chain(
+                    dependency
+                        .enums
+                        .iter()
+                        .filter(|item| item.exported)
+                        .map(|item| item.name.clone()),
+                )
+                .collect();
             for function in dependency.functions.iter().filter(|item| item.exported) {
-                let mut function = function.clone();
-                function.name = format!("{namespace}__{}", function.name);
-                functions.push(function);
+                functions.push(namespace_function(
+                    function.clone(),
+                    namespace,
+                    &exported_functions,
+                    &exported_types,
+                ));
             }
             for structure in dependency.structs.iter().filter(|item| item.exported) {
-                let mut structure = structure.clone();
-                structure.name = format!("{namespace}__{}", structure.name);
-                structs.push(structure);
+                structs.push(namespace_struct(
+                    structure.clone(),
+                    namespace,
+                    &exported_types,
+                ));
             }
             for enumeration in dependency.enums.iter().filter(|item| item.exported) {
-                let mut enumeration = enumeration.clone();
-                enumeration.name = format!("{namespace}__{}", enumeration.name);
-                enums.push(enumeration);
+                enums.push(namespace_enum(
+                    enumeration.clone(),
+                    namespace,
+                    &exported_types,
+                ));
             }
             continue;
         }
@@ -237,6 +263,253 @@ fn load_module(
     };
     cache.insert(path, program.clone());
     Ok(program)
+}
+
+fn qualified_name(namespace: &str, name: &str) -> String {
+    format!("{namespace}__{name}")
+}
+
+fn namespace_type(ty: &mut Type, namespace: &str, exported_types: &HashSet<String>) {
+    match ty {
+        Type::Named(name) if exported_types.contains(name) => {
+            *name = qualified_name(namespace, name);
+        }
+        Type::List(element) => namespace_type(element, namespace, exported_types),
+        Type::Map(key, value) => {
+            namespace_type(key, namespace, exported_types);
+            namespace_type(value, namespace, exported_types);
+        }
+        Type::Tuple(elements) => {
+            for element in elements {
+                namespace_type(element, namespace, exported_types);
+            }
+        }
+        Type::Function(parameters, result) => {
+            for parameter in parameters {
+                namespace_type(parameter, namespace, exported_types);
+            }
+            namespace_type(result, namespace, exported_types);
+        }
+        _ => {}
+    }
+}
+
+fn namespace_struct(
+    mut structure: Struct,
+    namespace: &str,
+    exported_types: &HashSet<String>,
+) -> Struct {
+    structure.name = qualified_name(namespace, &structure.name);
+    for field in &mut structure.fields {
+        namespace_type(&mut field.ty, namespace, exported_types);
+    }
+    structure
+}
+
+fn namespace_enum(
+    mut enumeration: Enum,
+    namespace: &str,
+    exported_types: &HashSet<String>,
+) -> Enum {
+    enumeration.name = qualified_name(namespace, &enumeration.name);
+    for variant in &mut enumeration.variants {
+        for payload in &mut variant.payload {
+            namespace_type(payload, namespace, exported_types);
+        }
+    }
+    enumeration
+}
+
+fn namespace_function(
+    mut function: Function,
+    namespace: &str,
+    exported_functions: &HashSet<String>,
+    exported_types: &HashSet<String>,
+) -> Function {
+    function.name = qualified_name(namespace, &function.name);
+    for parameter in &mut function.params {
+        namespace_type(&mut parameter.ty, namespace, exported_types);
+    }
+    namespace_type(&mut function.result, namespace, exported_types);
+    namespace_statements(
+        &mut function.body,
+        namespace,
+        exported_functions,
+        exported_types,
+    );
+    function
+}
+
+fn namespace_statements(
+    statements: &mut [Stmt],
+    namespace: &str,
+    exported_functions: &HashSet<String>,
+    exported_types: &HashSet<String>,
+) {
+    for statement in statements {
+        match statement {
+            Stmt::While { condition, body } => {
+                namespace_expr(condition, namespace, exported_functions, exported_types);
+                namespace_statements(body, namespace, exported_functions, exported_types);
+            }
+            Stmt::For {
+                init,
+                condition,
+                step,
+                body,
+            } => {
+                namespace_statements(
+                    std::slice::from_mut(init.as_mut()),
+                    namespace,
+                    exported_functions,
+                    exported_types,
+                );
+                namespace_expr(condition, namespace, exported_functions, exported_types);
+                namespace_statements(
+                    std::slice::from_mut(step.as_mut()),
+                    namespace,
+                    exported_functions,
+                    exported_types,
+                );
+                namespace_statements(body, namespace, exported_functions, exported_types);
+            }
+            Stmt::ForIn { iterable, body, .. } => {
+                namespace_expr(iterable, namespace, exported_functions, exported_types);
+                namespace_statements(body, namespace, exported_functions, exported_types);
+            }
+            Stmt::If {
+                condition,
+                then_body,
+                else_body,
+            } => {
+                namespace_expr(condition, namespace, exported_functions, exported_types);
+                namespace_statements(then_body, namespace, exported_functions, exported_types);
+                namespace_statements(else_body, namespace, exported_functions, exported_types);
+            }
+            Stmt::Let { ty, value, .. } => {
+                if let Some(ty) = ty {
+                    namespace_type(ty, namespace, exported_types);
+                }
+                namespace_expr(value, namespace, exported_functions, exported_types);
+            }
+            Stmt::Assign { value, .. } | Stmt::Return(value) | Stmt::Expr(value) => {
+                namespace_expr(value, namespace, exported_functions, exported_types);
+            }
+            Stmt::IndexAssign { base, index, value } => {
+                namespace_expr(base, namespace, exported_functions, exported_types);
+                namespace_expr(index, namespace, exported_functions, exported_types);
+                namespace_expr(value, namespace, exported_functions, exported_types);
+            }
+            Stmt::Panic { value, .. } => {
+                namespace_expr(value, namespace, exported_functions, exported_types);
+            }
+            Stmt::TryCatch {
+                body, catch_body, ..
+            } => {
+                namespace_statements(body, namespace, exported_functions, exported_types);
+                namespace_statements(catch_body, namespace, exported_functions, exported_types);
+            }
+            Stmt::Stop | Stmt::Skip => {}
+        }
+    }
+}
+
+fn namespace_expr(
+    expression: &mut Expr,
+    namespace: &str,
+    exported_functions: &HashSet<String>,
+    exported_types: &HashSet<String>,
+) {
+    match expression {
+        Expr::Int(_, ty) => namespace_type(ty, namespace, exported_types),
+        Expr::List(values, _) | Expr::Tuple(values) => {
+            for value in values {
+                namespace_expr(value, namespace, exported_functions, exported_types);
+            }
+        }
+        Expr::Map(entries, _) => {
+            for (key, value) in entries {
+                namespace_expr(key, namespace, exported_functions, exported_types);
+                namespace_expr(value, namespace, exported_functions, exported_types);
+            }
+        }
+        Expr::Closure {
+            params,
+            result,
+            body,
+            ..
+        } => {
+            for parameter in params {
+                namespace_type(&mut parameter.ty, namespace, exported_types);
+            }
+            namespace_type(result, namespace, exported_types);
+            namespace_expr(body, namespace, exported_functions, exported_types);
+        }
+        Expr::EnumVariant {
+            enum_name,
+            arguments,
+            ..
+        } => {
+            if exported_types.contains(enum_name) {
+                *enum_name = qualified_name(namespace, enum_name);
+            }
+            for argument in arguments {
+                namespace_expr(argument, namespace, exported_functions, exported_types);
+            }
+        }
+        Expr::Match { subject, arms } => {
+            namespace_expr(subject, namespace, exported_functions, exported_types);
+            for arm in arms {
+                if let Some(enum_name) = &mut arm.enum_name
+                    && exported_types.contains(enum_name)
+                {
+                    *enum_name = qualified_name(namespace, enum_name);
+                }
+                namespace_expr(&mut arm.body, namespace, exported_functions, exported_types);
+            }
+        }
+        Expr::Call {
+            name, arguments, ..
+        } => {
+            if exported_functions.contains(name) {
+                *name = qualified_name(namespace, name);
+            }
+            for argument in arguments {
+                namespace_expr(argument, namespace, exported_functions, exported_types);
+            }
+        }
+        Expr::StructLiteral { name, fields } => {
+            if exported_types.contains(name) {
+                *name = qualified_name(namespace, name);
+            }
+            for (_, value) in fields {
+                namespace_expr(value, namespace, exported_functions, exported_types);
+            }
+        }
+        Expr::Field { base, .. } => {
+            namespace_expr(base, namespace, exported_functions, exported_types);
+        }
+        Expr::Index { base, index, .. } => {
+            namespace_expr(base, namespace, exported_functions, exported_types);
+            namespace_expr(index, namespace, exported_functions, exported_types);
+        }
+        Expr::Neg(value) | Expr::Not(value) => {
+            namespace_expr(value, namespace, exported_functions, exported_types);
+        }
+        Expr::Logical(left, _, right)
+        | Expr::Compare(left, _, right)
+        | Expr::Binary(left, _, right, _) => {
+            namespace_expr(left, namespace, exported_functions, exported_types);
+            namespace_expr(right, namespace, exported_functions, exported_types);
+        }
+        Expr::Float(_)
+        | Expr::Bool(_)
+        | Expr::Null
+        | Expr::String(_)
+        | Expr::Interpolated(_, _)
+        | Expr::Name(_)
+        | Expr::Bytes(_, _) => {}
+    }
 }
 
 fn standard_native_source(name: &str) -> Option<&'static str> {

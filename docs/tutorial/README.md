@@ -79,6 +79,10 @@ The [`data_summary` example](../../examples/data_summary/README.md) combines a
 generic function, captured threshold, `filter`/`map`, and explicit SQLite
 resource cleanup in one compiled data program.
 
+The [`json_db_tool` example](../../examples/json_db_tool/README.md) combines
+JSON traversal and construction with SQLite prepared statements, transactional
+imports, CLI commands, and rollback and resource cleanup after a failed batch.
+
 ## Error handling
 
 Use `try` and `catch` to recover from runtime errors. The catch binding is an

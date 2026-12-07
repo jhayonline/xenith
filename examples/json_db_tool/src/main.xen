@@ -1,0 +1,189 @@
+grab * as env from "std::env"
+grab * as fs from "std::fs"
+grab * as json from "std::json"
+grab * as db from "std::db"
+
+struct Record {
+    name: string,
+    score: i64
+}
+
+function ignore_finalize(statement: i64) -> null {
+    try { db.finalize(statement) } catch (error) { }
+    return null
+}
+
+function ignore_rollback(database: i64) -> null {
+    try { db.rollback(database) } catch (error) { }
+    return null
+}
+
+function ignore_close(database: i64) -> null {
+    try { db.close(database) } catch (error) { }
+    return null
+}
+
+function read_records(path: string) -> list<Record> {
+    let input = fs.read(path)
+    let root = json.parse(input)
+    if (json.kind(root) != "array") {
+        panic("input JSON must be an array of records")
+    }
+
+    let mut records: list<Record> = []
+    let count: i64 = json.length(root)
+    let mut index: i64 = 0i64
+    while (index < count) {
+        let value = json.at(root, index)
+        if (json.kind(value) != "object") {
+            panic("each record must be a JSON object")
+        }
+        let name_value = json.get(value, "name")
+        let score_value = json.get(value, "score")
+        if (json.kind(name_value) != "string" || json.is_null(score_value) || json.kind(score_value) != "number") {
+            panic("each record needs a string name and integer score")
+        }
+        let name: string = json.as_string(name_value)
+        let score: i64 = json.as_i64(score_value)
+        records = append(records, Record { name: name, score: score })
+        index = index + 1i64
+    }
+    return records
+}
+
+function ensure_schema(database: i64) -> null {
+    db.execute(database, "CREATE TABLE IF NOT EXISTS records (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, score INTEGER NOT NULL)")
+    return null
+}
+
+function import_records(input_path: string, database_path: string) -> i32 {
+    let records: list<Record> = read_records(input_path)
+    let mut database: i64 = db.open(database_path)
+    let mut statement: i64 = 0i64
+    let mut transaction: bool = false
+
+    try {
+        ensure_schema(database)
+        db.begin(database)
+        transaction = true
+        statement = db.prepare(database, "INSERT INTO records (name, score) VALUES (?1, ?2)")
+        for (record in records) {
+            db.bind_string(statement, 1, record.name)
+            db.bind_i64(statement, 2, record.score)
+            db.step(statement)
+            db.reset(statement)
+        }
+        db.finalize(statement)
+        statement = 0i64
+        db.commit(database)
+        transaction = false
+        db.close(database)
+        database = 0i64
+        let count: i64 = i64(len(records))
+        echo("imported {count} records")
+        return 0
+    } catch (error) {
+        if (statement != 0i64) { ignore_finalize(statement) }
+        if (transaction) { ignore_rollback(database) }
+        if (database != 0i64) { ignore_close(database) }
+        echo("import failed")
+        echo(error.message)
+        return 1
+    }
+}
+
+function list_records(database_path: string) -> i32 {
+    let mut database: i64 = db.open(database_path)
+    let mut statement: i64 = 0i64
+    try {
+        ensure_schema(database)
+        statement = db.prepare(database, "SELECT name, score FROM records ORDER BY id")
+        while (db.step(statement)) {
+            let name: string = db.column_string(statement, 0)
+            let score: i64 = db.column_i64(statement, 1)
+            echo("{name}\t{score}")
+        }
+        db.finalize(statement)
+        statement = 0i64
+        db.close(database)
+        database = 0i64
+        return 0
+    } catch (error) {
+        if (statement != 0i64) { ignore_finalize(statement) }
+        if (database != 0i64) { ignore_close(database) }
+        echo("list failed")
+        echo(error.message)
+        return 1
+    }
+}
+
+function export_records(database_path: string, output_path: string) -> i32 {
+    let mut database: i64 = db.open(database_path)
+    let mut statement: i64 = 0i64
+    let mut records = json.create_array()
+    try {
+        ensure_schema(database)
+        statement = db.prepare(database, "SELECT name, score FROM records ORDER BY id")
+        while (db.step(statement)) {
+            let name: string = db.column_string(statement, 0)
+            let score: i64 = db.column_i64(statement, 1)
+            let mut record = json.create_object()
+            record = json.set(record, "name", json.string_value(name))
+            record = json.set(record, "score", json.integer(score))
+            records = json.append(records, record)
+        }
+        db.finalize(statement)
+        statement = 0i64
+        db.close(database)
+        database = 0i64
+        let output = json.stringify(records)
+        fs.write(output_path, "{output}\n")
+        let count: i64 = json.length(records)
+        echo("exported {count} records")
+        return 0
+    } catch (error) {
+        if (statement != 0i64) { ignore_finalize(statement) }
+        if (database != 0i64) { ignore_close(database) }
+        echo("export failed")
+        echo(error.message)
+        return 1
+    }
+}
+
+function main() -> i32 {
+    let arguments = env.args()
+    if (len(arguments) < 2) {
+        echo("usage: json_db_tool <import|list|export> ...")
+        return 2
+    }
+
+    let command = arguments[1]
+    try {
+        if (command == "import") {
+            if (len(arguments) != 4) {
+                echo("usage: json_db_tool import <input.json> <database.db>")
+                return 2
+            }
+            return import_records(arguments[2], arguments[3])
+        }
+        if (command == "list") {
+            if (len(arguments) != 3) {
+                echo("usage: json_db_tool list <database.db>")
+                return 2
+            }
+            return list_records(arguments[2])
+        }
+        if (command == "export") {
+            if (len(arguments) != 4) {
+                echo("usage: json_db_tool export <database.db> <output.json>")
+                return 2
+            }
+            return export_records(arguments[2], arguments[3])
+        }
+        echo("unknown command: {command}")
+        return 2
+    } catch (error) {
+        echo(error.message)
+        return 1
+    }
+}
