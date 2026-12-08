@@ -153,6 +153,229 @@ impl WorkspaceIndex {
         locations
     }
 
+    /// Search project declarations using a case-insensitive substring or
+    /// subsequence match, preferring exact and prefix matches.
+    #[allow(deprecated)]
+    pub fn workspace_symbols(&self, query: &str) -> Vec<SymbolInformation> {
+        let query = query.trim().to_lowercase();
+        let mut matches = Vec::new();
+        for module in self.modules.values() {
+            for symbol in &module.analysis.symbols {
+                if !matches!(
+                    symbol.kind,
+                    SymbolKind::FUNCTION
+                        | SymbolKind::STRUCT
+                        | SymbolKind::ENUM
+                        | SymbolKind::ENUM_MEMBER
+                ) {
+                    continue;
+                }
+                let name = symbol.name.to_lowercase();
+                let Some(rank) = symbol_match_rank(&name, &query) else {
+                    continue;
+                };
+                let container_name = if symbol.kind == SymbolKind::ENUM_MEMBER {
+                    module
+                        .analysis
+                        .symbols
+                        .iter()
+                        .filter(|parent| {
+                            parent.kind == SymbolKind::ENUM
+                                && parent.full_span.start <= symbol.span.start
+                                && symbol.span.end <= parent.full_span.end
+                        })
+                        .min_by_key(|parent| parent.full_span.end - parent.full_span.start)
+                        .map(|parent| parent.name.clone())
+                } else {
+                    None
+                };
+                let Ok(uri) = Url::from_file_path(&module.path) else {
+                    continue;
+                };
+                matches.push((
+                    rank,
+                    symbol.name.to_lowercase(),
+                    SymbolInformation {
+                        name: symbol.name.clone(),
+                        kind: symbol.kind,
+                        tags: None,
+                        deprecated: None,
+                        location: Location {
+                            uri,
+                            range: range(&module.source, symbol.span),
+                        },
+                        container_name,
+                    },
+                ));
+            }
+        }
+        matches.sort_by(|left, right| {
+            left.0
+                .cmp(&right.0)
+                .then_with(|| left.1.cmp(&right.1))
+                .then_with(|| {
+                    left.2
+                        .location
+                        .uri
+                        .as_str()
+                        .cmp(right.2.location.uri.as_str())
+                })
+        });
+        matches
+            .into_iter()
+            .take(200)
+            .map(|(_, _, symbol)| symbol)
+            .collect()
+    }
+
+    /// Return a reason when renaming this identity would introduce a name
+    /// collision in its declaration or an importing module.
+    pub fn rename_conflict(&self, id: &SymbolId, new_name: &str) -> Option<String> {
+        let module = self.modules.get(&id.path)?;
+        if id.kind == "ImportAlias" {
+            let program = module.program.as_ref()?;
+            let declaration_collision = module.analysis.symbols.iter().any(|other| {
+                other.name == new_name
+                    && matches!(
+                        other.kind,
+                        SymbolKind::FUNCTION | SymbolKind::STRUCT | SymbolKind::ENUM
+                    )
+            });
+            let import_collision = program.imports.iter().any(|import| {
+                import.names.iter().any(|binding| {
+                    binding.local == new_name
+                        && import_name_spans(module, &import.path, binding)
+                            .and_then(|(_, alias_span)| alias_span)
+                            .is_none_or(|span| span.start != id.start || span.end != id.end)
+                })
+            });
+            return (declaration_collision || import_collision)
+                .then(|| format!("`{new_name}` is already imported or declared in this module"));
+        }
+        if id.kind == format!("{:?}", SymbolKind::VARIABLE) {
+            let declaration = module
+                .analysis
+                .symbols
+                .iter()
+                .find(|symbol| symbol.span.start == id.start && symbol.span.end == id.end)?;
+            let function = module
+                .analysis
+                .symbols
+                .iter()
+                .filter(|symbol| {
+                    symbol.kind == SymbolKind::FUNCTION
+                        && symbol.full_span.start <= declaration.span.start
+                        && declaration.span.end <= symbol.full_span.end
+                })
+                .min_by_key(|symbol| symbol.full_span.end - symbol.full_span.start)?;
+            let body_scope = function_body_scope(&module.analysis, function)?;
+            let declaration_scope = if declaration.span.start < body_scope.start {
+                body_scope
+            } else {
+                module.analysis.local_scope(declaration, function)?
+            };
+            let parameter_conflict = module.analysis.symbols.iter().any(|other| {
+                other.kind == SymbolKind::VARIABLE
+                    && other.name == new_name
+                    && other.span != declaration.span
+                    && function.full_span.start <= other.span.start
+                    && other.span.end <= function.full_span.end
+                    && (if other.span.start < body_scope.start {
+                        body_scope
+                    } else {
+                        module
+                            .analysis
+                            .local_scope(other, function)
+                            .unwrap_or(function.full_span)
+                    }) == declaration_scope
+            });
+            return parameter_conflict
+                .then(|| format!("`{new_name}` is already declared in this function scope"));
+        }
+
+        if id.kind == format!("{:?}", SymbolKind::FIELD) {
+            let declaration = module
+                .analysis
+                .symbols
+                .iter()
+                .find(|symbol| symbol.span.start == id.start && symbol.span.end == id.end)?;
+            let owner = module.analysis.symbols.iter().find(|owner| {
+                owner.kind == SymbolKind::STRUCT
+                    && owner.full_span.start <= declaration.span.start
+                    && declaration.span.end <= owner.full_span.end
+            })?;
+            return module
+                .analysis
+                .symbols
+                .iter()
+                .any(|other| {
+                    other.kind == SymbolKind::FIELD
+                        && other.name == new_name
+                        && other.span != declaration.span
+                        && owner.full_span.start <= other.span.start
+                        && other.span.end <= owner.full_span.end
+                })
+                .then(|| format!("struct `{}` already has a `{new_name}` field", owner.name));
+        }
+
+        let declaration = module
+            .analysis
+            .symbols
+            .iter()
+            .find(|symbol| symbol.span.start == id.start && symbol.span.end == id.end)?;
+        let collision = module.analysis.symbols.iter().any(|other| {
+            other.span != declaration.span
+                && other.name == new_name
+                && matches!(
+                    other.kind,
+                    SymbolKind::FUNCTION | SymbolKind::STRUCT | SymbolKind::ENUM
+                )
+        });
+        if collision {
+            return Some(format!("`{new_name}` is already declared in this module"));
+        }
+
+        for importer in self.modules.values() {
+            let Some(program) = &importer.program else {
+                continue;
+            };
+            for import in &program.imports {
+                let Some(target_path) = resolve_import_path(&importer.path, &import.path) else {
+                    continue;
+                };
+                if target_path != id.path {
+                    continue;
+                }
+                for binding in &import.names {
+                    if binding.original != id.name {
+                        continue;
+                    }
+                    let resulting_local = if binding.local == binding.original {
+                        new_name
+                    } else {
+                        &binding.local
+                    };
+                    let collision =
+                        importer.analysis.symbols.iter().any(|other| {
+                            other.name == resulting_local
+                                && matches!(
+                                    other.kind,
+                                    SymbolKind::FUNCTION | SymbolKind::STRUCT | SymbolKind::ENUM
+                                )
+                        }) || import_names_conflict(program, import, binding, resulting_local);
+                    if collision {
+                        return Some(format!(
+                            "renaming `{}` to `{new_name}` conflicts with `{resulting_local}` in `{}`",
+                            id.name,
+                            importer.path.display()
+                        ));
+                    }
+                }
+            }
+        }
+        None
+    }
+
     pub fn member_type(&self, path: &Path, receiver: &str, offset: usize) -> Option<Type> {
         let module = self.modules.get(&canonical_or_original(path))?;
         infer_variable_type(module, receiver, offset, Some(self))
@@ -234,7 +457,7 @@ impl WorkspaceIndex {
                 return standard_items(&import.path);
             }
             let Some(Type::Named(type_name)) =
-                infer_variable_type(module, receiver, offset, Some(self))
+                infer_member_receiver_type(self, module, receiver, offset)
             else {
                 return Vec::new();
             };
@@ -340,9 +563,9 @@ impl WorkspaceIndex {
             {
                 return self.imported_symbol(module, &import.path, &token.text);
             }
-            if let Some(receiver) = namespace {
+            if namespace.is_some() {
                 if let Some(Type::Named(type_name)) =
-                    infer_variable_type(module, receiver, token.span.start, Some(self))
+                    infer_receiver_type(self, module, index.saturating_sub(2), token.span.start, 0)
                 {
                     if let Some((owner, actual_type)) = self.resolve_type_module(module, &type_name)
                     {
@@ -351,6 +574,20 @@ impl WorkspaceIndex {
                 }
             }
             return None;
+        }
+        if token_is_struct_literal_field(&module.analysis.tokens, index) {
+            if let Some((type_name, type_offset)) =
+                struct_literal_type_before(&module.analysis.tokens, index)
+            {
+                if let Some(type_id) = self.resolve_named_symbol(module, &type_name, type_offset) {
+                    if let Some((owner, type_symbol)) = self.definition(&type_id) {
+                        return self.field_id(owner, &type_symbol.name, &token.text);
+                    }
+                }
+                if let Some((owner, actual_type)) = self.resolve_type_module(module, &type_name) {
+                    return self.field_id(owner, &actual_type, &token.text);
+                }
+            }
         }
         if prev.is_some_and(|token| token.text == ":")
             && index
@@ -435,12 +672,24 @@ impl WorkspaceIndex {
     ) -> Option<SymbolId> {
         let path = resolve_import_path(&from.path, import_path)?;
         let module = self.modules.get(&path)?;
+        let program = module.program.as_ref()?;
         let symbol = module.analysis.symbols.iter().find(|symbol| {
             symbol.name == name
-                && matches!(
-                    symbol.kind,
-                    SymbolKind::FUNCTION | SymbolKind::STRUCT | SymbolKind::ENUM
-                )
+                && match symbol.kind {
+                    SymbolKind::FUNCTION => program
+                        .functions
+                        .iter()
+                        .any(|item| item.name == name && item.exported),
+                    SymbolKind::STRUCT => program
+                        .structs
+                        .iter()
+                        .any(|item| item.name == name && item.exported),
+                    SymbolKind::ENUM => program
+                        .enums
+                        .iter()
+                        .any(|item| item.name == name && item.exported),
+                    _ => false,
+                }
         })?;
         Some(symbol_id(module, symbol))
     }
@@ -649,6 +898,59 @@ fn analyzer_type(ty: &Type) -> String {
     display_type(ty)
 }
 
+fn symbol_match_rank(name: &str, query: &str) -> Option<u8> {
+    if query.is_empty() {
+        return Some(3);
+    }
+    if name == query {
+        return Some(0);
+    }
+    if name.starts_with(query) {
+        return Some(1);
+    }
+    if name.contains(query) {
+        return Some(2);
+    }
+    let mut remaining = query.chars();
+    let mut expected = remaining.next()?;
+    for character in name.chars() {
+        if character == expected {
+            match remaining.next() {
+                Some(next) => expected = next,
+                None => return Some(3),
+            }
+        }
+    }
+    None
+}
+
+fn import_names_conflict(
+    program: &Program,
+    import: &syntax::Import,
+    binding: &syntax::ImportName,
+    resulting_name: &str,
+) -> bool {
+    program.imports.iter().any(|other_import| {
+        other_import.names.iter().any(|other_binding| {
+            other_binding.local == resulting_name
+                && !(std::ptr::eq(other_import, import) && std::ptr::eq(other_binding, binding))
+        })
+    })
+}
+
+fn function_body_scope(analysis: &Analysis, function: &Symbol) -> Option<Span> {
+    let open = analysis.tokens.iter().position(|token| {
+        token.text == "{"
+            && function.full_span.start <= token.span.start
+            && token.span.start < function.full_span.end
+    })?;
+    let close = matching_brace(&analysis.tokens, open)?;
+    Some(Span::new(
+        analysis.tokens[open].span.start,
+        analysis.tokens[close].span.end,
+    ))
+}
+
 fn symbol_id(module: &IndexedModule, symbol: &Symbol) -> SymbolId {
     SymbolId {
         path: module.path.clone(),
@@ -830,6 +1132,83 @@ fn infer_variable_type(
     Some(ty)
 }
 
+fn infer_member_receiver_type(
+    workspace: &WorkspaceIndex,
+    module: &IndexedModule,
+    receiver: &str,
+    offset: usize,
+) -> Option<Type> {
+    let tokens = &module.analysis.tokens;
+    let before = tokens.partition_point(|token| token.span.start < offset);
+    if let Some(dot) = tokens[..before].iter().rposition(|token| token.text == ".") {
+        if let Some(receiver_index) = dot.checked_sub(1) {
+            if tokens[receiver_index].text == receiver {
+                return infer_receiver_type(workspace, module, receiver_index, offset, 0);
+            }
+        }
+    }
+    infer_variable_type(module, receiver, offset, Some(workspace))
+}
+
+fn infer_receiver_type(
+    workspace: &WorkspaceIndex,
+    module: &IndexedModule,
+    index: usize,
+    offset: usize,
+    depth: usize,
+) -> Option<Type> {
+    if depth > 24 {
+        return None;
+    }
+    let token = module.analysis.tokens.get(index)?;
+    if index >= 2 && module.analysis.tokens[index - 1].text == "." {
+        let base_type = infer_receiver_type(workspace, module, index - 2, offset, depth + 1)?;
+        let Type::Named(type_name) = base_type else {
+            return None;
+        };
+        let (owner, actual_type) = workspace.resolve_type_module(module, &type_name)?;
+        return field_type(owner, &actual_type, &token.text);
+    }
+    infer_variable_type(module, &token.text, offset, Some(workspace))
+}
+
+fn field_type(module: &IndexedModule, type_name: &str, field_name: &str) -> Option<Type> {
+    module
+        .program
+        .as_ref()?
+        .structs
+        .iter()
+        .find(|structure| structure.name == type_name)?
+        .fields
+        .iter()
+        .find(|field| field.name == field_name)
+        .map(|field| field.ty.clone())
+}
+
+fn token_is_struct_literal_field(tokens: &[NameToken], index: usize) -> bool {
+    tokens.get(index + 1).is_some_and(|token| token.text == ":")
+        && struct_literal_type_before(tokens, index).is_some()
+}
+
+fn struct_literal_type_before(tokens: &[NameToken], index: usize) -> Option<(String, usize)> {
+    for open in (0..index).rev().filter(|open| tokens[*open].text == "{") {
+        let Some(close) = matching_brace(tokens, open) else {
+            continue;
+        };
+        if close <= index || open == 0 {
+            continue;
+        }
+        let type_index = open - 1;
+        if is_identifier(&tokens[type_index].text) {
+            return Some((
+                tokens[type_index].text.clone(),
+                tokens[type_index].span.start,
+            ));
+        }
+    }
+    None
+}
+
 fn infer_expression_type(
     module: &IndexedModule,
     token: &NameToken,
@@ -840,22 +1219,97 @@ fn infer_expression_type(
     let index = tokens
         .iter()
         .position(|candidate| candidate.span == token.span)?;
+    if token.text.starts_with('"') {
+        return Some(Type::String);
+    }
+    if matches!(token.text.as_str(), "true" | "false") {
+        return Some(Type::Bool);
+    }
+    if token
+        .text
+        .chars()
+        .next()
+        .is_some_and(|character| character.is_ascii_digit())
+    {
+        return Some(if token.text.ends_with("i32") {
+            Type::I32
+        } else if token.text.contains('.') {
+            Type::Float
+        } else {
+            Type::I64
+        });
+    }
     if tokens.get(index + 1).is_some_and(|next| next.text == "{") {
         return Some(Type::Named(token.text.clone()));
     }
-    if tokens.get(index + 1).is_some_and(|next| next.text == "(") {
-        return workspace
-            .and_then(|workspace| workspace.function_for_name(&module.path, &token.text, None))
-            .map(|function| function.result)
+    let namespace_call = tokens.get(index + 1).is_some_and(|next| next.text == ".")
+        && tokens.get(index + 3).is_some_and(|next| next.text == "(");
+    if tokens.get(index + 1).is_some_and(|next| next.text == "(") || namespace_call {
+        let (callee_name, namespace, open) = if namespace_call {
+            (
+                tokens.get(index + 2)?.text.as_str(),
+                Some(token.text.as_str()),
+                index + 3,
+            )
+        } else {
+            (token.text.as_str(), None, index + 1)
+        };
+        let called_function = workspace
+            .and_then(|workspace| workspace.function_for_name(&module.path, callee_name, namespace))
             .or_else(|| {
                 module
                     .program
                     .as_ref()?
                     .functions
                     .iter()
-                    .find(|candidate| candidate.name == token.text)
-                    .map(|candidate| candidate.result.clone())
-            });
+                    .find(|candidate| candidate.name == callee_name)
+                    .cloned()
+            })?;
+        if called_function.type_params.is_empty() {
+            return Some(called_function.result);
+        }
+        let Some(workspace) = workspace else {
+            return Some(called_function.result);
+        };
+        let mut actual_arguments = Vec::new();
+        let mut argument_start = open + 1;
+        let mut depth = 0isize;
+        let mut cursor = argument_start;
+        while cursor < tokens.len() {
+            let text = tokens[cursor].text.as_str();
+            if depth == 0 && matches!(text, ")" | ",") {
+                if argument_start < cursor {
+                    actual_arguments.push(argument_start);
+                }
+                if text == ")" {
+                    break;
+                }
+                argument_start = cursor + 1;
+            } else if matches!(text, "(" | "[" | "{") {
+                depth += 1;
+            } else if matches!(text, ")" | "]" | "}") {
+                depth -= 1;
+            }
+            cursor += 1;
+        }
+        let mut substitutions = HashMap::new();
+        for (parameter, argument_index) in called_function.params.iter().zip(actual_arguments) {
+            let Some(argument) = tokens.get(argument_index) else {
+                continue;
+            };
+            let Some(actual_type) =
+                infer_expression_type(module, argument, function, Some(workspace))
+            else {
+                continue;
+            };
+            if !infer_generic_type(&parameter.ty, &actual_type, &mut substitutions) {
+                return None;
+            }
+        }
+        return Some(substitute_inferred_type(
+            &called_function.result,
+            &substitutions,
+        ));
     }
     if let Some(parameter) = function
         .params
@@ -865,6 +1319,76 @@ fn infer_expression_type(
         return Some(parameter.ty.clone());
     }
     infer_variable_type(module, &token.text, token.span.start, workspace)
+}
+
+fn infer_generic_type(
+    pattern: &Type,
+    actual: &Type,
+    substitutions: &mut HashMap<String, Type>,
+) -> bool {
+    match (pattern, actual) {
+        (Type::Generic(name), actual) => {
+            if let Some(existing) = substitutions.get(name) {
+                existing == actual
+            } else {
+                substitutions.insert(name.clone(), actual.clone());
+                true
+            }
+        }
+        (Type::List(pattern), Type::List(actual)) => {
+            infer_generic_type(pattern, actual, substitutions)
+        }
+        (Type::Map(pattern_key, pattern_value), Type::Map(actual_key, actual_value)) => {
+            infer_generic_type(pattern_key, actual_key, substitutions)
+                && infer_generic_type(pattern_value, actual_value, substitutions)
+        }
+        (Type::Tuple(patterns), Type::Tuple(actuals)) if patterns.len() == actuals.len() => {
+            patterns
+                .iter()
+                .zip(actuals)
+                .all(|(pattern, actual)| infer_generic_type(pattern, actual, substitutions))
+        }
+        (Type::Function(patterns, pattern_result), Type::Function(actuals, actual_result))
+            if patterns.len() == actuals.len() =>
+        {
+            patterns
+                .iter()
+                .zip(actuals)
+                .all(|(pattern, actual)| infer_generic_type(pattern, actual, substitutions))
+                && infer_generic_type(pattern_result, actual_result, substitutions)
+        }
+        _ => pattern == actual,
+    }
+}
+
+fn substitute_inferred_type(ty: &Type, substitutions: &HashMap<String, Type>) -> Type {
+    match ty {
+        Type::Generic(name) => substitutions
+            .get(name)
+            .cloned()
+            .unwrap_or_else(|| ty.clone()),
+        Type::List(element) => {
+            Type::List(Box::new(substitute_inferred_type(element, substitutions)))
+        }
+        Type::Map(key, value) => Type::Map(
+            Box::new(substitute_inferred_type(key, substitutions)),
+            Box::new(substitute_inferred_type(value, substitutions)),
+        ),
+        Type::Tuple(elements) => Type::Tuple(
+            elements
+                .iter()
+                .map(|element| substitute_inferred_type(element, substitutions))
+                .collect(),
+        ),
+        Type::Function(parameters, result) => Type::Function(
+            parameters
+                .iter()
+                .map(|parameter| substitute_inferred_type(parameter, substitutions))
+                .collect(),
+            Box::new(substitute_inferred_type(result, substitutions)),
+        ),
+        _ => ty.clone(),
+    }
 }
 
 fn primitive_or_named_type(name: &str) -> Type {
@@ -1932,5 +2456,91 @@ mod tests {
                 .iter()
                 .any(|(name, _, kind)| name == "name" && *kind == CompletionItemKind::FIELD)
         );
+    }
+
+    #[test]
+    fn workspace_type_inference_substitutes_imported_generic_results() {
+        let root = tempfile::tempdir().unwrap();
+        let main = root.path().join("main.xen");
+        let helper = root.path().join("helper.xen");
+        let main_source = "grab { User, identity } from \"helper\"\nfunction main() -> i32 { let original = User { name: \"Ada\" } let copy = identity(original) echo(copy.name) return 0i32 }";
+        let helper_source = "export struct User { name: string }\nexport function identity<T>(value: T) -> T { return value }";
+        std::fs::write(&main, main_source).unwrap();
+        std::fs::write(&helper, helper_source).unwrap();
+        let index = WorkspaceIndex::from_roots(&[root.path().to_path_buf()], &HashMap::new());
+        let use_offset = main_source.find("copy.name").unwrap();
+        assert_eq!(
+            index.member_type(&main, "copy", use_offset),
+            Some(Type::Named("User".into()))
+        );
+        assert!(
+            index
+                .completion_symbols(&main, Some("copy"), use_offset)
+                .iter()
+                .any(|(name, _, _)| name == "name")
+        );
+    }
+
+    #[test]
+    fn workspace_symbol_search_ranks_prefixes_and_includes_enum_variants() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("main.xen");
+        let source = "export struct UserRecord { name: string }\nexport enum State { Ready, Failed }\nexport function use_record() -> i32 { return 0i32 }";
+        std::fs::write(&path, source).unwrap();
+        let index = WorkspaceIndex::from_roots(&[root.path().to_path_buf()], &HashMap::new());
+        let symbols = index.workspace_symbols("userR");
+        assert_eq!(
+            symbols.first().map(|symbol| symbol.name.as_str()),
+            Some("UserRecord")
+        );
+        assert!(
+            index
+                .workspace_symbols("ur")
+                .iter()
+                .any(|symbol| symbol.name == "UserRecord")
+        );
+        assert!(index.workspace_symbols("ready").iter().any(|symbol| {
+            symbol.name == "Ready" && symbol.container_name.as_deref() == Some("State")
+        }));
+    }
+
+    #[test]
+    fn rename_conflicts_are_detected_in_local_and_module_scopes() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("main.xen");
+        let source = "function alpha() -> i32 { let count = 1i32 let total = 2i32 return count }\nfunction beta() -> i32 { return 0i32 }";
+        std::fs::write(&path, source).unwrap();
+        let index = WorkspaceIndex::from_roots(&[root.path().to_path_buf()], &HashMap::new());
+        let local_id = index
+            .symbol_at(&path, source.find("count").unwrap())
+            .unwrap();
+        assert!(index.rename_conflict(&local_id, "total").is_some());
+        assert!(index.rename_conflict(&local_id, "amount").is_none());
+        let function_id = index
+            .symbol_at(&path, source.find("alpha").unwrap())
+            .unwrap();
+        assert!(index.rename_conflict(&function_id, "beta").is_some());
+    }
+
+    #[test]
+    fn fields_resolve_in_struct_literals_and_chained_accesses() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("main.xen");
+        let source = "struct Address { city: string }\nstruct User { address: Address }\nfunction main() -> i32 { let user = User { address: Address { city: \"Accra\" } } echo(user.address.city) return 0i32 }";
+        std::fs::write(&path, source).unwrap();
+        let index = WorkspaceIndex::from_roots(&[root.path().to_path_buf()], &HashMap::new());
+
+        let city_declaration = source.find("city: string").unwrap();
+        let city_id = index.symbol_at(&path, city_declaration).unwrap();
+        assert_eq!(index.references(&city_id).len(), 3);
+
+        let use_offset = source.find("user.address.city").unwrap();
+        assert_eq!(
+            index.member_type(&path, "user", use_offset),
+            Some(Type::Named("User".into()))
+        );
+        let completion_offset = source.find("user.address.").unwrap() + "user.address.".len();
+        let city_items = index.completion_symbols(&path, Some("address"), completion_offset);
+        assert!(city_items.iter().any(|(name, _, _)| name == "city"));
     }
 }

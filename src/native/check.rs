@@ -19,6 +19,12 @@ pub struct TypedProgram(
     pub HashMap<String, StructLayout>,
 );
 
+#[derive(Debug, Clone)]
+pub struct LocatedDiagnostic {
+    pub file: Option<String>,
+    pub diagnostic: Diagnostic,
+}
+
 #[derive(Default)]
 struct Flow {
     returns: bool,
@@ -37,17 +43,35 @@ pub fn check_incremental(
     program: &Program,
     previous: Option<&TypedProgram>,
 ) -> Result<TypedProgram, Vec<Diagnostic>> {
+    check_incremental_with_files(program, previous)
+        .map_err(|errors| errors.into_iter().map(|error| error.diagnostic).collect())
+}
+
+/// Incremental type checking that retains the source file responsible for
+/// diagnostics produced while checking individual functions.
+pub fn check_incremental_with_files(
+    program: &Program,
+    previous: Option<&TypedProgram>,
+) -> Result<TypedProgram, Vec<LocatedDiagnostic>> {
     check_with_stats(program, previous).map(|(typed, _)| typed)
 }
 
 fn check_with_stats(
     program: &Program,
     previous: Option<&TypedProgram>,
-) -> Result<(TypedProgram, usize), Vec<Diagnostic>> {
+) -> Result<(TypedProgram, usize), Vec<LocatedDiagnostic>> {
     let mut errors = vec![];
     let program = match monomorphize(program) {
         Ok(program) => program,
-        Err(errors) => return Err(errors),
+        Err(errors) => {
+            return Err(errors
+                .into_iter()
+                .map(|diagnostic| LocatedDiagnostic {
+                    file: None,
+                    diagnostic,
+                })
+                .collect());
+        }
     };
     let mut signatures = signatures(&program, &mut errors);
     let layouts = layouts(&program, &mut errors);
@@ -91,6 +115,7 @@ fn check_with_stats(
             });
         }
     }
+    let mut error_files = vec![None; errors.len()];
     let mut reused_functions = 0;
     for function in &program.functions {
         for parameter in &function.params {
@@ -107,6 +132,7 @@ fn check_with_stats(
         } else {
             reused_functions += 1;
         }
+        error_files.resize(errors.len(), Some(function.file.clone()));
     }
     if errors.is_empty() {
         Ok((
@@ -114,14 +140,26 @@ fn check_with_stats(
             reused_functions,
         ))
     } else {
-        errors.sort_by(|left, right| {
-            left.span
+        let mut located = errors
+            .into_iter()
+            .zip(error_files)
+            .map(|(diagnostic, file)| LocatedDiagnostic { file, diagnostic })
+            .collect::<Vec<_>>();
+        located.sort_by(|left, right| {
+            left.diagnostic
+                .span
                 .map(|span| span.start)
                 .unwrap_or(usize::MAX)
-                .cmp(&right.span.map(|span| span.start).unwrap_or(usize::MAX))
-                .then_with(|| left.message.cmp(&right.message))
+                .cmp(
+                    &right
+                        .diagnostic
+                        .span
+                        .map(|span| span.start)
+                        .unwrap_or(usize::MAX),
+                )
+                .then_with(|| left.diagnostic.message.cmp(&right.diagnostic.message))
         });
-        Err(errors)
+        Err(located)
     }
 }
 

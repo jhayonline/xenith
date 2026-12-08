@@ -129,7 +129,7 @@ impl Backend {
         for (path, source) in &overlays {
             if !diagnostic_sets
                 .iter()
-                .any(|(existing, _, _)| existing == path)
+                .any(|(existing, _, _)| normalize_path(existing) == normalize_path(path))
             {
                 diagnostic_sets.push((path.clone(), source.clone(), Vec::new()));
             }
@@ -221,7 +221,7 @@ fn diagnostics(
             );
         }
     };
-    match check::check_incremental(&program, previous) {
+    match check::check_incremental_with_files(&program, previous) {
         Ok(typed) => (
             paths
                 .into_iter()
@@ -229,8 +229,70 @@ fn diagnostics(
                 .collect(),
             Some(typed),
         ),
-        Err(errors) => (vec![diagnostic_set(path, source, errors)], None),
+        Err(errors) => (
+            project_error_diagnostic_sets(&paths, &path, source, overlays, errors),
+            None,
+        ),
     }
+}
+
+fn project_error_diagnostic_sets(
+    paths: &[PathBuf],
+    main_path: &Path,
+    main_source: &str,
+    overlays: &HashMap<PathBuf, String>,
+    errors: Vec<check::LocatedDiagnostic>,
+) -> Vec<(PathBuf, String, Vec<Diagnostic>)> {
+    let mut sources = HashMap::<PathBuf, String>::new();
+    sources.insert(normalize_path(main_path), main_source.to_owned());
+    for (path, source) in overlays {
+        sources.insert(normalize_path(path), source.clone());
+    }
+    for path in paths {
+        let key = normalize_path(path);
+        if !sources.contains_key(&key)
+            && let Ok(source) = std::fs::read_to_string(path)
+        {
+            sources.insert(key, source);
+        }
+    }
+
+    let mut by_file = HashMap::<PathBuf, Vec<syntax::Diagnostic>>::new();
+    for error in errors {
+        let owner = error
+            .file
+            .as_deref()
+            .map(Path::new)
+            .map(normalize_path)
+            .filter(|path| sources.contains_key(path));
+        let target = owner.unwrap_or_else(|| normalize_path(main_path));
+        by_file.entry(target).or_default().push(error.diagnostic);
+    }
+
+    let mut all_paths = paths
+        .iter()
+        .map(|path| normalize_path(path))
+        .collect::<std::collections::BTreeSet<_>>();
+    all_paths.insert(normalize_path(main_path));
+    for path in by_file.keys() {
+        all_paths.insert(path.clone());
+    }
+    all_paths
+        .into_iter()
+        .map(|path| {
+            let source = sources
+                .remove(&path)
+                .or_else(|| std::fs::read_to_string(&path).ok())
+                .unwrap_or_default();
+            let diagnostics = by_file
+                .remove(&path)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|error| to_lsp(&source, error))
+                .collect();
+            (path, source, diagnostics)
+        })
+        .collect()
 }
 
 fn diagnostic_set(
@@ -767,6 +829,9 @@ impl LanguageServer for Backend {
         let Some(id) = workspace.symbol_at(&path, token.span.start) else {
             return Ok(None);
         };
+        if workspace.rename_conflict(&id, &params.new_name).is_some() {
+            return Ok(None);
+        }
         let mut changes = HashMap::new();
         for (path, span) in workspace.references(&id) {
             if let Some(module) = workspace.modules.get(&path) {
@@ -955,41 +1020,14 @@ impl LanguageServer for Backend {
         }))
     }
 
-    #[allow(deprecated)]
     async fn symbol(
         &self,
         params: WorkspaceSymbolParams,
     ) -> Result<Option<Vec<SymbolInformation>>> {
-        let query = params.query.to_lowercase();
         self.ensure_workspace().await;
-        let workspace = self.workspace.read().await;
-        let mut results = Vec::new();
-        for (path, module) in &workspace.modules {
-            let Ok(uri) = Url::from_file_path(&path) else {
-                continue;
-            };
-            for symbol in &module.analysis.symbols {
-                if !matches!(
-                    symbol.kind,
-                    SymbolKind::FUNCTION | SymbolKind::STRUCT | SymbolKind::ENUM
-                ) || !symbol.name.to_lowercase().contains(&query)
-                {
-                    continue;
-                }
-                results.push(SymbolInformation {
-                    name: symbol.name.clone(),
-                    kind: symbol.kind,
-                    tags: None,
-                    deprecated: None,
-                    container_name: None,
-                    location: Location {
-                        uri: uri.clone(),
-                        range: analyzer::range(&module.source, symbol.span),
-                    },
-                });
-            }
-        }
-        Ok(Some(results))
+        Ok(Some(
+            self.workspace.read().await.workspace_symbols(&params.query),
+        ))
     }
 
     async fn code_action(&self, params: CodeActionParams) -> Result<Option<CodeActionResponse>> {
@@ -1048,4 +1086,42 @@ async fn main() {
     Server::new(tokio::io::stdin(), tokio::io::stdout(), socket)
         .serve(service)
         .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn project_type_errors_keep_the_imported_file_location() {
+        let root = tempfile::tempdir().unwrap();
+        let src = root.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        let main = src.join("main.xen");
+        let helper = src.join("helper.xen");
+        std::fs::write(
+            &main,
+            "grab { bad } from \"helper\"\nfunction main() -> i32 { return bad(1i64) }",
+        )
+        .unwrap();
+        std::fs::write(
+            &helper,
+            "export function bad(value: i64) -> i32 { return value }",
+        )
+        .unwrap();
+
+        let (program, paths) = project::load_program(&main).unwrap();
+        let errors = check::check_incremental_with_files(&program, None).unwrap_err();
+        let sets = project_error_diagnostic_sets(
+            &paths,
+            &main,
+            &std::fs::read_to_string(&main).unwrap(),
+            &HashMap::new(),
+            errors,
+        );
+        let helper_path = helper.canonicalize().unwrap();
+        assert!(sets.iter().any(|(path, _, diagnostics)| {
+            normalize_path(path) == helper_path && !diagnostics.is_empty()
+        }));
+    }
 }
