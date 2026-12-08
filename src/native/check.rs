@@ -1,12 +1,12 @@
 use super::syntax::*;
 use std::collections::{HashMap, HashSet};
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct FunctionSignature {
     pub parameters: Vec<Type>,
     pub result: Type,
 }
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct StructLayout {
     pub fields: Vec<(String, Type)>,
     pub variants: Option<Vec<(String, Vec<Type>)>>,
@@ -27,6 +27,23 @@ struct Flow {
 }
 
 pub fn check(program: &Program) -> Result<TypedProgram, Vec<Diagnostic>> {
+    check_incremental(program, None)
+}
+
+/// Check a project while reusing body checks from a previous successful
+/// analysis when global signatures/layouts and an individual function body
+/// have not changed. The returned program is always built from `program`.
+pub fn check_incremental(
+    program: &Program,
+    previous: Option<&TypedProgram>,
+) -> Result<TypedProgram, Vec<Diagnostic>> {
+    check_with_stats(program, previous).map(|(typed, _)| typed)
+}
+
+fn check_with_stats(
+    program: &Program,
+    previous: Option<&TypedProgram>,
+) -> Result<(TypedProgram, usize), Vec<Diagnostic>> {
     let mut errors = vec![];
     let program = match monomorphize(program) {
         Ok(program) => program,
@@ -34,6 +51,21 @@ pub fn check(program: &Program) -> Result<TypedProgram, Vec<Diagnostic>> {
     };
     let mut signatures = signatures(&program, &mut errors);
     let layouts = layouts(&program, &mut errors);
+    for name in layouts.keys() {
+        signatures.remove(&format!("{name}__all"));
+        signatures.remove(&format!("{name}__filter"));
+    }
+    let reusable = previous.filter(|previous| previous.1 == signatures && previous.2 == layouts);
+    let reusable_functions: HashMap<(String, String), String> = reusable
+        .into_iter()
+        .flat_map(|previous| previous.0.functions.iter())
+        .map(|function| {
+            (
+                (function.file.clone(), function.name.clone()),
+                function_fingerprint(function),
+            )
+        })
+        .collect();
     let mains: Vec<_> = program
         .functions
         .iter()
@@ -59,19 +91,28 @@ pub fn check(program: &Program) -> Result<TypedProgram, Vec<Diagnostic>> {
             });
         }
     }
+    let mut reused_functions = 0;
     for function in &program.functions {
         for parameter in &function.params {
             validate_type(&parameter.ty, &layouts, &mut errors);
         }
         validate_type(&function.result, &layouts, &mut errors);
-        check_function(function, &signatures, &layouts, &mut errors);
-    }
-    for name in layouts.keys() {
-        signatures.remove(&format!("{name}__all"));
-        signatures.remove(&format!("{name}__filter"));
+        let key = (function.file.clone(), function.name.clone());
+        let fingerprint = function_fingerprint(function);
+        let unchanged = reusable_functions
+            .get(&key)
+            .is_some_and(|previous| previous == &fingerprint);
+        if !unchanged {
+            check_function(function, &signatures, &layouts, &mut errors);
+        } else {
+            reused_functions += 1;
+        }
     }
     if errors.is_empty() {
-        Ok(TypedProgram(program.clone(), signatures, layouts))
+        Ok((
+            TypedProgram(program.clone(), signatures, layouts),
+            reused_functions,
+        ))
     } else {
         errors.sort_by(|left, right| {
             left.span
@@ -82,6 +123,16 @@ pub fn check(program: &Program) -> Result<TypedProgram, Vec<Diagnostic>> {
         });
         Err(errors)
     }
+}
+
+fn function_fingerprint(function: &Function) -> String {
+    format!(
+        "{:?}|{:?}|{}",
+        function.type_params,
+        function.params,
+        super::analyzer::function_source(&function.source, function.span.start)
+            .unwrap_or(&function.name)
+    )
 }
 
 /// Expand generic functions at their call sites before the ordinary checker and
@@ -3576,5 +3627,26 @@ fn constant_negation_overflows(value: &Expr, ty: Option<&Type>) -> bool {
         }
         Some(Type::I64) => value.checked_neg().is_none(),
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod incremental_tests {
+    use super::{check, check_with_stats};
+    use crate::native::syntax;
+    use std::path::Path;
+
+    #[test]
+    fn incremental_check_rechecks_the_changed_function_only() {
+        let original =
+            "function helper() -> i64 { return 1i64 }\nfunction main() -> i32 { return 0 }";
+        let changed =
+            "function helper() -> i64 { return 2i64 }\nfunction main() -> i32 { return 0 }";
+        let path = Path::new("main.xen");
+        let first_program = syntax::parse(path, original).unwrap();
+        let previous = check(&first_program).unwrap();
+        let changed_program = syntax::parse(path, changed).unwrap();
+        let (_, reused) = check_with_stats(&changed_program, Some(&previous)).unwrap();
+        assert_eq!(reused, 1);
     }
 }

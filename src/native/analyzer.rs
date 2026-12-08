@@ -1,10 +1,14 @@
 //! Source indexes for the Xenith language server.
 //!
 //! The editor layer is backed by Xenith's parser and source spans. It provides
-//! syntax-aware indexes and recovery for incomplete buffers; workspace-wide
-//! semantic identity remains a separate compiler infrastructure task.
+//! syntax-aware indexes and recovery for incomplete buffers, with project-wide
+//! identities resolved through the workspace module index.
 
-use std::path::Path;
+use std::{
+    collections::HashMap,
+    fs,
+    path::{Path, PathBuf},
+};
 
 use tower_lsp::lsp_types::*;
 
@@ -30,6 +34,875 @@ pub struct Analysis {
     pub tokens: Vec<NameToken>,
     pub symbols: Vec<Symbol>,
     pub document_symbols: Vec<DocumentSymbol>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct SymbolId {
+    pub path: PathBuf,
+    pub start: usize,
+    pub end: usize,
+    pub name: String,
+    pub kind: String,
+    pub target_path: Option<PathBuf>,
+    pub target_name: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct IndexedModule {
+    pub path: PathBuf,
+    pub source: String,
+    pub analysis: Analysis,
+    pub program: Option<Program>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct WorkspaceIndex {
+    pub modules: HashMap<PathBuf, IndexedModule>,
+    roots: std::collections::HashSet<PathBuf>,
+}
+
+impl WorkspaceIndex {
+    pub fn from_roots(roots: &[PathBuf], overlays: &HashMap<PathBuf, String>) -> Self {
+        let mut index = Self::default();
+        for root in roots {
+            index.roots.insert(canonical_or_original(root));
+            for path in xenith_files(root) {
+                let key = canonical_or_original(&path);
+                let source = overlays
+                    .get(&key)
+                    .cloned()
+                    .or_else(|| fs::read_to_string(&path).ok());
+                if let Some(source) = source {
+                    index.upsert(path, source);
+                }
+            }
+        }
+        for (path, source) in overlays {
+            index.upsert(path.clone(), source.clone());
+        }
+        index
+    }
+
+    pub fn upsert(&mut self, path: PathBuf, source: String) {
+        let path = canonical_or_original(&path);
+        let analysis = Analysis::new(&path, &source);
+        let program = syntax::parse(&path, &source).ok();
+        self.modules.insert(
+            path.clone(),
+            IndexedModule {
+                path,
+                source,
+                analysis,
+                program,
+            },
+        );
+    }
+
+    pub fn covers_roots(&self, roots: &[PathBuf]) -> bool {
+        roots
+            .iter()
+            .all(|root| self.roots.contains(&canonical_or_original(root)))
+    }
+
+    pub fn remove(&mut self, path: &Path) {
+        self.modules.remove(&canonical_or_original(path));
+    }
+
+    pub fn symbol_at(&self, path: &Path, offset: usize) -> Option<SymbolId> {
+        let path = canonical_or_original(path);
+        let module = self.modules.get(&path)?;
+        let token = module.analysis.token_at(offset)?;
+        let index = module
+            .analysis
+            .tokens
+            .iter()
+            .position(|candidate| candidate.span == token.span)?;
+        self.resolve_token(module, index)
+    }
+
+    pub fn definition(&self, id: &SymbolId) -> Option<(&IndexedModule, &Symbol)> {
+        if id.kind == "ImportAlias" {
+            let target_path = id.target_path.as_ref()?;
+            let target_name = id.target_name.as_ref()?;
+            let module = self.modules.get(target_path)?;
+            let symbol = module.analysis.symbols.iter().find(|symbol| {
+                symbol.name == *target_name
+                    && matches!(
+                        symbol.kind,
+                        SymbolKind::FUNCTION | SymbolKind::STRUCT | SymbolKind::ENUM
+                    )
+            })?;
+            return Some((module, symbol));
+        }
+        let module = self.modules.get(&id.path)?;
+        let symbol = module.analysis.symbols.iter().find(|symbol| {
+            symbol.span.start == id.start && symbol.span.end == id.end && symbol.name == id.name
+        })?;
+        Some((module, symbol))
+    }
+
+    pub fn references(&self, id: &SymbolId) -> Vec<(PathBuf, Span)> {
+        let mut locations = Vec::new();
+        for module in self.modules.values() {
+            for (index, token) in module.analysis.tokens.iter().enumerate() {
+                if self.resolve_token(module, index).as_ref() == Some(id) {
+                    locations.push((module.path.clone(), token.span));
+                }
+            }
+        }
+        locations
+    }
+
+    pub fn member_type(&self, path: &Path, receiver: &str, offset: usize) -> Option<Type> {
+        let module = self.modules.get(&canonical_or_original(path))?;
+        infer_variable_type(module, receiver, offset, Some(self))
+    }
+
+    pub fn function_for_name(
+        &self,
+        path: &Path,
+        name: &str,
+        namespace: Option<&str>,
+    ) -> Option<Function> {
+        let module = self.modules.get(&canonical_or_original(path))?;
+        let program = module.program.as_ref()?;
+        if let Some(namespace) = namespace {
+            let import = program
+                .imports
+                .iter()
+                .find(|import| import.namespace.as_deref() == Some(namespace))?;
+            let target = self
+                .modules
+                .get(&resolve_import_path(&module.path, &import.path)?)?;
+            return target
+                .program
+                .as_ref()?
+                .functions
+                .iter()
+                .find(|function| function.name == name && function.exported)
+                .cloned();
+        }
+        if let Some(function) = program
+            .functions
+            .iter()
+            .find(|function| function.name == name)
+        {
+            return Some(function.clone());
+        }
+        for import in &program.imports {
+            let Some(binding) = import.names.iter().find(|binding| binding.local == name) else {
+                continue;
+            };
+            if let Some(path) = resolve_import_path(&module.path, &import.path) {
+                if let Some(function) = self
+                    .modules
+                    .get(&path)?
+                    .program
+                    .as_ref()?
+                    .functions
+                    .iter()
+                    .find(|function| function.name == binding.original && function.exported)
+                {
+                    return Some(function.clone());
+                }
+            }
+        }
+        None
+    }
+
+    pub fn completion_symbols(
+        &self,
+        path: &Path,
+        receiver: Option<&str>,
+        offset: usize,
+    ) -> Vec<(String, String, CompletionItemKind)> {
+        let Some(module) = self.modules.get(&canonical_or_original(path)) else {
+            return Vec::new();
+        };
+        if let Some(receiver) = receiver {
+            if let Some(import) = module.program.as_ref().and_then(|program| {
+                program
+                    .imports
+                    .iter()
+                    .find(|import| import.namespace.as_deref() == Some(receiver))
+            }) {
+                if let Some(target_path) = resolve_import_path(&module.path, &import.path) {
+                    if let Some(target) = self.modules.get(&target_path) {
+                        return exported_items(target);
+                    }
+                }
+                return standard_items(&import.path);
+            }
+            let Some(Type::Named(type_name)) =
+                infer_variable_type(module, receiver, offset, Some(self))
+            else {
+                return Vec::new();
+            };
+            let Some((owner, actual_type)) = self.resolve_type_module(module, &type_name) else {
+                return Vec::new();
+            };
+            let Some(structure) = owner.program.as_ref().and_then(|program| {
+                program
+                    .structs
+                    .iter()
+                    .find(|structure| structure.name == actual_type)
+            }) else {
+                return Vec::new();
+            };
+            return structure
+                .fields
+                .iter()
+                .map(|field| {
+                    (
+                        field.name.clone(),
+                        analyzer_type(&field.ty),
+                        CompletionItemKind::FIELD,
+                    )
+                })
+                .collect();
+        }
+
+        let mut items = module
+            .analysis
+            .symbols
+            .iter()
+            .filter(|symbol| {
+                matches!(
+                    symbol.kind,
+                    SymbolKind::FUNCTION | SymbolKind::STRUCT | SymbolKind::ENUM
+                )
+            })
+            .map(|symbol| {
+                (
+                    symbol.name.clone(),
+                    symbol.detail.clone(),
+                    completion_kind(symbol.kind),
+                )
+            })
+            .collect::<Vec<_>>();
+        if let Some(program) = &module.program {
+            for import in &program.imports {
+                if import.namespace.is_some() {
+                    continue;
+                }
+                if let Some(target_path) = resolve_import_path(&module.path, &import.path) {
+                    if let Some(target) = self.modules.get(&target_path) {
+                        for binding in &import.names {
+                            if let Some((_, detail, kind)) = exported_items(target)
+                                .into_iter()
+                                .find(|(name, _, _)| *name == binding.original)
+                            {
+                                items.push((binding.local.clone(), detail, kind));
+                            }
+                        }
+                        continue;
+                    }
+                }
+                let std = standard_items(&import.path);
+                for binding in &import.names {
+                    if let Some((_, detail, kind)) =
+                        std.iter().find(|(name, _, _)| *name == binding.original)
+                    {
+                        items.push((binding.local.clone(), detail.clone(), *kind));
+                    }
+                }
+            }
+        }
+        items.sort_by(|left, right| left.0.cmp(&right.0));
+        items.dedup_by(|left, right| left.0 == right.0);
+        items
+    }
+
+    fn resolve_token(&self, module: &IndexedModule, index: usize) -> Option<SymbolId> {
+        let token = module.analysis.tokens.get(index)?;
+        if let Some(declaration) = module
+            .analysis
+            .symbols
+            .iter()
+            .find(|symbol| symbol.span == token.span)
+        {
+            return Some(symbol_id(module, declaration));
+        }
+        let prev = index
+            .checked_sub(1)
+            .and_then(|i| module.analysis.tokens.get(i));
+        if prev.is_some_and(|token| token.text == ".") {
+            let namespace = index
+                .checked_sub(2)
+                .and_then(|i| module.analysis.tokens.get(i))
+                .map(|t| t.text.as_str());
+            if let Some(import) = module
+                .program
+                .as_ref()?
+                .imports
+                .iter()
+                .find(|import| import.namespace.as_deref() == namespace)
+            {
+                return self.imported_symbol(module, &import.path, &token.text);
+            }
+            if let Some(receiver) = namespace {
+                if let Some(Type::Named(type_name)) =
+                    infer_variable_type(module, receiver, token.span.start, Some(self))
+                {
+                    if let Some((owner, actual_type)) = self.resolve_type_module(module, &type_name)
+                    {
+                        return self.field_id(owner, &actual_type, &token.text);
+                    }
+                }
+            }
+            return None;
+        }
+        if prev.is_some_and(|token| token.text == ":")
+            && index
+                .checked_sub(2)
+                .and_then(|i| module.analysis.tokens.get(i))
+                .is_some_and(|token| token.text == ":")
+        {
+            if let Some(enum_name) = index
+                .checked_sub(3)
+                .and_then(|i| module.analysis.tokens.get(i))
+                .map(|token| token.text.as_str())
+            {
+                if let Some(enum_id) =
+                    self.resolve_named_symbol(module, enum_name, token.span.start)
+                {
+                    if let Some((owner, enum_symbol)) = self.definition(&enum_id) {
+                        if let Some(variant) = owner.analysis.symbols.iter().find(|symbol| {
+                            symbol.kind == SymbolKind::ENUM_MEMBER
+                                && symbol.name == token.text
+                                && enum_symbol.full_span.start <= symbol.span.start
+                                && symbol.span.end <= enum_symbol.full_span.end
+                        }) {
+                            return Some(symbol_id(owner, variant));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(symbol) = module.analysis.definition(&token.text, token.span.start) {
+            if symbol.name == token.text && symbol.span == token.span {
+                return Some(symbol_id(module, symbol));
+            }
+            // Lexical bindings take precedence over imported and module symbols.
+            if symbol.kind == SymbolKind::VARIABLE {
+                return Some(symbol_id(module, symbol));
+            }
+        }
+        if let Some((import_path, original, local, original_span, alias_span)) =
+            import_binding(module, token)
+        {
+            let target = self.imported_symbol(module, &import_path, &original)?;
+            if let Some(alias_span) = alias_span {
+                if token.span == alias_span || (local == token.text && token.span != original_span)
+                {
+                    return Some(SymbolId {
+                        path: module.path.clone(),
+                        start: alias_span.start,
+                        end: alias_span.end,
+                        name: local,
+                        kind: "ImportAlias".into(),
+                        target_path: Some(target.path),
+                        target_name: Some(original),
+                    });
+                }
+            }
+            if token.span == original_span || local == original {
+                return Some(target);
+            }
+        }
+        module
+            .analysis
+            .symbols
+            .iter()
+            .find(|symbol| symbol.name == token.text && symbol.span == token.span)
+            .or_else(|| {
+                module.analysis.symbols.iter().find(|symbol| {
+                    symbol.name == token.text
+                        && matches!(
+                            symbol.kind,
+                            SymbolKind::FUNCTION | SymbolKind::STRUCT | SymbolKind::ENUM
+                        )
+                })
+            })
+            .map(|symbol| symbol_id(module, symbol))
+    }
+
+    fn imported_symbol(
+        &self,
+        from: &IndexedModule,
+        import_path: &str,
+        name: &str,
+    ) -> Option<SymbolId> {
+        let path = resolve_import_path(&from.path, import_path)?;
+        let module = self.modules.get(&path)?;
+        let symbol = module.analysis.symbols.iter().find(|symbol| {
+            symbol.name == name
+                && matches!(
+                    symbol.kind,
+                    SymbolKind::FUNCTION | SymbolKind::STRUCT | SymbolKind::ENUM
+                )
+        })?;
+        Some(symbol_id(module, symbol))
+    }
+
+    fn resolve_named_symbol(
+        &self,
+        module: &IndexedModule,
+        name: &str,
+        offset: usize,
+    ) -> Option<SymbolId> {
+        if let Some(symbol) = module.analysis.definition(name, offset) {
+            if matches!(
+                symbol.kind,
+                SymbolKind::FUNCTION | SymbolKind::STRUCT | SymbolKind::ENUM
+            ) {
+                return Some(symbol_id(module, symbol));
+            }
+        }
+        for import in &module.program.as_ref()?.imports {
+            if let Some(imported) = import.names.iter().find(|item| item.local == name) {
+                return self.imported_symbol(module, &import.path, &imported.original);
+            }
+        }
+        None
+    }
+
+    fn resolve_type_module<'a>(
+        &'a self,
+        from: &'a IndexedModule,
+        type_name: &str,
+    ) -> Option<(&'a IndexedModule, String)> {
+        if from
+            .program
+            .as_ref()?
+            .structs
+            .iter()
+            .any(|structure| structure.name == type_name)
+        {
+            return Some((from, type_name.to_owned()));
+        }
+        let program = from.program.as_ref()?;
+        for import in &program.imports {
+            if let Some(name) = import.names.iter().find(|name| name.local == type_name) {
+                let path = resolve_import_path(&from.path, &import.path)?;
+                return Some((self.modules.get(&path)?, name.original.clone()));
+            }
+            if let Some(namespace) = &import.namespace {
+                if type_name.starts_with(&format!("{namespace}__")) {
+                    let path = resolve_import_path(&from.path, &import.path)?;
+                    return Some((
+                        self.modules.get(&path)?,
+                        type_name[namespace.len() + 2..].to_owned(),
+                    ));
+                }
+            }
+        }
+        None
+    }
+
+    fn field_id(
+        &self,
+        owner: &IndexedModule,
+        type_name: &str,
+        field_name: &str,
+    ) -> Option<SymbolId> {
+        let program = owner.program.as_ref()?;
+        let structure = program
+            .structs
+            .iter()
+            .find(|structure| structure.name == type_name)?;
+        let structure_symbol =
+            owner.analysis.symbols.iter().find(|symbol| {
+                symbol.kind == SymbolKind::STRUCT && symbol.name == structure.name
+            })?;
+        let _ = structure
+            .fields
+            .iter()
+            .find(|field| field.name == field_name)?;
+        owner
+            .analysis
+            .symbols
+            .iter()
+            .find(|symbol| {
+                symbol.kind == SymbolKind::FIELD
+                    && symbol.name == field_name
+                    && structure_symbol.full_span.start <= symbol.span.start
+                    && symbol.span.end <= structure_symbol.full_span.end
+            })
+            .map(|symbol| symbol_id(owner, symbol))
+    }
+}
+
+fn exported_items(module: &IndexedModule) -> Vec<(String, String, CompletionItemKind)> {
+    let Some(program) = &module.program else {
+        return Vec::new();
+    };
+    let mut items = Vec::new();
+    for function in program.functions.iter().filter(|item| item.exported) {
+        items.push((
+            function.name.clone(),
+            function_detail(function),
+            CompletionItemKind::FUNCTION,
+        ));
+    }
+    for structure in program.structs.iter().filter(|item| item.exported) {
+        items.push((
+            structure.name.clone(),
+            structure_detail(structure),
+            CompletionItemKind::STRUCT,
+        ));
+    }
+    for enumeration in program.enums.iter().filter(|item| item.exported) {
+        items.push((
+            enumeration.name.clone(),
+            enum_detail(enumeration),
+            CompletionItemKind::ENUM,
+        ));
+    }
+    items
+}
+
+fn standard_items(path: &str) -> Vec<(String, String, CompletionItemKind)> {
+    let names: &[(&str, CompletionItemKind)] = match path {
+        "std::env" => &[
+            ("get", CompletionItemKind::FUNCTION),
+            ("set", CompletionItemKind::FUNCTION),
+            ("unset", CompletionItemKind::FUNCTION),
+            ("all", CompletionItemKind::FUNCTION),
+            ("args", CompletionItemKind::FUNCTION),
+            ("cwd", CompletionItemKind::FUNCTION),
+            ("exit", CompletionItemKind::FUNCTION),
+        ],
+        "std::fs" => &[
+            ("FsError", CompletionItemKind::STRUCT),
+            ("read", CompletionItemKind::FUNCTION),
+            ("write", CompletionItemKind::FUNCTION),
+            ("append", CompletionItemKind::FUNCTION),
+            ("read_bytes", CompletionItemKind::FUNCTION),
+            ("write_bytes", CompletionItemKind::FUNCTION),
+            ("remove", CompletionItemKind::FUNCTION),
+            ("exists", CompletionItemKind::FUNCTION),
+            ("list", CompletionItemKind::FUNCTION),
+        ],
+        "std::json" => &[
+            ("Value", CompletionItemKind::STRUCT),
+            ("JsonError", CompletionItemKind::STRUCT),
+            ("parse", CompletionItemKind::FUNCTION),
+            ("get", CompletionItemKind::FUNCTION),
+            ("at", CompletionItemKind::FUNCTION),
+            ("set", CompletionItemKind::FUNCTION),
+            ("append", CompletionItemKind::FUNCTION),
+            ("kind", CompletionItemKind::FUNCTION),
+            ("as_string", CompletionItemKind::FUNCTION),
+            ("as_i64", CompletionItemKind::FUNCTION),
+            ("stringify", CompletionItemKind::FUNCTION),
+            ("format", CompletionItemKind::FUNCTION),
+        ],
+        "std::db" => &[
+            ("open", CompletionItemKind::FUNCTION),
+            ("execute", CompletionItemKind::FUNCTION),
+            ("prepare", CompletionItemKind::FUNCTION),
+            ("bind_i64", CompletionItemKind::FUNCTION),
+            ("bind_string", CompletionItemKind::FUNCTION),
+            ("step", CompletionItemKind::FUNCTION),
+            ("close", CompletionItemKind::FUNCTION),
+        ],
+        "std::io" => &[
+            ("IoError", CompletionItemKind::STRUCT),
+            ("read_stdin", CompletionItemKind::FUNCTION),
+            ("write_stdout", CompletionItemKind::FUNCTION),
+            ("write_stderr", CompletionItemKind::FUNCTION),
+        ],
+        "std::process" => &[
+            ("ProcessError", CompletionItemKind::STRUCT),
+            ("ProcessOutput", CompletionItemKind::STRUCT),
+            ("run", CompletionItemKind::FUNCTION),
+        ],
+        "std::time" => &[
+            ("unix_seconds", CompletionItemKind::FUNCTION),
+            ("unix_millis", CompletionItemKind::FUNCTION),
+            ("monotonic_millis", CompletionItemKind::FUNCTION),
+            ("sleep_millis", CompletionItemKind::FUNCTION),
+        ],
+        "std::random" => &[
+            ("integer", CompletionItemKind::FUNCTION),
+            ("byte_array", CompletionItemKind::FUNCTION),
+        ],
+        "std::net" => &[
+            ("bind", CompletionItemKind::FUNCTION),
+            ("accept", CompletionItemKind::FUNCTION),
+            ("read", CompletionItemKind::FUNCTION),
+            ("write", CompletionItemKind::FUNCTION),
+            ("connect", CompletionItemKind::FUNCTION),
+            ("close", CompletionItemKind::FUNCTION),
+        ],
+        "std::outcome" => &[("Outcome", CompletionItemKind::ENUM)],
+        _ => &[],
+    };
+    names
+        .iter()
+        .map(|(name, kind)| ((*name).to_owned(), format!("{} from {path}", name), *kind))
+        .collect()
+}
+
+fn analyzer_type(ty: &Type) -> String {
+    display_type(ty)
+}
+
+fn symbol_id(module: &IndexedModule, symbol: &Symbol) -> SymbolId {
+    SymbolId {
+        path: module.path.clone(),
+        start: symbol.span.start,
+        end: symbol.span.end,
+        name: symbol.name.clone(),
+        kind: format!("{:?}", symbol.kind),
+        target_path: None,
+        target_name: None,
+    }
+}
+
+fn import_binding(
+    module: &IndexedModule,
+    token: &NameToken,
+) -> Option<(String, String, String, Span, Option<Span>)> {
+    let program = module.program.as_ref()?;
+    for import in &program.imports {
+        if import.namespace.is_some() {
+            continue;
+        }
+        for binding in &import.names {
+            let Some((original_span, alias_span)) =
+                import_name_spans(module, &import.path, binding)
+            else {
+                continue;
+            };
+            if token.span == original_span {
+                return Some((
+                    import.path.clone(),
+                    binding.original.clone(),
+                    binding.local.clone(),
+                    original_span,
+                    alias_span,
+                ));
+            }
+            if let Some(alias_span) = alias_span {
+                if token.span == alias_span
+                    || (token.text == binding.local && token.span != original_span)
+                {
+                    return Some((
+                        import.path.clone(),
+                        binding.original.clone(),
+                        binding.local.clone(),
+                        original_span,
+                        Some(alias_span),
+                    ));
+                }
+            } else if token.text == binding.local {
+                return Some((
+                    import.path.clone(),
+                    binding.original.clone(),
+                    binding.local.clone(),
+                    original_span,
+                    None,
+                ));
+            }
+        }
+    }
+    None
+}
+
+fn import_name_spans(
+    module: &IndexedModule,
+    import_path: &str,
+    binding: &syntax::ImportName,
+) -> Option<(Span, Option<Span>)> {
+    let marker = format!("from \"{import_path}\"");
+    let (marker_start, _) = module.source.match_indices(&marker).next()?;
+    let grab_start = module.source[..marker_start].rfind("grab")?;
+    let names: Vec<_> = module
+        .analysis
+        .tokens
+        .iter()
+        .filter(|token| token.span.start >= grab_start && token.span.start < marker_start)
+        .collect();
+    for (index, token) in names.iter().enumerate() {
+        if token.text != binding.original {
+            continue;
+        }
+        if names.get(index + 1).is_some_and(|token| token.text == "as") {
+            let alias = names.get(index + 2)?;
+            if alias.text == binding.local {
+                return Some((token.span, Some(alias.span)));
+            }
+        } else if binding.original == binding.local {
+            return Some((token.span, None));
+        }
+    }
+    None
+}
+
+fn canonical_or_original(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn resolve_import_path(from: &Path, import_path: &str) -> Option<PathBuf> {
+    if import_path.starts_with("std::") {
+        return None;
+    }
+    let path = from.parent()?.join(import_path).with_extension("xen");
+    Some(canonical_or_original(&path))
+}
+
+fn infer_variable_type(
+    module: &IndexedModule,
+    name: &str,
+    offset: usize,
+    workspace: Option<&WorkspaceIndex>,
+) -> Option<Type> {
+    let program = module.program.as_ref()?;
+    let function = program.functions.iter().find(|function| {
+        let span = function_span(
+            &module.analysis.tokens,
+            function.span.start,
+            module.source.len(),
+        );
+        span.start <= offset && offset <= span.end
+    })?;
+    if let Some(parameter) = function
+        .params
+        .iter()
+        .find(|parameter| parameter.name == name)
+    {
+        return Some(parameter.ty.clone());
+    }
+    let declaration = module.analysis.definition(name, offset)?;
+    if declaration.kind != SymbolKind::VARIABLE {
+        return None;
+    }
+    let index = module
+        .analysis
+        .tokens
+        .iter()
+        .position(|token| token.span == declaration.span)?;
+    let tokens = &module.analysis.tokens;
+    let after = &tokens[index + 1..];
+    if after.first().is_some_and(|token| token.text == ":") {
+        return after
+            .get(1)
+            .map(|token| primitive_or_named_type(&token.text));
+    }
+    let equals = after.iter().position(|token| token.text == "=")?;
+    let expression_offset = after
+        .get(equals + 1)
+        .map_or(tokens[index].span.end, |token| token.span.start);
+    let expression = module
+        .source
+        .get(tokens[index].span.end..)
+        .unwrap_or_default()
+        .trim_start();
+    if expression.starts_with('"') {
+        return Some(Type::String);
+    }
+    if expression.starts_with("true") || expression.starts_with("false") {
+        return Some(Type::Bool);
+    }
+    if expression.starts_with('[') {
+        let element = after
+            .get(equals + 1)
+            .map(|token| infer_expression_type(module, token, function, workspace))
+            .unwrap_or(None)?;
+        return Some(Type::List(Box::new(element)));
+    }
+    let next = after.get(equals + 1)?;
+    if next
+        .text
+        .chars()
+        .next()
+        .is_some_and(|character| character.is_ascii_digit())
+    {
+        if expression.starts_with("0i32") || expression.starts_with("1i32") {
+            return Some(Type::I32);
+        }
+        return Some(Type::I64);
+    }
+    let ty = infer_expression_type(module, next, function, workspace)?;
+    let _ = expression_offset;
+    Some(ty)
+}
+
+fn infer_expression_type(
+    module: &IndexedModule,
+    token: &NameToken,
+    function: &Function,
+    workspace: Option<&WorkspaceIndex>,
+) -> Option<Type> {
+    let tokens = &module.analysis.tokens;
+    let index = tokens
+        .iter()
+        .position(|candidate| candidate.span == token.span)?;
+    if tokens.get(index + 1).is_some_and(|next| next.text == "{") {
+        return Some(Type::Named(token.text.clone()));
+    }
+    if tokens.get(index + 1).is_some_and(|next| next.text == "(") {
+        return workspace
+            .and_then(|workspace| workspace.function_for_name(&module.path, &token.text, None))
+            .map(|function| function.result)
+            .or_else(|| {
+                module
+                    .program
+                    .as_ref()?
+                    .functions
+                    .iter()
+                    .find(|candidate| candidate.name == token.text)
+                    .map(|candidate| candidate.result.clone())
+            });
+    }
+    if let Some(parameter) = function
+        .params
+        .iter()
+        .find(|parameter| parameter.name == token.text)
+    {
+        return Some(parameter.ty.clone());
+    }
+    infer_variable_type(module, &token.text, token.span.start, workspace)
+}
+
+fn primitive_or_named_type(name: &str) -> Type {
+    match name {
+        "i32" => Type::I32,
+        "i64" => Type::I64,
+        "float" => Type::Float,
+        "bool" => Type::Bool,
+        "string" => Type::String,
+        "bytes" => Type::Bytes,
+        _ => Type::Named(name.to_owned()),
+    }
+}
+
+fn xenith_files(root: &Path) -> Vec<PathBuf> {
+    fn visit(dir: &Path, out: &mut Vec<PathBuf>) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with('.')
+                || matches!(name.as_ref(), "target" | "node_modules" | "vendor")
+            {
+                continue;
+            }
+            if path.is_dir() {
+                visit(&path, out);
+            } else if path.extension().is_some_and(|extension| extension == "xen") {
+                out.push(path);
+            }
+        }
+    }
+    let mut files = Vec::new();
+    visit(root, &mut files);
+    files
 }
 
 impl Analysis {
@@ -621,6 +1494,21 @@ fn function_span(tokens: &[NameToken], start: usize, source_end: usize) -> Span 
     .unwrap_or(Span::new(start, source_end))
 }
 
+pub fn function_source(source: &str, start: usize) -> Option<&str> {
+    let tokens = lex(source);
+    let function = tokens.iter().position(|token| {
+        token.span.start == start && matches!(token.text.as_str(), "function" | "fn")
+    })?;
+    let open = tokens
+        .iter()
+        .enumerate()
+        .skip(function + 1)
+        .find(|(_, token)| token.text == "{")
+        .map(|(index, _)| index)?;
+    let close = matching_brace(&tokens, open)?;
+    source.get(start..tokens[close].span.end)
+}
+
 fn block_span(tokens: &[NameToken], after_name: usize, source_end: usize) -> Span {
     let open = tokens
         .iter()
@@ -958,5 +1846,91 @@ mod tests {
                 .any(|symbol| symbol.name == "result")
         );
         assert_eq!(analysis.document_symbols.len(), 1);
+    }
+
+    #[test]
+    fn workspace_symbol_identity_tracks_imports_not_same_spelling() {
+        let root = tempfile::tempdir().unwrap();
+        let main = root.path().join("main.xen");
+        let helper = root.path().join("helper.xen");
+        let unrelated = root.path().join("unrelated.xen");
+        let main_source = "grab { transform as convert } from \"helper\"\nfunction main() -> i32 { return convert(1i64) }";
+        let helper_source = "export function transform(value: i64) -> i64 { return value }";
+        let unrelated_source = "export function convert(value: i64) -> i64 { return value }";
+        std::fs::write(&main, main_source).unwrap();
+        std::fs::write(&helper, helper_source).unwrap();
+        std::fs::write(&unrelated, unrelated_source).unwrap();
+        let index = WorkspaceIndex::from_roots(&[root.path().to_path_buf()], &HashMap::new());
+        let use_start = main_source.rfind("convert").unwrap();
+        let module = index.modules.get(&main.canonicalize().unwrap()).unwrap();
+        let token = module.analysis.token_at(use_start).unwrap();
+        assert!(
+            import_name_spans(
+                module,
+                "helper",
+                &module.program.as_ref().unwrap().imports[0].names[0]
+            )
+            .is_some()
+        );
+        assert!(import_binding(module, token).is_some());
+        let alias_id = index.symbol_at(&main, use_start).unwrap();
+        assert_eq!(alias_id.kind, "ImportAlias");
+        assert_eq!(alias_id.target_path, Some(helper.canonicalize().unwrap()));
+        assert_eq!(index.references(&alias_id).len(), 2);
+
+        let original_import_name = main_source.find("transform").unwrap();
+        let imported_id = index.symbol_at(&main, original_import_name).unwrap();
+        assert_eq!(imported_id.path, helper.canonicalize().unwrap());
+        let imported_locations = index.references(&imported_id);
+        assert_eq!(imported_locations.len(), 2);
+        assert!(
+            imported_locations
+                .iter()
+                .all(|(path, _)| path != &unrelated.canonicalize().unwrap())
+        );
+        let (definition_module, _) = index.definition(&alias_id).unwrap();
+        assert_eq!(definition_module.path, helper.canonicalize().unwrap());
+    }
+
+    #[test]
+    fn workspace_type_inference_handles_annotated_values_literals_and_calls() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("main.xen");
+        let source = "struct User { name: string }\nfunction make_user() -> User { return User { name: \"Ada\" } }\nfunction main() -> i32 { let first = User { name: \"Ada\" } let second = make_user() echo(first.name) echo(second.name) return 0 }";
+        std::fs::write(&path, source).unwrap();
+        let index = WorkspaceIndex::from_roots(&[root.path().to_path_buf()], &HashMap::new());
+        let first_use = source.find("first.name").unwrap();
+        let second_use = source.find("second.name").unwrap();
+        assert_eq!(
+            index.member_type(&path, "first", first_use),
+            Some(Type::Named("User".into()))
+        );
+        assert_eq!(
+            index.member_type(&path, "second", second_use),
+            Some(Type::Named("User".into()))
+        );
+    }
+
+    #[test]
+    fn workspace_type_inference_follows_imported_function_results() {
+        let root = tempfile::tempdir().unwrap();
+        let main = root.path().join("main.xen");
+        let helper = root.path().join("helper.xen");
+        let main_source = "grab { User, make_user } from \"helper\"\nfunction main() -> i32 { let user = make_user() echo(user.name) return 0i32 }";
+        let helper_source = "export struct User { name: string }\nexport function make_user() -> User { return User { name: \"Ada\" } }";
+        std::fs::write(&main, main_source).unwrap();
+        std::fs::write(&helper, helper_source).unwrap();
+        let index = WorkspaceIndex::from_roots(&[root.path().to_path_buf()], &HashMap::new());
+        let use_offset = main_source.find("user.name").unwrap();
+        assert_eq!(
+            index.member_type(&main, "user", use_offset),
+            Some(Type::Named("User".into()))
+        );
+        assert!(
+            index
+                .completion_symbols(&main, Some("user"), use_offset)
+                .iter()
+                .any(|(name, _, kind)| name == "name" && *kind == CompletionItemKind::FIELD)
+        );
     }
 }

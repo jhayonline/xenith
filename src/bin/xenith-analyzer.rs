@@ -1,6 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
-    fs,
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -19,9 +18,49 @@ struct Backend {
     client: Client,
     documents: Arc<RwLock<HashMap<Url, Document>>>,
     workspace_roots: Arc<RwLock<Vec<PathBuf>>>,
+    checked_projects: Arc<RwLock<HashMap<PathBuf, check::TypedProgram>>>,
+    workspace: Arc<RwLock<analyzer::WorkspaceIndex>>,
 }
 
 impl Backend {
+    async fn ensure_workspace(&self) {
+        let documents = self.documents.read().await.clone();
+        let mut roots = self.workspace_roots.read().await.clone();
+        if roots.is_empty() {
+            roots.extend(
+                documents
+                    .keys()
+                    .filter_map(|uri| uri.to_file_path().ok())
+                    .map(|path| project_root(&path)),
+            );
+        }
+        if roots.is_empty() || self.workspace.read().await.covers_roots(&roots) {
+            return;
+        }
+        let overlays: HashMap<_, _> = documents
+            .iter()
+            .filter_map(|(uri, document)| {
+                uri.to_file_path()
+                    .ok()
+                    .map(|path| (path, document.text.clone()))
+            })
+            .collect();
+        let index = tokio::task::spawn_blocking(move || {
+            analyzer::WorkspaceIndex::from_roots(&roots, &overlays)
+        })
+        .await;
+        if let Ok(index) = index {
+            *self.workspace.write().await = index;
+        }
+    }
+
+    async fn update_workspace_document(&self, uri: &Url, source: &str) {
+        self.ensure_workspace().await;
+        if let Ok(path) = uri.to_file_path() {
+            self.workspace.write().await.upsert(path, source.to_owned());
+        }
+    }
+
     async fn source(&self, uri: &Url) -> Option<String> {
         if let Some(document) = self.documents.read().await.get(uri) {
             return Some(document.text.clone());
@@ -30,85 +69,180 @@ impl Backend {
         tokio::fs::read_to_string(path).await.ok()
     }
 
-    async fn open_sources(&self, current_uri: &Url, current_text: &str) -> HashMap<Url, Document> {
-        let mut documents = self.documents.read().await.clone();
-        documents.insert(
-            current_uri.clone(),
-            Document {
-                text: current_text.to_owned(),
-                version: self
-                    .documents
-                    .read()
-                    .await
-                    .get(current_uri)
-                    .map_or(0, |doc| doc.version),
-            },
-        );
-        documents
-    }
-
-    fn project_program(uri: &Url, source: &str) -> Option<syntax::Program> {
-        let path = uri.to_file_path().ok()?;
-        project::load_program_with_source(&path, source)
-            .ok()
-            .map(|(program, _)| program)
-    }
-
     async fn refresh(&self, uri: Url, text: String, version: i32) {
-        let diagnostic_uri = uri.clone();
-        let items = tokio::task::spawn_blocking(move || diagnostics(&diagnostic_uri, &text))
+        let current_path = uri.to_file_path().unwrap_or_default();
+        if let Err(errors) = syntax::parse(&current_path, &text) {
+            let items = errors
+                .into_iter()
+                .map(|error| to_lsp(&text, error))
+                .collect();
+            if self.documents.read().await.get(&uri).map(|doc| doc.version) == Some(version) {
+                self.client
+                    .publish_diagnostics(uri.clone(), items, Some(version))
+                    .await;
+            }
+            // A helper module can have syntax errors while the project root still
+            // needs rechecking so stale diagnostics elsewhere are cleared.
+            if project_main_path(&current_path) == current_path {
+                return;
+            }
+        }
+        let cache_path = project_main_path(&current_path);
+        let cache_key = cache_path.canonicalize().unwrap_or(cache_path.clone());
+        let mut overlays: HashMap<PathBuf, String> = self
+            .documents
+            .read()
             .await
-            .unwrap_or_default();
+            .iter()
+            .filter_map(|(document_uri, document)| {
+                document_uri
+                    .to_file_path()
+                    .ok()
+                    .map(|path| (path, document.text.clone()))
+            })
+            .collect();
+        overlays.insert(current_path.clone(), text.clone());
+        let diagnostic_uri = Url::from_file_path(&cache_path).unwrap_or_else(|_| uri.clone());
+        let main_source = if let Some(source) = overlays.get(&cache_path) {
+            source.clone()
+        } else {
+            tokio::fs::read_to_string(&cache_path)
+                .await
+                .unwrap_or_else(|_| text.clone())
+        };
+        let previous = self.checked_projects.read().await.get(&cache_key).cloned();
+        let diagnostic_uri_for_check = diagnostic_uri.clone();
+        let diagnostic_overlays = overlays.clone();
+        let (mut diagnostic_sets, checked) = tokio::task::spawn_blocking(move || {
+            diagnostics(
+                &diagnostic_uri_for_check,
+                &main_source,
+                &diagnostic_overlays,
+                previous.as_ref(),
+            )
+        })
+        .await
+        .unwrap_or_default();
         if self.documents.read().await.get(&uri).map(|doc| doc.version) != Some(version) {
             return;
         }
-        self.client
-            .publish_diagnostics(uri, items, Some(version))
-            .await;
+        for (path, source) in &overlays {
+            if !diagnostic_sets
+                .iter()
+                .any(|(existing, _, _)| existing == path)
+            {
+                diagnostic_sets.push((path.clone(), source.clone(), Vec::new()));
+            }
+        }
+        if let Some(checked) = checked {
+            self.checked_projects
+                .write()
+                .await
+                .insert(cache_key, checked);
+        }
+        let documents = self.documents.read().await;
+        for (path, _, items) in diagnostic_sets {
+            let target_uri = documents
+                .keys()
+                .find(|document_uri| {
+                    document_uri
+                        .to_file_path()
+                        .ok()
+                        .is_some_and(|document_path| {
+                            normalize_path(&document_path) == normalize_path(&path)
+                        })
+                })
+                .cloned()
+                .or_else(|| Url::from_file_path(&path).ok());
+            let Some(target_uri) = target_uri else {
+                continue;
+            };
+            let target_version = documents.get(&target_uri).map(|document| document.version);
+            self.client
+                .publish_diagnostics(target_uri, items, target_version)
+                .await;
+        }
     }
 }
 
-fn diagnostics(uri: &Url, source: &str) -> Vec<Diagnostic> {
+fn diagnostics(
+    uri: &Url,
+    source: &str,
+    overlays: &HashMap<PathBuf, String>,
+    previous: Option<&check::TypedProgram>,
+) -> (
+    Vec<(PathBuf, String, Vec<Diagnostic>)>,
+    Option<check::TypedProgram>,
+) {
     let path = uri
         .to_file_path()
         .unwrap_or_else(|_| PathBuf::from("<buffer>"));
     match syntax::parse(&path, source) {
         Ok(_) => {}
         Err(errors) => {
-            return errors
-                .into_iter()
-                .map(|error| to_lsp(source, error))
-                .collect();
+            return (vec![diagnostic_set(path, source, errors)], None);
         }
     }
-    let (program, _) = match project::load_program_with_source(&path, source) {
+    let (program, paths) = match project::load_program_with_sources(&path, overlays) {
         Ok(program) => program,
         Err(NativeError::Diagnostics {
+            path: error_path,
+            source: error_source,
             diagnostics: errors,
-            ..
         }) => {
-            return errors
-                .into_iter()
-                .map(|error| to_lsp(source, error))
-                .collect();
+            return (
+                vec![diagnostic_set(error_path, &error_source, errors)],
+                None,
+            );
+        }
+        Err(NativeError::DiagnosticsMany { entries }) => {
+            return (
+                entries
+                    .into_iter()
+                    .map(|(path, source, errors)| diagnostic_set(path, &source, errors))
+                    .collect(),
+                None,
+            );
         }
         Err(error) => {
-            return vec![to_lsp(
-                source,
-                syntax::Diagnostic {
-                    message: error.to_string(),
-                    span: None,
-                },
-            )];
+            return (
+                vec![(
+                    path.clone(),
+                    source.to_owned(),
+                    vec![to_lsp(
+                        source,
+                        syntax::Diagnostic {
+                            message: error.to_string(),
+                            span: None,
+                        },
+                    )],
+                )],
+                None,
+            );
         }
     };
-    match check::check(&program) {
-        Ok(_) => Vec::new(),
-        Err(errors) => errors
-            .into_iter()
-            .map(|error| to_lsp(source, error))
-            .collect(),
+    match check::check_incremental(&program, previous) {
+        Ok(typed) => (
+            paths
+                .into_iter()
+                .map(|path| (path, String::new(), Vec::new()))
+                .collect(),
+            Some(typed),
+        ),
+        Err(errors) => (vec![diagnostic_set(path, source, errors)], None),
     }
+}
+
+fn diagnostic_set(
+    path: PathBuf,
+    source: &str,
+    errors: Vec<syntax::Diagnostic>,
+) -> (PathBuf, String, Vec<Diagnostic>) {
+    let diagnostics = errors
+        .into_iter()
+        .map(|error| to_lsp(source, error))
+        .collect();
+    (path, source.to_owned(), diagnostics)
 }
 
 fn to_lsp(source: &str, error: syntax::Diagnostic) -> Diagnostic {
@@ -234,38 +368,23 @@ fn valid_new_name(name: &str) -> bool {
         )
 }
 
-fn xenith_files(root: &Path) -> Vec<PathBuf> {
-    fn visit(dir: &Path, out: &mut Vec<PathBuf>) {
-        let Ok(entries) = fs::read_dir(dir) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            if name.starts_with('.')
-                || matches!(name.as_ref(), "target" | "node_modules" | "vendor")
-            {
-                continue;
-            }
-            if path.is_dir() {
-                visit(&path, out);
-            } else if path.extension().is_some_and(|extension| extension == "xen") {
-                out.push(path);
-            }
-        }
-    }
-    let mut files = Vec::new();
-    visit(root, &mut files);
-    files
-}
-
 fn project_root(file: &Path) -> PathBuf {
     file.ancestors()
         .find(|path| path.join("xenith.toml").is_file())
         .map(Path::to_path_buf)
         .or_else(|| file.parent().map(Path::to_path_buf))
         .unwrap_or_default()
+}
+
+fn project_main_path(file: &Path) -> PathBuf {
+    file.ancestors()
+        .find(|path| path.join("xenith.toml").is_file())
+        .map(|root| root.join("src/main.xen"))
+        .unwrap_or_else(|| file.to_path_buf())
+}
+
+fn normalize_path(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
 #[tower_lsp::async_trait]
@@ -356,6 +475,8 @@ impl LanguageServer for Backend {
                 version: document.version,
             },
         );
+        self.update_workspace_document(&document.uri, &document.text)
+            .await;
         self.refresh(document.uri, document.text, document.version)
             .await;
     }
@@ -390,12 +511,20 @@ impl LanguageServer for Backend {
                 version,
             },
         );
+        self.update_workspace_document(&uri, &text).await;
         self.refresh(uri, text, version).await;
     }
 
     async fn did_close(&self, params: DidCloseTextDocumentParams) {
         let uri = params.text_document.uri;
         self.documents.write().await.remove(&uri);
+        if let Ok(path) = uri.to_file_path() {
+            if let Ok(source) = tokio::fs::read_to_string(&path).await {
+                self.update_workspace_document(&uri, &source).await;
+            } else {
+                self.workspace.write().await.remove(&path);
+            }
+        }
         self.client.publish_diagnostics(uri, Vec::new(), None).await;
     }
 
@@ -406,7 +535,6 @@ impl LanguageServer for Backend {
         };
         let path = uri.to_file_path().unwrap_or_default();
         let analysis = analyzer::Analysis::new(&path, &source);
-        let program = Self::project_program(&uri, &source);
         let offset = analyzer::position_offset(&source, params.text_document_position.position);
         let current = analysis
             .token_at(offset)
@@ -424,7 +552,7 @@ impl LanguageServer for Backend {
             ),
             |token| analyzer::range(&source, token.span),
         );
-        let mut candidates = analyzer::completion_words(&analysis);
+        self.ensure_workspace().await;
         let before_cursor_token = analyzer::lex(&source)
             .into_iter()
             .filter(|token| token.span.end <= current.map_or(offset, |token| token.span.start))
@@ -442,76 +570,29 @@ impl LanguageServer for Backend {
         }) || before_cursor_token
             .last()
             .is_some_and(|token| matches!(token.text.as_str(), ":" | "->"));
-        if let Some(program) = &program {
-            let cursor_token_start = current.map_or(offset, |token| token.span.start);
-            let before = analyzer::lex(&source)
-                .into_iter()
-                .filter(|token| token.span.end <= cursor_token_start)
-                .collect::<Vec<_>>();
-            let member_receiver = before
-                .last()
-                .filter(|token| token.text == ".")
-                .and_then(|_| before.get(before.len().saturating_sub(2)))
-                .map(|token| token.text.as_str());
-            if let Some(receiver) = member_receiver {
-                let mut receiver_type = None;
-                for pair in before.windows(3).rev() {
-                    if pair[0].text == receiver && pair[1].text == ":" {
-                        receiver_type = Some(pair[2].text.as_str());
-                        break;
-                    }
-                }
-                if let Some(ty) = receiver_type {
-                    candidates = program
-                        .structs
-                        .iter()
-                        .find(|structure| structure.name == ty)
-                        .map(|structure| {
-                            structure
-                                .fields
-                                .iter()
-                                .map(|field| {
-                                    (
-                                        field.name.clone(),
-                                        analyzer::display_type(&field.ty),
-                                        CompletionItemKind::FIELD,
-                                    )
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                } else {
-                    candidates.clear();
-                }
-            }
-            candidates.extend(program.functions.iter().map(|function| {
-                (
-                    function.name.clone(),
-                    analyzer::function_detail(function),
-                    CompletionItemKind::FUNCTION,
-                )
-            }));
-            candidates.extend(program.structs.iter().map(|structure| {
-                (
-                    structure.name.clone(),
-                    analyzer::structure_detail(structure),
-                    CompletionItemKind::STRUCT,
-                )
-            }));
-            candidates.extend(program.enums.iter().map(|enumeration| {
-                (
-                    enumeration.name.clone(),
-                    analyzer::enum_detail(enumeration),
-                    CompletionItemKind::ENUM,
-                )
-            }));
-            if member_receiver.is_some() {
-                candidates.retain(|(_, _, kind)| *kind == CompletionItemKind::FIELD);
-            } else {
-                candidates.sort_by(|left, right| left.0.cmp(&right.0));
-                candidates.dedup_by(|left, right| left.0 == right.0);
-            }
+        let cursor_token_start = current.map_or(offset, |token| token.span.start);
+        let before = analyzer::lex(&source)
+            .into_iter()
+            .filter(|token| token.span.end <= cursor_token_start)
+            .collect::<Vec<_>>();
+        let member_receiver = before
+            .last()
+            .filter(|token| token.text == ".")
+            .and_then(|_| before.get(before.len().saturating_sub(2)))
+            .map(|token| token.text.as_str());
+        let mut candidates = analyzer::completion_words(&analysis);
+        let scoped = self
+            .workspace
+            .read()
+            .await
+            .completion_symbols(&path, member_receiver, offset);
+        if member_receiver.is_some() {
+            candidates = scoped;
+        } else {
+            candidates.extend(scoped);
         }
+        candidates.sort_by(|left, right| left.0.cmp(&right.0));
+        candidates.dedup_by(|left, right| left.0 == right.0);
         let active_function = analysis
             .symbols
             .iter()
@@ -574,11 +655,19 @@ impl LanguageServer for Backend {
             .to_file_path()
             .unwrap_or_default();
         let analysis = analyzer::Analysis::new(&path, &source);
-        let program = Self::project_program(&position.text_document.uri, &source);
         let Some(token) = token_at(&analysis, &source, position.position) else {
             return Ok(None);
         };
-        let contents = word_detail(&analysis, program.as_ref(), &token.text, token.span.start);
+        self.ensure_workspace().await;
+        let contents = {
+            let workspace = self.workspace.read().await;
+            workspace.symbol_at(&path, token.span.start).and_then(|id| {
+                workspace
+                    .definition(&id)
+                    .map(|(_, symbol)| format!("```xenith\n{}\n```", symbol.detail))
+            })
+        }
+        .or_else(|| word_detail(&analysis, None, &token.text, token.span.start));
         Ok(contents.map(|value| Hover {
             contents: HoverContents::Markup(MarkupContent {
                 kind: MarkupKind::Markdown,
@@ -602,49 +691,20 @@ impl LanguageServer for Backend {
         let Some(token) = token_at(&analysis, &source, position.position) else {
             return Ok(None);
         };
-        if let Some(symbol) = analysis.definition(&token.text, token.span.start) {
-            return Ok(Some(GotoDefinitionResponse::Scalar(Location {
-                uri,
-                range: analyzer::range(&source, symbol.span),
-            })));
-        }
-        if let Some(program) = Self::project_program(&uri, &source) {
-            for function in program
-                .functions
-                .iter()
-                .filter(|function| function.name == token.text)
-            {
-                if function.file.starts_with("std::") || function.file == "project" {
-                    continue;
+        self.ensure_workspace().await;
+        if let Some(id) = self
+            .workspace
+            .read()
+            .await
+            .symbol_at(&path, token.span.start)
+        {
+            if let Some((module, symbol)) = self.workspace.read().await.definition(&id) {
+                if let Ok(target_uri) = Url::from_file_path(&module.path) {
+                    return Ok(Some(GotoDefinitionResponse::Scalar(Location {
+                        uri: target_uri,
+                        range: analyzer::range(&module.source, symbol.span),
+                    })));
                 }
-                let function_path = PathBuf::from(&function.file);
-                let dependency = analyzer::Analysis::new(&function_path, &function.source);
-                if let Some(symbol) = dependency
-                    .symbols
-                    .iter()
-                    .filter(|symbol| symbol.kind == SymbolKind::FUNCTION)
-                    .min_by_key(|symbol| symbol.full_span.start.abs_diff(function.span.start))
-                {
-                    if let Ok(target_uri) = Url::from_file_path(&function_path) {
-                        return Ok(Some(GotoDefinitionResponse::Scalar(Location {
-                            uri: target_uri,
-                            range: analyzer::range(&function.source, symbol.span),
-                        })));
-                    }
-                }
-            }
-        }
-        for (other_uri, document) in self.open_sources(&uri, &source).await {
-            if other_uri == uri {
-                continue;
-            }
-            let other_path = other_uri.to_file_path().unwrap_or_default();
-            let other = analyzer::Analysis::new(&other_path, &document.text);
-            if let Some(symbol) = other.definition(&token.text, usize::MAX) {
-                return Ok(Some(GotoDefinitionResponse::Scalar(Location {
-                    uri: other_uri,
-                    range: analyzer::range(&document.text, symbol.span),
-                })));
             }
         }
         Ok(None)
@@ -661,36 +721,30 @@ impl LanguageServer for Backend {
         let Some(token) = token_at(&analysis, &source, position.position) else {
             return Ok(Some(Vec::new()));
         };
-        let definition = analysis.definition(&token.text, token.span.start).cloned();
+        self.ensure_workspace().await;
+        let workspace = self.workspace.read().await;
+        let Some(id) = workspace.symbol_at(&path, token.span.start) else {
+            return Ok(Some(Vec::new()));
+        };
         let include_declaration = params.context.include_declaration;
-        let mut locations = Vec::new();
-        for (document_uri, document) in self.open_sources(&uri, &source).await {
-            let document_path = document_uri.to_file_path().unwrap_or_default();
-            let document_analysis = analyzer::Analysis::new(&document_path, &document.text);
-            let selected = if document_uri == uri {
-                definition.as_ref()
-            } else {
-                None
-            };
-            let spans = selected
-                .map(|symbol| document_analysis.references_to(symbol))
-                .unwrap_or_default();
-            locations.extend(
-                spans
-                    .into_iter()
-                    .filter(|span| {
-                        include_declaration
-                            || !(document_uri == uri
-                                && definition
-                                    .as_ref()
-                                    .is_some_and(|symbol| *span == symbol.span))
-                    })
-                    .map(|span| Location {
-                        uri: document_uri.clone(),
-                        range: analyzer::range(&document.text, span),
-                    }),
-            );
-        }
+        let locations = workspace
+            .references(&id)
+            .into_iter()
+            .filter_map(|(path, span)| {
+                if !include_declaration
+                    && path == id.path
+                    && span.start == id.start
+                    && span.end == id.end
+                {
+                    return None;
+                }
+                let module = workspace.modules.get(&path)?;
+                Some(Location {
+                    uri: Url::from_file_path(&path).ok()?,
+                    range: analyzer::range(&module.source, span),
+                })
+            })
+            .collect();
         Ok(Some(locations))
     }
 
@@ -708,33 +762,23 @@ impl LanguageServer for Backend {
         let Some(token) = token_at(&analysis, &source, position.position) else {
             return Ok(None);
         };
-        let Some(declaration) = analysis.definition(&token.text, token.span.start).cloned() else {
+        self.ensure_workspace().await;
+        let workspace = self.workspace.read().await;
+        let Some(id) = workspace.symbol_at(&path, token.span.start) else {
             return Ok(None);
         };
         let mut changes = HashMap::new();
-        for (document_uri, document) in self.open_sources(&uri, &source).await {
-            if document_uri != uri {
-                continue;
-            }
-            let document_path = document_uri.to_file_path().unwrap_or_default();
-            let document_analysis = analyzer::Analysis::new(&document_path, &document.text);
-            let Some(target) = document_analysis
-                .symbols
-                .iter()
-                .find(|symbol| symbol.span == declaration.span)
-            else {
-                continue;
-            };
-            let edits = document_analysis
-                .references_to(target)
-                .into_iter()
-                .map(|span| TextEdit {
-                    range: analyzer::range(&document.text, span),
-                    new_text: params.new_name.clone(),
-                })
-                .collect::<Vec<_>>();
-            if !edits.is_empty() {
-                changes.insert(document_uri, edits);
+        for (path, span) in workspace.references(&id) {
+            if let Some(module) = workspace.modules.get(&path) {
+                if let Ok(document_uri) = Url::from_file_path(&path) {
+                    changes
+                        .entry(document_uri)
+                        .or_insert_with(Vec::new)
+                        .push(TextEdit {
+                            range: analyzer::range(&module.source, span),
+                            new_text: params.new_name.clone(),
+                        });
+                }
             }
         }
         Ok(Some(WorkspaceEdit {
@@ -868,19 +912,25 @@ impl LanguageServer for Backend {
         else {
             return Ok(None);
         };
+        let namespace = if open >= 2 && tokens[open - 2].text == "." {
+            open.checked_sub(3).map(|index| tokens[index].text.as_str())
+        } else {
+            None
+        };
         let active_parameter = tokens[open + 1..]
             .iter()
             .take_while(|t| t.span.start < offset)
             .filter(|t| t.text == ",")
             .count() as u32;
-        let program = Self::project_program(&uri, &source);
-        let Some(function) = program
-            .as_ref()
-            .and_then(|p| p.functions.iter().find(|f| f.name == callee.text))
-        else {
+        self.ensure_workspace().await;
+        let Some(function) = self.workspace.read().await.function_for_name(
+            &uri.to_file_path().unwrap_or_default(),
+            &callee.text,
+            namespace,
+        ) else {
             return Ok(None);
         };
-        let label = analyzer::function_detail(function);
+        let label = analyzer::function_detail(&function);
         let parameters = function
             .params
             .iter()
@@ -911,30 +961,14 @@ impl LanguageServer for Backend {
         params: WorkspaceSymbolParams,
     ) -> Result<Option<Vec<SymbolInformation>>> {
         let query = params.query.to_lowercase();
-        let documents = self.documents.read().await.clone();
-        let mut files: HashSet<PathBuf> = documents
-            .keys()
-            .filter_map(|uri| uri.to_file_path().ok())
-            .collect();
-        let mut roots: HashSet<PathBuf> =
-            self.workspace_roots.read().await.iter().cloned().collect();
-        roots.extend(files.iter().map(|file| project_root(file)));
-        for root in roots {
-            files.extend(xenith_files(&root));
-        }
+        self.ensure_workspace().await;
+        let workspace = self.workspace.read().await;
         let mut results = Vec::new();
-        for path in files {
+        for (path, module) in &workspace.modules {
             let Ok(uri) = Url::from_file_path(&path) else {
                 continue;
             };
-            let source = documents
-                .get(&uri)
-                .map(|document| document.text.clone())
-                .or_else(|| fs::read_to_string(&path).ok());
-            let Some(source) = source else {
-                continue;
-            };
-            for symbol in analyzer::Analysis::new(&path, &source).symbols {
+            for symbol in &module.analysis.symbols {
                 if !matches!(
                     symbol.kind,
                     SymbolKind::FUNCTION | SymbolKind::STRUCT | SymbolKind::ENUM
@@ -943,14 +977,14 @@ impl LanguageServer for Backend {
                     continue;
                 }
                 results.push(SymbolInformation {
-                    name: symbol.name,
+                    name: symbol.name.clone(),
                     kind: symbol.kind,
                     tags: None,
                     deprecated: None,
                     container_name: None,
                     location: Location {
                         uri: uri.clone(),
-                        range: analyzer::range(&source, symbol.span),
+                        range: analyzer::range(&module.source, symbol.span),
                     },
                 });
             }
@@ -1007,6 +1041,8 @@ async fn main() {
         client,
         documents: Arc::new(RwLock::new(HashMap::new())),
         workspace_roots: Arc::new(RwLock::new(Vec::new())),
+        checked_projects: Arc::new(RwLock::new(HashMap::new())),
+        workspace: Arc::new(RwLock::new(analyzer::WorkspaceIndex::default())),
     })
     .finish();
     Server::new(tokio::io::stdin(), tokio::io::stdout(), socket)

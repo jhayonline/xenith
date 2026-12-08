@@ -16,7 +16,7 @@ pub struct Project {
 }
 
 pub fn load_program(main_path: &Path) -> Result<(Program, Vec<PathBuf>), NativeError> {
-    load_program_inner(main_path, None)
+    load_program_inner(main_path, &HashMap::new())
 }
 
 /// Load a project while using the editor's current buffer for its entry file.
@@ -26,14 +26,37 @@ pub fn load_program_with_source(
     main_path: &Path,
     main_source: &str,
 ) -> Result<(Program, Vec<PathBuf>), NativeError> {
-    load_program_inner(main_path, Some(main_source))
+    load_program_with_sources(
+        main_path,
+        &HashMap::from([(main_path.to_path_buf(), main_source.to_owned())]),
+    )
+}
+
+/// Load a project using unsaved editor buffers for any modules present in the
+/// override map. Keys may be absolute paths; they are canonicalized when
+/// modules are loaded.
+pub fn load_program_with_sources(
+    main_path: &Path,
+    source_overrides: &HashMap<PathBuf, String>,
+) -> Result<(Program, Vec<PathBuf>), NativeError> {
+    load_program_inner(main_path, source_overrides)
 }
 
 fn load_program_inner(
     main_path: &Path,
-    main_source: Option<&str>,
+    source_overrides: &HashMap<PathBuf, String>,
 ) -> Result<(Program, Vec<PathBuf>), NativeError> {
-    if main_source.is_none() && !main_path.is_file() {
+    let normalized_overrides: HashMap<_, _> = source_overrides
+        .iter()
+        .map(|(path, source)| {
+            (
+                path.canonicalize().unwrap_or_else(|_| path.clone()),
+                source.clone(),
+            )
+        })
+        .collect();
+    let source_overrides = &normalized_overrides;
+    if !main_path.is_file() && !source_overrides.contains_key(main_path) {
         return Err(NativeError::NotImplemented("missing src/main.xen".into()));
     }
     let mut visiting = HashSet::new();
@@ -49,7 +72,7 @@ fn load_program_inner(
         &mut cache,
         &mut stack,
         &mut paths,
-        main_source,
+        source_overrides,
     )?;
     Ok((program, paths))
 }
@@ -62,7 +85,7 @@ fn load_module(
     cache: &mut HashMap<PathBuf, Program>,
     stack: &mut Vec<PathBuf>,
     paths: &mut Vec<PathBuf>,
-    source_override: Option<&str>,
+    source_overrides: &HashMap<PathBuf, String>,
 ) -> Result<Program, NativeError> {
     let is_standard = path.to_string_lossy().starts_with("std::");
     let path = if is_standard {
@@ -97,8 +120,8 @@ fn load_module(
                 NativeError::NotImplemented(format!("unknown standard module `{name}`"))
             })?
             .to_string()
-    } else if let Some(source) = source_override {
-        source.to_owned()
+    } else if let Some(source) = source_overrides.get(&path) {
+        source.clone()
     } else {
         fs::read_to_string(&path).map_err(NativeError::io)?
     };
@@ -136,7 +159,7 @@ fn load_module(
             cache,
             stack,
             paths,
-            None,
+            source_overrides,
         )?;
         if let Some(namespace) = &import.namespace {
             if !imported_namespaces.insert(namespace.clone()) {
