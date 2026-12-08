@@ -1240,6 +1240,24 @@ impl Parser {
                     (None, None, None)
                 } else {
                     let mut enum_name = self.identifier("enum name")?;
+                    if self.peek() == Some("<") {
+                        self.take();
+                        let mut type_arguments = vec![self.ty()?];
+                        while self.peek() == Some(",") {
+                            self.take();
+                            type_arguments.push(self.ty()?);
+                        }
+                        self.need(">")?;
+                        enum_name = format!(
+                            "{}__{}",
+                            enum_name,
+                            type_arguments
+                                .iter()
+                                .map(type_key)
+                                .collect::<Vec<_>>()
+                                .join("__")
+                        );
+                    }
                     self.need("::")?;
                     if self.peek() != Some("=>")
                         && self.tokens.get(self.i + 1).map(String::as_str) == Some("::")
@@ -1536,7 +1554,30 @@ impl Parser {
                     .collect::<Vec<_>>()
                     .join("__")
             );
-            if self.peek() == Some("{") {
+            if self.peek() == Some("::") {
+                self.take();
+                let variant = self.identifier("enum variant name")?;
+                let payload = if self.peek() == Some("(") {
+                    self.take();
+                    let mut payload = Vec::new();
+                    if self.peek() != Some(")") {
+                        payload.push(self.expr()?);
+                        while self.peek() == Some(",") {
+                            self.take();
+                            payload.push(self.expr()?);
+                        }
+                    }
+                    self.need(")")?;
+                    payload
+                } else {
+                    Vec::new()
+                };
+                Ok(Expr::EnumVariant {
+                    enum_name: specialized,
+                    variant,
+                    arguments: payload,
+                })
+            } else if self.peek() == Some("{") {
                 self.take();
                 let mut fields = vec![];
                 while self.peek() != Some("}") {

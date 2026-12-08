@@ -1,7 +1,7 @@
 use super::{
     check::{StructLayout, TypedProgram},
     error::NativeError,
-    syntax::{Expr, Function, InterpolationPart, Span, Stmt, Type},
+    syntax::{Expr, Function, InterpolationPart, MatchArm, Span, Stmt, Type},
 };
 use cranelift_codegen::{
     ir::{
@@ -1010,18 +1010,101 @@ fn emit_release_values(
     layouts: &HashMap<String, StructLayout>,
 ) {
     for (lanes, ty) in values.values() {
+        adjust_managed_value(b, lanes, ty, false, m, layouts);
+    }
+}
+
+fn adjust_managed_value(
+    b: &mut FunctionBuilder,
+    lanes: &[Value],
+    ty: &Type,
+    retain: bool,
+    m: &mut ObjectModule,
+    layouts: &HashMap<String, StructLayout>,
+) {
+    let Type::Named(name) = ty else {
         for lane in managed_lanes(ty, layouts) {
             let _ = runtime_call(
                 b,
                 m,
-                "xenith_release",
+                if retain {
+                    "xenith_retain"
+                } else {
+                    "xenith_release"
+                },
                 vec![AbiParam::new(m.target_config().pointer_type())],
                 vec![],
                 &[lanes[lane]],
             );
         }
+        return;
+    };
+    let Some(variants) = layouts
+        .get(name)
+        .and_then(|layout| layout.variants.as_ref())
+    else {
+        for lane in managed_lanes(ty, layouts) {
+            let _ = runtime_call(
+                b,
+                m,
+                if retain {
+                    "xenith_retain"
+                } else {
+                    "xenith_release"
+                },
+                vec![AbiParam::new(m.target_config().pointer_type())],
+                vec![],
+                &[lanes[lane]],
+            );
+        }
+        return;
+    };
+    let variants = variants.clone();
+    let merge = b.create_block();
+    let tests: Vec<_> = (0..variants.len()).map(|_| b.create_block()).collect();
+    if let Some(first) = tests.first() {
+        b.ins().jump(*first, &[]);
+    } else {
+        b.ins().jump(merge, &[]);
     }
-    let _ = layouts;
+    for (index, (_, payload)) in variants.iter().enumerate() {
+        b.switch_to_block(tests[index]);
+        let body = b.create_block();
+        if index + 1 == variants.len() {
+            b.ins().jump(body, &[]);
+        } else {
+            let is_variant = b.ins().icmp_imm(IntCC::Equal, lanes[0], index as i64);
+            b.ins().brif(is_variant, body, &[], tests[index + 1], &[]);
+        }
+        b.seal_block(tests[index]);
+        b.switch_to_block(body);
+        let mut offset = 1;
+        for field in payload {
+            for lane in managed_lanes(field, layouts) {
+                let _ = runtime_call(
+                    b,
+                    m,
+                    if retain {
+                        "xenith_retain"
+                    } else {
+                        "xenith_release"
+                    },
+                    vec![AbiParam::new(m.target_config().pointer_type())],
+                    vec![],
+                    &[lanes[offset + lane]],
+                );
+            }
+            offset += flat(field, layouts).len();
+        }
+        b.ins().jump(merge, &[]);
+        b.seal_block(body);
+    }
+    if let Some(last) = tests.last() {
+        // The last tag is the fallback branch; its payload was just handled.
+        let _ = last;
+    }
+    b.switch_to_block(merge);
+    b.seal_block(merge);
 }
 
 fn emit_retain_borrowed_with_layouts(
@@ -1035,16 +1118,7 @@ fn emit_retain_borrowed_with_layouts(
     if matches!(expression, Expr::Name(_) | Expr::Field { .. })
         || matches!(expression, Expr::Index { .. }) && !projection_is_owned(expression)
     {
-        for lane in managed_lanes(ty, layouts) {
-            let _ = runtime_call(
-                b,
-                m,
-                "xenith_retain",
-                vec![AbiParam::new(m.target_config().pointer_type())],
-                vec![],
-                &[lowered[lane]],
-            );
-        }
+        adjust_managed_value(b, lowered, ty, true, m, layouts);
     }
 }
 
@@ -1077,16 +1151,7 @@ fn emit_release_one_with_layouts(
     m: &mut ObjectModule,
     layouts: &HashMap<String, StructLayout>,
 ) {
-    for lane in managed_lanes(ty, layouts) {
-        let _ = runtime_call(
-            b,
-            m,
-            "xenith_release",
-            vec![AbiParam::new(m.target_config().pointer_type())],
-            vec![],
-            &[lanes[lane]],
-        );
-    }
+    adjust_managed_value(b, lanes, ty, false, m, layouts);
 }
 
 fn emit_release_extras_with_layouts(
@@ -1110,16 +1175,7 @@ fn retain_call_argument(
     m: &mut ObjectModule,
     layouts: &HashMap<String, StructLayout>,
 ) {
-    for lane in managed_lanes(ty, layouts) {
-        let _ = runtime_call(
-            b,
-            m,
-            "xenith_retain",
-            vec![AbiParam::new(m.target_config().pointer_type())],
-            vec![],
-            &[lowered[lane]],
-        );
-    }
+    adjust_managed_value(b, lowered, ty, true, m, layouts);
 }
 
 fn release_temporary_with_layouts(
@@ -1179,16 +1235,7 @@ fn release_managed_with_layouts(
     m: &mut ObjectModule,
     layouts: &HashMap<String, StructLayout>,
 ) {
-    for lane in managed_lanes(ty, layouts) {
-        let _ = runtime_call(
-            b,
-            m,
-            "xenith_release",
-            vec![AbiParam::new(m.target_config().pointer_type())],
-            vec![],
-            &[lowered[lane]],
-        );
-    }
+    adjust_managed_value(b, lowered, ty, false, m, layouts);
 }
 
 fn release_managed(b: &mut FunctionBuilder, lowered: &[Value], ty: &Type, m: &mut ObjectModule) {
@@ -2304,6 +2351,42 @@ fn lower(
     lowered
 }
 
+fn encode_enum_payload(
+    b: &mut FunctionBuilder,
+    values: &[Value],
+    ty: &Type,
+    layouts: &HashMap<String, StructLayout>,
+) -> Vec<Value> {
+    flat(ty, layouts)
+        .into_iter()
+        .zip(values.iter().copied())
+        .map(|(lane_type, value)| match lane_type {
+            types::I64 => value,
+            types::F64 => b.ins().bitcast(types::I64, MemFlags::new(), value),
+            types::I8 => b.ins().uextend(types::I64, value),
+            _ => b.ins().sextend(types::I64, value),
+        })
+        .collect()
+}
+
+fn decode_enum_payload(
+    b: &mut FunctionBuilder,
+    values: &[Value],
+    ty: &Type,
+    layouts: &HashMap<String, StructLayout>,
+) -> Vec<Value> {
+    flat(ty, layouts)
+        .into_iter()
+        .zip(values.iter().copied())
+        .map(|(lane_type, value)| match lane_type {
+            types::I64 => value,
+            types::F64 => b.ins().bitcast(types::F64, MemFlags::new(), value),
+            types::I8 | types::I32 => b.ins().ireduce(lane_type, value),
+            _ => value,
+        })
+        .collect()
+}
+
 fn lower_inner(
     b: &mut FunctionBuilder,
     x: &Expr,
@@ -2333,15 +2416,20 @@ fn lower_inner(
                 .expect("checked enum variant") as i64;
             let mut values = vec![b.ins().iconst(types::I32, tag)];
             for argument in arguments {
-                values.extend(lower(b, argument, v, ids, m, l).0);
+                let (argument_values, argument_type) = lower(b, argument, v, ids, m, l);
+                emit_retain_borrowed_with_layouts(
+                    b,
+                    argument,
+                    &argument_values,
+                    &argument_type,
+                    m,
+                    l,
+                );
+                values.extend(encode_enum_payload(b, &argument_values, &argument_type, l));
             }
             let expected = flat(&Type::Named(enum_name.clone()), l);
-            for lane in expected.into_iter().skip(values.len()) {
-                values.push(if lane == types::F64 {
-                    b.ins().f64const(0.0)
-                } else {
-                    b.ins().iconst(lane, 0)
-                });
+            for _ in expected.into_iter().skip(values.len()) {
+                values.push(b.ins().iconst(types::I64, 0));
             }
             (values, Type::Named(enum_name.clone()))
         }
@@ -2351,7 +2439,28 @@ fn lower_inner(
             };
             let merge = b.create_block();
             let mut arm_blocks = Vec::new();
-            let result_type = infer_lowered_type(&arms[0].body, v, ids, l);
+            let values_for_arm = |arm: &MatchArm| {
+                let mut arm_values = v.clone();
+                if let (Some(variant), Some(binding)) = (&arm.variant, &arm.binding) {
+                    let payload_types = l[&enum_name]
+                        .variants
+                        .as_ref()
+                        .unwrap()
+                        .iter()
+                        .find(|(name, _)| name == variant)
+                        .unwrap()
+                        .1
+                        .clone();
+                    let payload_type = payload_types[0].clone();
+                    arm_values.insert(
+                        binding.clone(),
+                        (subject_values[1..].to_vec(), payload_type),
+                    );
+                }
+                arm_values
+            };
+            let first_arm_values = values_for_arm(&arms[0]);
+            let result_type = infer_lowered_type(&arms[0].body, &first_arm_values, ids, l);
             for ty in flat(&result_type, l) {
                 b.append_block_param(merge, ty);
             }
@@ -2386,15 +2495,17 @@ fn lower_inner(
             }
             for (index, arm) in arms.iter().enumerate() {
                 b.switch_to_block(arm_blocks[index]);
-                let mut arm_values = v.clone();
+                let mut arm_values = values_for_arm(arm);
                 if let Some(binding) = &arm.binding {
-                    arm_values.insert(
-                        binding.clone(),
-                        (
-                            subject_values[1..].to_vec(),
-                            infer_lowered_type(&arm.body, v, ids, l),
-                        ),
+                    let payload_type = arm_values[binding].1.clone();
+                    let payload_lanes = flat(&payload_type, l).len();
+                    let decoded = decode_enum_payload(
+                        b,
+                        &subject_values[1..1 + payload_lanes],
+                        &payload_type,
+                        l,
                     );
+                    arm_values.insert(binding.clone(), (decoded, payload_type));
                 }
                 let body = lower(b, &arm.body, &arm_values, ids, m, l).0;
                 b.ins().jump(merge, &body);

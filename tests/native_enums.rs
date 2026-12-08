@@ -57,3 +57,66 @@ fn compiles_native_enum_match() {
     link_host(&object, &executable).unwrap();
     assert_eq!(Command::new(executable).status().unwrap().code(), Some(42));
 }
+
+#[test]
+fn compiles_a_two_parameter_generic_outcome_enum_and_payload_match() {
+    let source = r#"
+enum Outcome<T, E> { Pass(T), Fail(E) }
+
+function integer_result(succeeds: bool) -> Outcome<i64, i64> {
+    if (succeeds) {
+        return Outcome<i64, i64>::Pass(42i64)
+    }
+    return Outcome<i64, i64>::Fail(7i64)
+}
+
+function integer_value(result: Outcome<i64, i64>) -> i64 {
+    return match result {
+        Outcome<i64, i64>::Pass(value) => value
+        Outcome<i64, i64>::Fail(error) => error
+    }
+}
+
+function failure_result() -> Outcome<string, Error> {
+    return Outcome<string, Error>::Fail(Error { message: "missing", code: "XEN5001", name: "Error", hint: "check the file path", function: "load", offset: 0i64, line: 0i64, column: 0i64, file: "input.json" })
+}
+
+function success_result() -> Outcome<string, Error> {
+    let message: string = "ok"
+    return Outcome<string, Error>::Pass(message)
+}
+
+function payload_matches(outcome: Outcome<string, Error>) -> bool {
+    return match outcome {
+        Outcome<string, Error>::Pass(value) => value == "ok"
+        Outcome<string, Error>::Fail(error) => error.message == "missing"
+    }
+}
+
+function is_failure(result: Outcome<string, Error>) -> bool {
+    return match result {
+        Outcome<string, Error>::Pass(value) => false
+        Outcome<string, Error>::Fail(error) => true
+    }
+}
+
+function main() -> i32 {
+    if (integer_value(integer_result(true)) == 42i64
+        && integer_value(integer_result(false)) == 7i64
+        && is_failure(failure_result())
+        && payload_matches(success_result())
+        && payload_matches(failure_result())) {
+        return 42
+    }
+    return 1
+}
+"#;
+    let program = parse(Path::new("src/main.xen"), source).unwrap();
+    let typed = check(&program).unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let object = directory.path().join("main.o");
+    let executable = directory.path().join("main");
+    emit_object(&typed, &object).unwrap();
+    link_host(&object, &executable).unwrap();
+    assert_eq!(Command::new(executable).status().unwrap().code(), Some(42));
+}

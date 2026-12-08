@@ -292,12 +292,16 @@ fn scalar_collection_lanes(
 }
 
 fn scalar_collection_supported(ty: &Type, layouts: &HashMap<String, StructLayout>) -> bool {
-    matches!(ty, Type::I32 | Type::I64 | Type::Bool | Type::Named(_))
+    !has_managed_enum_payload(ty, layouts)
+        && matches!(ty, Type::I32 | Type::I64 | Type::Bool | Type::Named(_))
         && scalar_collection_lanes(ty, layouts)
             .is_some_and(|lanes| !lanes.is_empty() && lanes.len() <= 8)
 }
 
 fn map_collection_supported(ty: &Type, layouts: &HashMap<String, StructLayout>) -> bool {
+    if has_managed_enum_payload(ty, layouts) {
+        return false;
+    }
     fn lanes(ty: &Type, layouts: &HashMap<String, StructLayout>) -> Option<usize> {
         match ty {
             Type::I32 | Type::I64 | Type::Bool => Some(1),
@@ -315,6 +319,9 @@ fn map_collection_supported(ty: &Type, layouts: &HashMap<String, StructLayout>) 
 }
 
 fn callback_collection_supported(ty: &Type, layouts: &HashMap<String, StructLayout>) -> bool {
+    if has_managed_enum_payload(ty, layouts) {
+        return false;
+    }
     fn lanes(ty: &Type, layouts: &HashMap<String, StructLayout>) -> Option<usize> {
         match ty {
             Type::I32 | Type::I64 | Type::Bool => Some(1),
@@ -333,6 +340,35 @@ fn callback_collection_supported(ty: &Type, layouts: &HashMap<String, StructLayo
         }
     }
     lanes(ty, layouts).is_some_and(|count| count > 0 && count <= 8)
+}
+
+fn has_managed_enum_payload(ty: &Type, layouts: &HashMap<String, StructLayout>) -> bool {
+    fn managed(ty: &Type, layouts: &HashMap<String, StructLayout>) -> bool {
+        match ty {
+            Type::String | Type::Bytes | Type::List(_) | Type::Map(_, _) | Type::Function(_, _) => {
+                true
+            }
+            Type::Tuple(items) => items.iter().any(|item| managed(item, layouts)),
+            Type::Named(name) => layouts.get(name).is_some_and(|layout| {
+                layout.variants.as_ref().map_or_else(
+                    || {
+                        layout
+                            .fields
+                            .iter()
+                            .any(|(_, field)| managed(field, layouts))
+                    },
+                    |variants| {
+                        variants
+                            .iter()
+                            .any(|(_, payload)| payload.iter().any(|item| managed(item, layouts)))
+                    },
+                )
+            }),
+            _ => false,
+        }
+    }
+    matches!(ty, Type::Named(name) if layouts.get(name).is_some_and(|layout| layout.variants.is_some()))
+        && managed(ty, layouts)
 }
 
 fn infer_generic_expr(
@@ -1189,8 +1225,11 @@ fn layouts(program: &Program, errors: &mut Vec<Diagnostic>) -> HashMap<String, S
     let primitive_types = [
         ("i32", Type::I32),
         ("i64", Type::I64),
+        ("float", Type::Float),
         ("string", Type::String),
+        ("bytes", Type::Bytes),
         ("bool", Type::Bool),
+        ("null", Type::Null),
     ];
     let mut concrete_types: Vec<(String, Type)> = primitive_types
         .iter()
@@ -1198,6 +1237,31 @@ fn layouts(program: &Program, errors: &mut Vec<Diagnostic>) -> HashMap<String, S
         .collect();
     for (key, ty) in &primitive_types {
         concrete_types.push((format!("list_{key}"), Type::List(Box::new(ty.clone()))));
+    }
+    concrete_types.push((
+        "map_string_string".into(),
+        Type::Map(Box::new(Type::String), Box::new(Type::String)),
+    ));
+    let mut enum_concrete_types = concrete_types.clone();
+    for (name, ty_params) in program
+        .structs
+        .iter()
+        .map(|item| (&item.name, &item.type_params))
+        .chain(
+            program
+                .enums
+                .iter()
+                .map(|item| (&item.name, &item.type_params)),
+        )
+    {
+        if ty_params.is_empty() {
+            enum_concrete_types.push((name.clone(), Type::Named(name.clone())));
+        }
+    }
+    // The built-in Error layout is not declared in Program, but it is a
+    // concrete type that generic enums such as Result can carry.
+    if layouts.contains_key("Error") {
+        enum_concrete_types.push(("Error".into(), Type::Named("Error".into())));
     }
     for structure in &program.structs {
         if structure.type_params.is_empty() {
@@ -1239,19 +1303,20 @@ fn layouts(program: &Program, errors: &mut Vec<Diagnostic>) -> HashMap<String, S
             .iter()
             .map(|variant| (variant.name.clone(), variant.payload.clone()))
             .collect();
-        let max_payload = enumeration
+        let max_payload_lanes = enumeration
             .variants
             .iter()
-            .max_by_key(|variant| variant.payload.len())
-            .map(|variant| variant.payload.clone())
-            .unwrap_or_default();
+            .map(|variant| {
+                variant
+                    .payload
+                    .iter()
+                    .map(|ty| abi_lanes(ty, &layouts))
+                    .sum()
+            })
+            .max()
+            .unwrap_or(0);
         let mut fields = vec![("__tag".into(), Type::I32)];
-        fields.extend(
-            max_payload
-                .into_iter()
-                .enumerate()
-                .map(|(index, ty)| (format!("__payload{index}"), ty)),
-        );
+        fields.extend((0..max_payload_lanes).map(|index| (format!("__payload{index}"), Type::I64)));
         if layouts
             .insert(
                 enumeration.name.clone(),
@@ -1269,16 +1334,22 @@ fn layouts(program: &Program, errors: &mut Vec<Diagnostic>) -> HashMap<String, S
         }
     }
     for enumeration in &program.enums {
-        if enumeration.type_params.len() != 1 {
+        if enumeration.type_params.is_empty() {
             continue;
         }
-        for (key, concrete) in &concrete_types {
-            let name = format!("{}__{}", enumeration.name, key);
+        let combinations =
+            concrete_combinations(&enum_concrete_types, enumeration.type_params.len());
+        for (keys, concrete_types) in combinations {
+            let name = format!("{}__{}", enumeration.name, keys.join("__"));
             if layouts.contains_key(&name) {
                 continue;
             }
-            let substitutions =
-                HashMap::from([(enumeration.type_params[0].clone(), concrete.clone())]);
+            let substitutions = enumeration
+                .type_params
+                .iter()
+                .cloned()
+                .zip(concrete_types)
+                .collect::<HashMap<_, _>>();
             let variants: Vec<_> = enumeration
                 .variants
                 .iter()
@@ -1293,17 +1364,14 @@ fn layouts(program: &Program, errors: &mut Vec<Diagnostic>) -> HashMap<String, S
                     )
                 })
                 .collect();
-            let max_payload = variants
+            let max_payload_lanes = variants
                 .iter()
-                .max_by_key(|(_, payload)| payload.len())
-                .map(|(_, payload)| payload.clone())
-                .unwrap_or_default();
+                .map(|(_, payload)| payload.iter().map(|ty| abi_lanes(ty, &layouts)).sum())
+                .max()
+                .unwrap_or(0);
             let mut fields = vec![("__tag".into(), Type::I32)];
             fields.extend(
-                max_payload
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, ty)| (format!("__payload{index}"), ty)),
+                (0..max_payload_lanes).map(|index| (format!("__payload{index}"), Type::I64)),
             );
             layouts.insert(
                 name,
@@ -1334,6 +1402,24 @@ fn concrete_combinations(values: &[(String, Type)], count: usize) -> Vec<(Vec<St
         }
     }
     output
+}
+
+fn abi_lanes(ty: &Type, layouts: &HashMap<String, StructLayout>) -> usize {
+    match ty {
+        Type::String | Type::Function(_, _) => 2,
+        Type::Tuple(items) => items.iter().map(|item| abi_lanes(item, layouts)).sum(),
+        Type::Named(name) => layouts
+            .get(name)
+            .map(|layout| {
+                layout
+                    .fields
+                    .iter()
+                    .map(|(_, field)| abi_lanes(field, layouts))
+                    .sum()
+            })
+            .unwrap_or(1),
+        _ => 1,
+    }
 }
 
 fn validate_layout(
