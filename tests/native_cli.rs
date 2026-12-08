@@ -501,7 +501,7 @@ fn native_project_builds_and_runs_an_imported_function() {
 #[test]
 fn native_project_builds_and_runs_a_standard_library_import() {
     let dir = fixture_project(
-        "grab { cwd } from \"std::env\"\nfn main() -> i32 { let result = cwd() if (len(result) > 0) { return 42 } else { return 1 } }",
+        "grab { cwd, EnvError } from \"std::env\"\ngrab { Outcome } from \"std::outcome\"\nfn main() -> i32 { return match cwd() { Outcome<string, EnvError>::Pass(path) => 42 Outcome<string, EnvError>::Fail(error) => 1 } }",
     );
     let project = dir.path().join("app");
     let output = xenith(&project).arg("run").output().unwrap();

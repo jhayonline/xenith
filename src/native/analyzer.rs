@@ -1094,42 +1094,8 @@ fn infer_variable_type(
             .map(|token| primitive_or_named_type(&token.text));
     }
     let equals = after.iter().position(|token| token.text == "=")?;
-    let expression_offset = after
-        .get(equals + 1)
-        .map_or(tokens[index].span.end, |token| token.span.start);
-    let expression = module
-        .source
-        .get(tokens[index].span.end..)
-        .unwrap_or_default()
-        .trim_start();
-    if expression.starts_with('"') {
-        return Some(Type::String);
-    }
-    if expression.starts_with("true") || expression.starts_with("false") {
-        return Some(Type::Bool);
-    }
-    if expression.starts_with('[') {
-        let element = after
-            .get(equals + 1)
-            .map(|token| infer_expression_type(module, token, function, workspace))
-            .unwrap_or(None)?;
-        return Some(Type::List(Box::new(element)));
-    }
     let next = after.get(equals + 1)?;
-    if next
-        .text
-        .chars()
-        .next()
-        .is_some_and(|character| character.is_ascii_digit())
-    {
-        if expression.starts_with("0i32") || expression.starts_with("1i32") {
-            return Some(Type::I32);
-        }
-        return Some(Type::I64);
-    }
-    let ty = infer_expression_type(module, next, function, workspace)?;
-    let _ = expression_offset;
-    Some(ty)
+    infer_expression_type(module, next, function, workspace)
 }
 
 fn infer_member_receiver_type(
@@ -1239,6 +1205,32 @@ fn infer_expression_type(
             Type::I64
         });
     }
+    if token.text == "[" {
+        let element = tokens.get(index + 1)?;
+        return Some(Type::List(Box::new(infer_expression_type(
+            module, element, function, workspace,
+        )?)));
+    }
+    if token.text == "{" {
+        let key = tokens.get(index + 1)?;
+        let colon = tokens.get(index + 2)?;
+        let value = tokens.get(index + 3)?;
+        if colon.text != ":" {
+            return None;
+        }
+        return Some(Type::Map(
+            Box::new(infer_expression_type(module, key, function, workspace)?),
+            Box::new(infer_expression_type(module, value, function, workspace)?),
+        ));
+    }
+    if token.text == "(" {
+        let first = tokens.get(index + 1)?;
+        return infer_expression_type(module, first, function, workspace);
+    }
+    if matches!(token.text.as_str(), "-" | "!") {
+        let operand = tokens.get(index + 1)?;
+        return infer_expression_type(module, operand, function, workspace);
+    }
     if tokens.get(index + 1).is_some_and(|next| next.text == "{") {
         return Some(Type::Named(token.text.clone()));
     }
@@ -1310,6 +1302,26 @@ fn infer_expression_type(
             &called_function.result,
             &substitutions,
         ));
+    }
+    if tokens.get(index + 1).is_some_and(|next| next.text == ".") {
+        let mut ty = function
+            .params
+            .iter()
+            .find(|parameter| parameter.name == token.text)
+            .map(|parameter| parameter.ty.clone())
+            .or_else(|| infer_variable_type(module, &token.text, token.span.start, workspace))?;
+        let mut member = index + 1;
+        while tokens.get(member).is_some_and(|next| next.text == ".") {
+            let name = tokens.get(member + 1)?;
+            let Type::Named(type_name) = ty else {
+                return None;
+            };
+            let workspace = workspace?;
+            let (owner, actual_type) = workspace.resolve_type_module(module, &type_name)?;
+            ty = field_type(owner, &actual_type, &name.text)?;
+            member += 2;
+        }
+        return Some(ty);
     }
     if let Some(parameter) = function
         .params
@@ -2085,7 +2097,9 @@ pub fn lex(source: &str) -> Vec<NameToken> {
         }
         if character == '"' {
             let mut escaped = false;
+            let mut end = start + character.len_utf8();
             for (_, next) in chars.by_ref() {
+                end += next.len_utf8();
                 if escaped {
                     escaped = false;
                 } else if next == '\\' {
@@ -2094,6 +2108,10 @@ pub fn lex(source: &str) -> Vec<NameToken> {
                     break;
                 }
             }
+            result.push(NameToken {
+                text: source[start..end].to_owned(),
+                span: Span::new(start, end),
+            });
             continue;
         }
         let end = if character == '_' || character.is_alphabetic() {
@@ -2109,6 +2127,21 @@ pub fn lex(source: &str) -> Vec<NameToken> {
             let text = source[start..end].to_owned();
             result.push(NameToken {
                 text,
+                span: Span::new(start, end),
+            });
+            continue;
+        } else if character.is_ascii_digit() {
+            let mut end = start + character.len_utf8();
+            while let Some((index, next)) = chars.peek().copied() {
+                if next.is_ascii_alphanumeric() || next == '_' || next == '.' {
+                    chars.next();
+                    end = index + next.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            result.push(NameToken {
+                text: source[start..end].to_owned(),
                 span: Span::new(start, end),
             });
             continue;
@@ -2463,8 +2496,8 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let main = root.path().join("main.xen");
         let helper = root.path().join("helper.xen");
-        let main_source = "grab { User, identity } from \"helper\"\nfunction main() -> i32 { let original = User { name: \"Ada\" } let copy = identity(original) echo(copy.name) return 0i32 }";
-        let helper_source = "export struct User { name: string }\nexport function identity<T>(value: T) -> T { return value }";
+        let main_source = "grab { User, identity, choose } from \"helper\"\nfunction main() -> i32 { let original = User { name: \"Ada\" } let copy = identity(original) let nested = identity(identity(original)) let numbers = identity([1i64, 2i64]) let invalid = choose(1i64, \"text\") echo(copy.name) echo(nested.name) return 0i32 }";
+        let helper_source = "export struct User { name: string }\nexport function identity<T>(value: T) -> T { return value }\nexport function choose<T>(left: T, right: T) -> T { return left }";
         std::fs::write(&main, main_source).unwrap();
         std::fs::write(&helper, helper_source).unwrap();
         let index = WorkspaceIndex::from_roots(&[root.path().to_path_buf()], &HashMap::new());
@@ -2479,6 +2512,15 @@ mod tests {
                 .iter()
                 .any(|(name, _, _)| name == "name")
         );
+        assert_eq!(
+            index.member_type(&main, "numbers", use_offset),
+            Some(Type::List(Box::new(Type::I64)))
+        );
+        assert_eq!(
+            index.member_type(&main, "nested", use_offset),
+            Some(Type::Named("User".into()))
+        );
+        assert_eq!(index.member_type(&main, "invalid", use_offset), None);
     }
 
     #[test]

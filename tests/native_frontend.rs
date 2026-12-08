@@ -546,7 +546,7 @@ fn accepts_forward_calls_and_rejects_bad_calls() {
     );
     assert_error(
         "fn add(a: i32) -> i32 { return a } fn main() -> i32 { return add(1i64) }",
-        "argument type",
+        "parameter expects `i32`",
     );
 }
 

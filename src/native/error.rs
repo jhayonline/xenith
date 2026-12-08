@@ -193,8 +193,18 @@ pub fn diagnostic_code(message: &str) -> &'static str {
         "XEN1002"
     } else if message.starts_with("type mismatch") || message.starts_with("return type mismatch") {
         "XEN2001"
+    } else if message.starts_with("argument")
+        || message.starts_with("function value `") && message.contains("type mismatch")
+        || message.starts_with("field type mismatch")
+        || message.starts_with("field `") && message.contains("expects")
+    {
+        "XEN2001"
     } else if message.contains("duplicate") {
         "XEN2002"
+    } else if message.contains("cannot infer") || message.contains("type arguments") {
+        "XEN2003"
+    } else if message.contains("imported name") || message.contains("import namespace") {
+        "XEN1003"
     } else if message.contains("division by zero") {
         "XEN3001"
     } else if message.contains("index") || message.contains("key") {
@@ -262,12 +272,42 @@ pub fn diagnostic_help(message: &str) -> Option<(&'static str, Option<&'static s
                 "check the function name and import it with `grab { name } from \"module\"` if it lives in another file",
             ),
         ))
+    } else if message.starts_with("unknown type `") {
+        Some((
+            "this type name is not declared or imported in this module",
+            Some("declare the type, or add it to a `grab { ... } from \"module\"` import"),
+        ))
+    } else if message.starts_with("unknown enum `") {
+        Some((
+            "this enum is not declared or imported in this module",
+            Some("declare the enum, or import it from the module where it is exported"),
+        ))
+    } else if message.starts_with("unknown field `") {
+        Some((
+            "this field does not exist on the value's struct type",
+            Some(
+                "use a field declared by the struct, or change the value to the intended struct type",
+            ),
+        ))
+    } else if message.starts_with("ambiguous imported name `") {
+        Some((
+            "two imports introduce the same local name, so the compiler cannot tell which one you mean",
+            Some("rename one import with `as`, or remove the duplicate import"),
+        ))
+    } else if message.starts_with("cannot find imported module `") {
+        Some((
+            "the module path does not resolve to a Xenith source file",
+            Some("check the path relative to this file and confirm the target file ends in `.xen`"),
+        ))
     } else if message.starts_with("immutable binding `") {
         Some((
             "this binding cannot be assigned to after it is created",
             Some("use `let mut` when declaring a value that must change"),
         ))
-    } else if message == "if condition must be bool" || message == "while condition must be bool" {
+    } else if message == "if condition must be bool"
+        || message == "while condition must be bool"
+        || message == "for condition must be bool"
+    {
         Some((
             "conditions must evaluate to true or false",
             Some("compare values explicitly, for example `if (count > 0)`"),
@@ -284,13 +324,172 @@ pub fn diagnostic_help(message: &str) -> Option<(&'static str, Option<&'static s
         ))
     } else if message.starts_with("return type mismatch") {
         Some((
-            "the value returned by this function does not match its declared result type",
-            Some("change the returned expression or update the function's `-> type` declaration"),
+            "the function promises to return one type, but this `return` produces another",
+            Some(
+                "make the returned value match the declared `-> type`, or change the function's result type if that is the intended API",
+            ),
+        ))
+    } else if message.starts_with("argument") || message.contains("argument type mismatch") {
+        Some((
+            "the argument's type does not match the corresponding parameter's type",
+            Some(
+                "pass a value of the parameter's declared type, or change the parameter type if the function should accept this value",
+            ),
+        ))
+    } else if message.starts_with("function `")
+        && message.contains(" expects ")
+        && message.contains("arguments")
+    {
+        Some((
+            "the call supplies a different number of arguments than the function declares",
+            Some("pass one value for each parameter, in the declared order"),
+        ))
+    } else if message.starts_with("cannot infer type arguments")
+        || message.starts_with("cannot infer all type parameters")
+        || message.starts_with("generic function `")
+    {
+        Some((
+            "the compiler cannot determine a concrete type for every generic parameter from this call",
+            Some(
+                "pass an argument whose type reveals the missing type, or give the value an explicit type",
+            ),
+        ))
+    } else if message == "expected exactly one main" {
+        Some((
+            "an executable project needs exactly one entry function named `main`",
+            Some("add one `function main() -> i32` and remove or rename any extra main functions"),
+        ))
+    } else if message == "main must return -> i32" {
+        Some((
+            "the executable entry point must return an i32 exit code",
+            Some(
+                "declare `function main() -> i32` and return an `i32` value, usually `0i32` for success",
+            ),
+        ))
+    } else if message == "main takes no parameters" {
+        Some((
+            "Xenith starts `main` without passing arguments",
+            Some(
+                "read command-line arguments through `std::env` instead of adding parameters to `main`",
+            ),
+        ))
+    } else if message == "for-in expects a list or map with one or two bindings" {
+        Some((
+            "a `for-in` loop needs a list or map and either one binding or a key/value pair",
+            Some("use `for item in items` for a list, or `for key, value in map` for a map"),
+        ))
+    } else if message == "list index must be i32" || message == "collection index must be i32" {
+        Some((
+            "list and collection indexes use i32 values",
+            Some("convert the index to `i32` before indexing"),
+        ))
+    } else if message == "map key type mismatch" || message == "map keys must be string" {
+        Some((
+            "Xenith maps are keyed by strings, and a lookup key must match the map's key type",
+            Some("use a string key such as `map[\"name\"]`"),
+        ))
+    } else if message == "panic expects one string message" {
+        Some((
+            "`panic` reports a string message and stops the program",
+            Some("pass exactly one string, for example `panic(\"invalid input\")`"),
+        ))
+    } else if message.starts_with("duplicate binding `") {
+        Some((
+            "this name is already declared in the same function scope",
+            Some(
+                "rename one binding, or use a nested block if you intended a separate local scope",
+            ),
+        ))
+    } else if message.starts_with("duplicate parameter `") {
+        Some((
+            "function parameters must have distinct names",
+            Some("give each parameter a different name"),
         ))
     } else if message.starts_with("type mismatch") {
         Some((
-            "the expression's type does not match the type required here",
-            Some("check the annotation and the value assigned to it"),
+            "the value's actual type does not match the type required by its annotation or existing binding",
+            Some(
+                "use a value of the expected type, or change the annotation if the new type is intentional",
+            ),
+        ))
+    } else if message == "for initializer must be a binding" {
+        Some((
+            "the first part of a `for` loop creates its loop variable",
+            Some("start the loop with a binding, for example `for (let mut i: i32 = 0; ...)`"),
+        ))
+    } else if message == "for step must be an assignment" {
+        Some((
+            "the final part of a `for` loop updates a binding",
+            Some("use an assignment such as `i = i + 1i32` for the loop step"),
+        ))
+    } else if message.starts_with("function value `") && message.contains("expects ") {
+        Some((
+            "this function value was called with the wrong number of arguments",
+            Some("pass one argument for each parameter in the function type"),
+        ))
+    } else if message == "echo expects one string" {
+        Some((
+            "`echo` prints one string value",
+            Some("convert or format the value as a string before calling `echo`"),
+        ))
+    } else if message == "len expects string, bytes, list, or map" {
+        Some((
+            "`len` works on strings, bytes, lists, and maps",
+            Some("pass one of those collection or text values to `len`"),
+        ))
+    } else if message.starts_with("map expects") || message.starts_with("map on bytes expects") {
+        Some((
+            "`map` transforms each item and needs a callback whose input and result types match the collection",
+            Some(
+                "pass a typed list or bytes value and a callback with the required input and output types",
+            ),
+        ))
+    } else if message.starts_with("filter expects")
+        || message.starts_with("filter on bytes expects")
+    {
+        Some((
+            "`filter` keeps items for which its callback returns `bool`",
+            Some(
+                "pass a typed list or bytes value and a predicate with the required input type and `bool` result",
+            ),
+        ))
+    } else if message.starts_with("find expects") || message.starts_with("find on bytes expects") {
+        Some((
+            "`find` searches a collection with a predicate that returns `bool`",
+            Some(
+                "pass a typed list or bytes value and a predicate with the required input type and `bool` result",
+            ),
+        ))
+    } else if message.starts_with("reduce expects") {
+        Some((
+            "`reduce` combines list items into one accumulator value",
+            Some(
+                "pass a typed list, an initial accumulator, and a callback whose input and result types agree",
+            ),
+        ))
+    } else if message.starts_with("append expects")
+        || message.starts_with("append value type mismatch")
+    {
+        Some((
+            "`append` adds one value to a list, and that value must match the list element type",
+            Some("append one value of the list's declared element type"),
+        ))
+    } else if message.starts_with("contains expects")
+        || message.starts_with("contains key must be string")
+    {
+        Some((
+            "`contains` checks for a value in a list or a string key in a map",
+            Some("pass a list and a matching element, or a map and a string key"),
+        ))
+    } else if message == "unary `-` requires an integer" {
+        Some((
+            "unary minus can only be applied to a numeric value",
+            Some("use an `i32`, `i64`, or `float` value after `-`"),
+        ))
+    } else if message == "integer overflow" {
+        Some((
+            "this integer operation exceeds the range of its declared integer type",
+            Some("use a wider type such as `i64`, or change the value or operation"),
         ))
     } else if message.starts_with("closures cannot capture mutable binding") {
         Some((
@@ -314,16 +513,6 @@ pub fn diagnostic_help(message: &str) -> Option<(&'static str, Option<&'static s
             "the compiler cannot find this struct declaration",
             Some("check the spelling or import the struct from its module"),
         ))
-    } else if message.starts_with("unknown field") {
-        Some((
-            "this field is not declared on the value's struct type",
-            Some("check the field name against the struct declaration"),
-        ))
-    } else if message.starts_with("map keys must be string") {
-        Some((
-            "native maps use strings as keys",
-            Some("change the key expression to a string value"),
-        ))
     } else {
         None
     }
@@ -331,7 +520,7 @@ pub fn diagnostic_help(message: &str) -> Option<(&'static str, Option<&'static s
 
 #[cfg(test)]
 mod tests {
-    use super::{diagnostic_code, typo_suggestion};
+    use super::{diagnostic_code, diagnostic_help, typo_suggestion};
 
     #[test]
     fn diagnostics_have_stable_reference_codes() {
@@ -344,6 +533,20 @@ mod tests {
         assert_eq!(
             typo_suggestion("let value: sting = \"hello\"", "unknown name `sting`"),
             Some(("sting".into(), "string".into()))
+        );
+    }
+
+    #[test]
+    fn type_errors_include_direct_next_steps() {
+        let message = "return type mismatch in `main`: expected `i32`, found `string`";
+        let (explanation, help) = diagnostic_help(message).unwrap();
+        assert!(explanation.contains("promises to return"));
+        assert!(help.unwrap().contains("match the declared"));
+        assert_eq!(
+            diagnostic_code(
+                "argument 1 to `save` has type `string`, but the parameter expects `i64`"
+            ),
+            "XEN2001"
         );
     }
 }

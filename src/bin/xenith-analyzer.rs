@@ -324,19 +324,9 @@ fn to_lsp(source: &str, error: syntax::Diagnostic) -> Diagnostic {
             "\nHelp: did you mean `{replacement}` instead of `{misspelled}`?"
         ));
     }
-    let span = error.span.unwrap_or_else(|| {
-        let name = error
-            .message
-            .split_once('`')
-            .and_then(|(_, tail)| tail.split_once('`').map(|(name, _)| name));
-        name.and_then(|name| {
-            analyzer::lex(source)
-                .into_iter()
-                .find(|token| token.text == name)
-                .map(|token| token.span)
-        })
-        .unwrap_or(syntax::Span::new(0, 0))
-    });
+    let span = error
+        .span
+        .unwrap_or_else(|| fallback_diagnostic_span(source, &error.message));
     Diagnostic {
         range: analyzer::range(source, span),
         severity: Some(DiagnosticSeverity::ERROR),
@@ -345,6 +335,28 @@ fn to_lsp(source: &str, error: syntax::Diagnostic) -> Diagnostic {
         code: Some(NumberOrString::String(code)),
         ..Default::default()
     }
+}
+
+fn fallback_diagnostic_span(source: &str, message: &str) -> syntax::Span {
+    let tokens = analyzer::lex(source);
+    let named = message
+        .split_once('`')
+        .and_then(|(_, tail)| tail.split_once('`').map(|(name, _)| name));
+    let selected = if message.starts_with("return type mismatch") {
+        tokens.iter().find(|token| token.text == "return")
+    } else if message.contains("main") {
+        tokens.iter().find(|token| token.text == "main")
+    } else if message.contains("condition must be bool") {
+        tokens
+            .iter()
+            .find(|token| matches!(token.text.as_str(), "if" | "while" | "for"))
+    } else {
+        named.and_then(|name| tokens.iter().rev().find(|token| token.text == name))
+    };
+    selected
+        .or_else(|| tokens.first())
+        .map(|token| token.span)
+        .unwrap_or(syntax::Span::new(0, 0))
 }
 
 fn token_at<'a>(
@@ -1121,7 +1133,34 @@ mod tests {
         );
         let helper_path = helper.canonicalize().unwrap();
         assert!(sets.iter().any(|(path, _, diagnostics)| {
-            normalize_path(path) == helper_path && !diagnostics.is_empty()
+            normalize_path(path) == helper_path
+                && diagnostics
+                    .iter()
+                    .any(|diagnostic| diagnostic.range.start.character > 0)
         }));
+    }
+
+    #[test]
+    fn inline_type_errors_include_plain_explanation_and_fix_direction() {
+        let source = "function main() -> i32 { return \"bad\" }";
+        let message = "return type mismatch in `main`: expected `i32`, found `string`";
+        let diagnostic = to_lsp(
+            source,
+            syntax::Diagnostic {
+                message: message.into(),
+                span: None,
+            },
+        );
+        assert!(
+            diagnostic
+                .message
+                .contains("the function promises to return")
+        );
+        assert!(diagnostic.message.contains("make the returned value match"));
+        assert_eq!(
+            diagnostic.code,
+            Some(NumberOrString::String("XEN2001".into()))
+        );
+        assert!(diagnostic.range.start.character > source.find("main").unwrap() as u32);
     }
 }

@@ -25,6 +25,11 @@ pub struct LocatedDiagnostic {
     pub diagnostic: Diagnostic,
 }
 
+fn display_optional_type(ty: Option<&Type>) -> String {
+    ty.map(super::analyzer::display_type)
+        .unwrap_or_else(|| "unknown because an earlier expression is invalid".into())
+}
+
 #[derive(Default)]
 struct Flow {
     returns: bool,
@@ -2137,7 +2142,11 @@ fn check_function(
                 if let (Some(annotation), Some(inferred)) = (ty, value_type.clone()) {
                     if *annotation != inferred {
                         errors.push(Diagnostic {
-                            message: "type mismatch".into(),
+                            message: format!(
+                                "type mismatch for `{name}`: expected `{}`, found `{}`",
+                                super::analyzer::display_type(annotation),
+                                super::analyzer::display_type(&inferred),
+                            ),
                             span: None,
                         });
                     }
@@ -2160,7 +2169,11 @@ fn check_function(
                     if let Some(value_type) = expr(value, &names, signatures, layouts, errors) {
                         if value_type != binding_type {
                             errors.push(Diagnostic {
-                                message: format!("type mismatch for `{name}`"),
+                                message: format!(
+                                    "type mismatch for `{name}`: expected `{}`, found `{}`",
+                                    super::analyzer::display_type(&binding_type),
+                                    super::analyzer::display_type(&value_type),
+                                ),
                                 span: None,
                             });
                         }
@@ -2229,10 +2242,15 @@ fn check_function(
             }
             Stmt::Return(value) => {
                 returned = true;
-                if expr(value, &names, signatures, layouts, errors) != Some(function.result.clone())
-                {
+                let actual = expr(value, &names, signatures, layouts, errors);
+                if actual != Some(function.result.clone()) {
                     errors.push(Diagnostic {
-                        message: format!("return type mismatch in `{}`", function.name),
+                        message: format!(
+                            "return type mismatch in `{}`: expected `{}`, found `{}`",
+                            function.name,
+                            super::analyzer::display_type(&function.result),
+                            display_optional_type(actual.as_ref()),
+                        ),
                         span: None,
                     });
                 }
@@ -2421,7 +2439,11 @@ fn check_block(
                 if let (Some(annotation), Some(inferred)) = (ty, value_type.clone()) {
                     if *annotation != inferred {
                         errors.push(Diagnostic {
-                            message: format!("type mismatch for `{name}`"),
+                            message: format!(
+                                "type mismatch for `{name}`: expected `{}`, found `{}`",
+                                super::analyzer::display_type(annotation),
+                                super::analyzer::display_type(&inferred),
+                            ),
                             span: None,
                         });
                     }
@@ -2441,9 +2463,14 @@ fn check_block(
                             span: None,
                         });
                     }
-                    if expr(value, &names, signatures, layouts, errors) != Some(ty) {
+                    let actual = expr(value, &names, signatures, layouts, errors);
+                    if actual.as_ref() != Some(&ty) {
                         errors.push(Diagnostic {
-                            message: "type mismatch".into(),
+                            message: format!(
+                                "type mismatch for `{name}`: expected `{}`, found `{}`",
+                                super::analyzer::display_type(&ty),
+                                display_optional_type(actual.as_ref()),
+                            ),
                             span: None,
                         });
                     }
@@ -2505,10 +2532,15 @@ fn check_block(
             Stmt::Return(value) => {
                 flow.returns = true;
                 flow.can_fall_through = false;
-                if expr(value, &names, signatures, layouts, errors) != Some(function.result.clone())
-                {
+                let actual = expr(value, &names, signatures, layouts, errors);
+                if actual != Some(function.result.clone()) {
                     errors.push(Diagnostic {
-                        message: format!("return type mismatch in `{}`", function.name),
+                        message: format!(
+                            "return type mismatch in `{}`: expected `{}`, found `{}`",
+                            function.name,
+                            super::analyzer::display_type(&function.result),
+                            display_optional_type(actual.as_ref()),
+                        ),
                         span: None,
                     });
                 }
@@ -2941,11 +2973,16 @@ fn expr(
                         span: None,
                     });
                 }
-                for (argument, expected) in arguments.iter().zip(parameters) {
-                    if expr(argument, names, signatures, layouts, errors) != Some(expected.clone())
-                    {
+                for (index, (argument, expected)) in arguments.iter().zip(parameters).enumerate() {
+                    let actual = expr(argument, names, signatures, layouts, errors);
+                    if actual.as_ref() != Some(expected) {
                         errors.push(Diagnostic {
-                            message: format!("function value `{name}` argument type mismatch"),
+                            message: format!(
+                                "argument {} to function value `{name}` has type `{}`, but its function type expects `{}`",
+                                index + 1,
+                                display_optional_type(actual.as_ref()),
+                                super::analyzer::display_type(expected),
+                            ),
                             span: None,
                         });
                     }
@@ -2980,12 +3017,18 @@ fn expr(
                             span: None,
                         });
                     }
-                    for (argument, expected) in arguments.iter().zip(&signature.parameters) {
-                        if expr(argument, names, signatures, layouts, errors)
-                            != Some(expected.clone())
-                        {
+                    for (index, (argument, expected)) in
+                        arguments.iter().zip(&signature.parameters).enumerate()
+                    {
+                        let actual = expr(argument, names, signatures, layouts, errors);
+                        if actual.as_ref() != Some(expected) {
                             errors.push(Diagnostic {
-                                message: format!("function `{name}` argument type mismatch"),
+                                message: format!(
+                                    "argument {} to `{name}` has type `{}`, but the parameter expects `{}`",
+                                    index + 1,
+                                    display_optional_type(actual.as_ref()),
+                                    super::analyzer::display_type(expected),
+                                ),
                                 span: None,
                             });
                         }
@@ -3327,13 +3370,18 @@ fn expr(
                                     span: None,
                                 });
                             }
-                            for (actual, expected) in
-                                argument_types.iter().zip(&method_signature.parameters)
+                            for (index, (actual, expected)) in argument_types
+                                .iter()
+                                .zip(&method_signature.parameters)
+                                .enumerate()
                             {
                                 if *actual != Some(expected.clone()) {
                                     errors.push(Diagnostic {
                                         message: format!(
-                                            "method `{method}` argument type mismatch"
+                                            "argument {} to method `{method}` has type `{}`, but the parameter expects `{}`",
+                                            index + 1,
+                                            display_optional_type(actual.as_ref()),
+                                            super::analyzer::display_type(expected),
                                         ),
                                         span: None,
                                     });
@@ -3364,12 +3412,17 @@ fn expr(
                     .iter()
                     .map(|argument| expr(argument, names, signatures, layouts, errors))
                     .collect();
-                for (argument_type, parameter_type) in
-                    argument_types.iter().zip(&signature.parameters)
+                for (index, (argument_type, parameter_type)) in
+                    argument_types.iter().zip(&signature.parameters).enumerate()
                 {
                     if *argument_type != Some(parameter_type.clone()) {
                         errors.push(Diagnostic {
-                            message: format!("argument type does not match `{name}`"),
+                            message: format!(
+                                "argument {} to `{name}` has type `{}`, but the parameter expects `{}`",
+                                index + 1,
+                                display_optional_type(argument_type.as_ref()),
+                                super::analyzer::display_type(parameter_type),
+                            ),
                             span: None,
                         });
                     }
@@ -3404,8 +3457,12 @@ fn expr(
             for (field, ty) in &layout.fields {
                 match fields.iter().position(|(given, _)| given == field) {
                     Some(index) if field_types[index] == Some(ty.clone()) => {}
-                    Some(_) => errors.push(Diagnostic {
-                        message: "field type mismatch".into(),
+                    Some(index) => errors.push(Diagnostic {
+                        message: format!(
+                            "field `{field}` of `{name}` expects `{}`, found `{}`",
+                            super::analyzer::display_type(ty),
+                            display_optional_type(field_types[index].as_ref()),
+                        ),
                         span: None,
                     }),
                     None => errors.push(Diagnostic {
@@ -3687,4 +3744,5 @@ mod incremental_tests {
         let (_, reused) = check_with_stats(&changed_program, Some(&previous)).unwrap();
         assert_eq!(reused, 1);
     }
+
 }
