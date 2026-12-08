@@ -16,7 +16,24 @@ pub struct Project {
 }
 
 pub fn load_program(main_path: &Path) -> Result<(Program, Vec<PathBuf>), NativeError> {
-    if !main_path.is_file() {
+    load_program_inner(main_path, None)
+}
+
+/// Load a project while using the editor's current buffer for its entry file.
+/// Imported modules continue to come from disk, so unsaved edits are checked
+/// against the same project graph used by the command-line compiler.
+pub fn load_program_with_source(
+    main_path: &Path,
+    main_source: &str,
+) -> Result<(Program, Vec<PathBuf>), NativeError> {
+    load_program_inner(main_path, Some(main_source))
+}
+
+fn load_program_inner(
+    main_path: &Path,
+    main_source: Option<&str>,
+) -> Result<(Program, Vec<PathBuf>), NativeError> {
+    if main_source.is_none() && !main_path.is_file() {
         return Err(NativeError::NotImplemented("missing src/main.xen".into()));
     }
     let mut visiting = HashSet::new();
@@ -32,6 +49,7 @@ pub fn load_program(main_path: &Path) -> Result<(Program, Vec<PathBuf>), NativeE
         &mut cache,
         &mut stack,
         &mut paths,
+        main_source,
     )?;
     Ok((program, paths))
 }
@@ -44,12 +62,13 @@ fn load_module(
     cache: &mut HashMap<PathBuf, Program>,
     stack: &mut Vec<PathBuf>,
     paths: &mut Vec<PathBuf>,
+    source_override: Option<&str>,
 ) -> Result<Program, NativeError> {
     let is_standard = path.to_string_lossy().starts_with("std::");
     let path = if is_standard {
         path.to_path_buf()
     } else {
-        path.canonicalize().map_err(NativeError::io)?
+        path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
     };
     if let Some(program) = cache.get(&path) {
         return Ok(program.clone());
@@ -78,6 +97,8 @@ fn load_module(
                 NativeError::NotImplemented(format!("unknown standard module `{name}`"))
             })?
             .to_string()
+    } else if let Some(source) = source_override {
+        source.to_owned()
     } else {
         fs::read_to_string(&path).map_err(NativeError::io)?
     };
@@ -107,7 +128,16 @@ fn load_module(
                 }],
             ));
         }
-        let dependency = load_module(&imported_path, false, visiting, loaded, cache, stack, paths)?;
+        let dependency = load_module(
+            &imported_path,
+            false,
+            visiting,
+            loaded,
+            cache,
+            stack,
+            paths,
+            None,
+        )?;
         if let Some(namespace) = &import.namespace {
             if !imported_namespaces.insert(namespace.clone()) {
                 return Err(NativeError::diagnostics(
@@ -273,6 +303,26 @@ fn namespace_type(ty: &mut Type, namespace: &str, exported_types: &HashSet<Strin
     match ty {
         Type::Named(name) if exported_types.contains(name) => {
             *name = qualified_name(namespace, name);
+        }
+        Type::Named(name) => {
+            if let Some(base) = exported_types
+                .iter()
+                .filter(|base| name.starts_with(&format!("{base}__")))
+                .max_by_key(|base| base.len())
+            {
+                let suffix = name[base.len() + 2..]
+                    .split("__")
+                    .map(|part| {
+                        if exported_types.contains(part) {
+                            qualified_name(namespace, part)
+                        } else {
+                            part.to_owned()
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("__");
+                *name = format!("{}__{suffix}", qualified_name(namespace, base));
+            }
         }
         Type::List(element) => namespace_type(element, namespace, exported_types),
         Type::Map(key, value) => {
@@ -450,8 +500,10 @@ fn namespace_expr(
             arguments,
             ..
         } => {
-            if exported_types.contains(enum_name) {
-                *enum_name = qualified_name(namespace, enum_name);
+            let mut enum_type = Type::Named(enum_name.clone());
+            namespace_type(&mut enum_type, namespace, exported_types);
+            if let Type::Named(name) = enum_type {
+                *enum_name = name;
             }
             for argument in arguments {
                 namespace_expr(argument, namespace, exported_functions, exported_types);
@@ -460,10 +512,12 @@ fn namespace_expr(
         Expr::Match { subject, arms } => {
             namespace_expr(subject, namespace, exported_functions, exported_types);
             for arm in arms {
-                if let Some(enum_name) = &mut arm.enum_name
-                    && exported_types.contains(enum_name)
-                {
-                    *enum_name = qualified_name(namespace, enum_name);
+                if let Some(enum_name) = &mut arm.enum_name {
+                    let mut enum_type = Type::Named(enum_name.clone());
+                    namespace_type(&mut enum_type, namespace, exported_types);
+                    if let Type::Named(name) = enum_type {
+                        *enum_name = name;
+                    }
                 }
                 namespace_expr(&mut arm.body, namespace, exported_functions, exported_types);
             }
@@ -515,12 +569,14 @@ fn namespace_expr(
 fn standard_native_source(name: &str) -> Option<&'static str> {
     match name {
         "env" => Some(
-            "export function get(name: string) -> tuple<string, bool> { return env_get(name) }\n\
+            "export struct EnvError { code: string, message: string, help: string }\n\
+             grab { Outcome } from \"std::outcome\"\n\
+             export function get(name: string) -> tuple<string, bool> { return env_get(name) }\n\
              export function set(name: string, value: string) -> null { return env_set(name, value) }\n\
              export function unset(name: string) -> null { return env_unset(name) }\n\
              export function all() -> map<string, string> { return env_vars() }\n\
              export function args() -> list<string> { return env_args() }\n\
-             export function cwd() -> string { let result: tuple<string, string> = env_cwd(); if (len(result[1]) != 0) { panic(result[1]) } return result[0] }\n\
+             export function cwd() -> Outcome<string, EnvError> { let result: tuple<string, string> = env_cwd(); if (len(result[1]) != 0) { return Outcome<string, EnvError>::Fail(EnvError { code: \"XEN-ENV\", message: result[1], help: \"run Xenith from a directory that still exists and is accessible\" }) } return Outcome<string, EnvError>::Pass(result[0]) }\n\
              export function exit(code: i32) -> null { return env_exit(code) }",
         ),
         "cli" => Some(
@@ -529,14 +585,19 @@ fn standard_native_source(name: &str) -> Option<&'static str> {
              export function option(options: map<string, string>, name: string, fallback: string) -> string { if (contains(options, name)) { return options[name] } return fallback }",
         ),
         "io" => Some(
-            "export function read_stdin() -> string { let result: tuple<string, string> = io_read_stdin(); if (len(result[1]) != 0) { panic(result[1]) } return result[0] }\n\
-             export function write_stdout(value: string) -> null { let error: string = io_write_stdout(value); if (len(error) != 0) { panic(error) } return null }\n\
-             export function write_stderr(value: string) -> null { let error: string = io_write_stderr(value); if (len(error) != 0) { panic(error) } return null }\n\
-             export function write_stdout_line(value: string) -> null { let error: string = io_write_stdout(\"{value}\\n\"); if (len(error) != 0) { panic(error) } return null }\n\
-             export function write_stderr_line(value: string) -> null { let error: string = io_write_stderr(\"{value}\\n\"); if (len(error) != 0) { panic(error) } return null }",
+            "export struct IoError { code: string, message: string, help: string }\n\
+             grab { Outcome } from \"std::outcome\"\n\
+             export function read_stdin() -> Outcome<string, IoError> { let result: tuple<string, string> = io_read_stdin(); if (len(result[1]) != 0) { return Outcome<string, IoError>::Fail(IoError { code: \"XEN-IO\", message: result[1], help: \"check that standard input is available and readable\" }) } return Outcome<string, IoError>::Pass(result[0]) }\n\
+             export function write_stdout(value: string) -> Outcome<null, IoError> { let error: string = io_write_stdout(value); if (len(error) != 0) { return Outcome<null, IoError>::Fail(IoError { code: \"XEN-IO\", message: error, help: \"check that standard output is open\" }) } return Outcome<null, IoError>::Pass(null) }\n\
+             export function write_stderr(value: string) -> Outcome<null, IoError> { let error: string = io_write_stderr(value); if (len(error) != 0) { return Outcome<null, IoError>::Fail(IoError { code: \"XEN-IO\", message: error, help: \"check that standard error is open\" }) } return Outcome<null, IoError>::Pass(null) }\n\
+             export function write_stdout_line(value: string) -> Outcome<null, IoError> { let error: string = io_write_stdout(\"{value}\\n\"); if (len(error) != 0) { return Outcome<null, IoError>::Fail(IoError { code: \"XEN-IO\", message: error, help: \"check that standard output is open\" }) } return Outcome<null, IoError>::Pass(null) }\n\
+             export function write_stderr_line(value: string) -> Outcome<null, IoError> { let error: string = io_write_stderr(\"{value}\\n\"); if (len(error) != 0) { return Outcome<null, IoError>::Fail(IoError { code: \"XEN-IO\", message: error, help: \"check that standard error is open\" }) } return Outcome<null, IoError>::Pass(null) }",
         ),
         "process" => Some(
-            "export function run(program: string, arguments: list<string>) -> tuple<i32, string, string> { let result: tuple<i32, string, string, string> = process_run(program, arguments); if (len(result[3]) != 0) { panic(result[3]) } return (result[0], result[1], result[2]) }",
+            "export struct ProcessOutput { status: i32, stdout: string, stderr: string }\n\
+             export struct ProcessError { code: string, message: string, help: string }\n\
+             grab { Outcome } from \"std::outcome\"\n\
+             export function run(program: string, arguments: list<string>) -> Outcome<ProcessOutput, ProcessError> { let result: tuple<i32, string, string, string> = process_run(program, arguments); if (len(result[3]) != 0) { return Outcome<ProcessOutput, ProcessError>::Fail(ProcessError { code: \"XEN-PROCESS\", message: result[3], help: \"check that the program exists and can be started\" }) } return Outcome<ProcessOutput, ProcessError>::Pass(ProcessOutput { status: result[0], stdout: result[1], stderr: result[2] }) }",
         ),
         "config" => Some(
             "export function load_config(path: string) -> i64 { return config_load(path) }\n\
@@ -548,20 +609,22 @@ fn standard_native_source(name: &str) -> Option<&'static str> {
              export function close_config(config: i64) -> null { return config_close(config) }",
         ),
         "fs" => Some(
-            "export function read(path: string) -> string { let result: tuple<string, string> = fs_read(path); if (len(result[1]) != 0) { panic(result[1]) } return result[0] }\n\
-             export function write(path: string, contents: string) -> null { let error: string = fs_write(path, contents); if (len(error) != 0) { panic(error) } return null }\n\
-             export function append(path: string, contents: string) -> null { let error: string = fs_append(path, contents); if (len(error) != 0) { panic(error) } return null }\n\
-             export function read_bytes(path: string) -> bytes { let result: tuple<bytes, string> = fs_read_bytes(path); if (len(result[1]) != 0) { panic(result[1]) } return result[0] }\n\
-             export function write_bytes(path: string, contents: bytes) -> null { let error: string = fs_write_bytes(path, contents); if (len(error) != 0) { panic(error) } return null }\n\
-             export function append_bytes(path: string, contents: bytes) -> null { let error: string = fs_append_bytes(path, contents); if (len(error) != 0) { panic(error) } return null }\n\
-             export function remove(path: string) -> null { let error: string = fs_remove(path); if (len(error) != 0) { panic(error) } return null }\n\
+            "export struct FsError { code: string, message: string, help: string }\n\
+             grab { Outcome } from \"std::outcome\"\n\
+             export function read(path: string) -> Outcome<string, FsError> { let result: tuple<string, string> = fs_read(path); if (len(result[1]) != 0) { return Outcome<string, FsError>::Fail(FsError { code: \"XEN-FS\", message: result[1], help: \"check that the path exists and is readable\" }) } return Outcome<string, FsError>::Pass(result[0]) }\n\
+             export function write(path: string, contents: string) -> Outcome<null, FsError> { let error: string = fs_write(path, contents); if (len(error) != 0) { return Outcome<null, FsError>::Fail(FsError { code: \"XEN-FS\", message: error, help: \"check that the parent directory exists and is writable\" }) } return Outcome<null, FsError>::Pass(null) }\n\
+             export function append(path: string, contents: string) -> Outcome<null, FsError> { let error: string = fs_append(path, contents); if (len(error) != 0) { return Outcome<null, FsError>::Fail(FsError { code: \"XEN-FS\", message: error, help: \"check that the path is writable\" }) } return Outcome<null, FsError>::Pass(null) }\n\
+             export function read_bytes(path: string) -> Outcome<bytes, FsError> { let result: tuple<bytes, string> = fs_read_bytes(path); if (len(result[1]) != 0) { return Outcome<bytes, FsError>::Fail(FsError { code: \"XEN-FS\", message: result[1], help: \"check that the path exists and is readable\" }) } return Outcome<bytes, FsError>::Pass(result[0]) }\n\
+             export function write_bytes(path: string, contents: bytes) -> Outcome<null, FsError> { let error: string = fs_write_bytes(path, contents); if (len(error) != 0) { return Outcome<null, FsError>::Fail(FsError { code: \"XEN-FS\", message: error, help: \"check that the parent directory exists and is writable\" }) } return Outcome<null, FsError>::Pass(null) }\n\
+             export function append_bytes(path: string, contents: bytes) -> Outcome<null, FsError> { let error: string = fs_append_bytes(path, contents); if (len(error) != 0) { return Outcome<null, FsError>::Fail(FsError { code: \"XEN-FS\", message: error, help: \"check that the path is writable\" }) } return Outcome<null, FsError>::Pass(null) }\n\
+             export function remove(path: string) -> Outcome<null, FsError> { let error: string = fs_remove(path); if (len(error) != 0) { return Outcome<null, FsError>::Fail(FsError { code: \"XEN-FS\", message: error, help: \"check that the path exists and can be removed\" }) } return Outcome<null, FsError>::Pass(null) }\n\
              export function exists(path: string) -> bool { return fs_exists(path) }\n\
              export function is_file(path: string) -> bool { return fs_is_file(path) }\n\
              export function is_dir(path: string) -> bool { return fs_is_dir(path) }\n\
-             export function size(path: string) -> i64 { let result: tuple<i64, string> = fs_size(path); if (len(result[1]) != 0) { panic(result[1]) } return result[0] }\n\
-             export function list_dir(path: string) -> list<string> { let result: tuple<list<string>, string> = fs_list(path); if (len(result[1]) != 0) { panic(result[1]) } return result[0] }\n\
-             export function create_dir(path: string) -> null { let error: string = fs_create_dir(path); if (len(error) != 0) { panic(error) } return null }\n\
-             export function remove_dir(path: string) -> null { let error: string = fs_remove_dir(path); if (len(error) != 0) { panic(error) } return null }",
+             export function size(path: string) -> Outcome<i64, FsError> { let result: tuple<i64, string> = fs_size(path); if (len(result[1]) != 0) { return Outcome<i64, FsError>::Fail(FsError { code: \"XEN-FS\", message: result[1], help: \"check that the path exists and its size can be read\" }) } return Outcome<i64, FsError>::Pass(result[0]) }\n\
+             export function list_dir(path: string) -> Outcome<list<string>, FsError> { let result: tuple<list<string>, string> = fs_list(path); if (len(result[1]) != 0) { return Outcome<list<string>, FsError>::Fail(FsError { code: \"XEN-FS\", message: result[1], help: \"check that the path is a readable directory\" }) } return Outcome<list<string>, FsError>::Pass(result[0]) }\n\
+             export function create_dir(path: string) -> Outcome<null, FsError> { let error: string = fs_create_dir(path); if (len(error) != 0) { return Outcome<null, FsError>::Fail(FsError { code: \"XEN-FS\", message: error, help: \"check that the parent directory exists and is writable\" }) } return Outcome<null, FsError>::Pass(null) }\n\
+             export function remove_dir(path: string) -> Outcome<null, FsError> { let error: string = fs_remove_dir(path); if (len(error) != 0) { return Outcome<null, FsError>::Fail(FsError { code: \"XEN-FS\", message: error, help: \"check that the directory exists and is empty\" }) } return Outcome<null, FsError>::Pass(null) }",
         ),
         "db" => Some(
             "export function open(path: string) -> i64 { return db_open(path) }\n\
@@ -607,37 +670,63 @@ fn standard_native_source(name: &str) -> Option<&'static str> {
         ),
         "json" => Some(
             "export struct Value { raw: string }\n\
-             export function parse(value: string) -> Value { let error: string = json_validate(value); if (len(error) != 0) { panic(error) } return Value { raw: value } }\n\
-             export function get(value: Value, key: string) -> Value { let result: tuple<string, string> = json_get(value.raw, key); if (len(result[1]) != 0) { panic(result[1]) } return Value { raw: result[0] } }\n\
-             export function at(value: Value, index: i64) -> Value { let result: tuple<string, string> = json_at(value.raw, index); if (len(result[1]) != 0) { panic(result[1]) } return Value { raw: result[0] } }\n\
+             export struct JsonError { code: string, message: string, help: string }\n\
+             grab { Outcome } from \"std::outcome\"\n\
+             export function parse(value: string) -> Outcome<Value, JsonError> { let error: string = json_validate(value); if (len(error) != 0) { return Outcome<Value, JsonError>::Fail(JsonError { code: \"XEN-JSON\", message: error, help: \"check the JSON syntax and the requested value\" }) } return Outcome<Value, JsonError>::Pass(Value { raw: value }) }\n\
+             export function parse_or_panic(value: string) -> Value { let error: string = json_validate(value); if (len(error) != 0) { panic(error) } return Value { raw: value } }\n\
+             export function get(value: Value, key: string) -> Outcome<Value, JsonError> { let result: tuple<string, string> = json_get(value.raw, key); if (len(result[1]) != 0) { return Outcome<Value, JsonError>::Fail(JsonError { code: \"XEN-JSON\", message: result[1], help: \"check that the value is an object and contains this key\" }) } return Outcome<Value, JsonError>::Pass(Value { raw: result[0] }) }\n\
+             export function get_or_panic(value: Value, key: string) -> Value { let result: tuple<string, string> = json_get(value.raw, key); if (len(result[1]) != 0) { panic(result[1]) } return Value { raw: result[0] } }\n\
+             export function at(value: Value, index: i64) -> Outcome<Value, JsonError> { let result: tuple<string, string> = json_at(value.raw, index); if (len(result[1]) != 0) { return Outcome<Value, JsonError>::Fail(JsonError { code: \"XEN-JSON\", message: result[1], help: \"check that the value is an array and the index is in range\" }) } return Outcome<Value, JsonError>::Pass(Value { raw: result[0] }) }\n\
+             export function at_or_panic(value: Value, index: i64) -> Value { let result: tuple<string, string> = json_at(value.raw, index); if (len(result[1]) != 0) { panic(result[1]) } return Value { raw: result[0] } }\n\
              export function create_object() -> Value { return Value { raw: json_object_new() } }\n\
              export function create_array() -> Value { return Value { raw: json_array_new() } }\n\
              export function string_value(value: string) -> Value { return Value { raw: json_escape(value) } }\n\
              export function integer(value: i64) -> Value { return Value { raw: \"{value}\" } }\n\
-             export function float_value(value: float) -> Value { let result: tuple<string, string> = json_float_text(value); if (len(result[1]) != 0) { panic(result[1]) } return Value { raw: result[0] } }\n\
+             export function float_value(value: float) -> Outcome<Value, JsonError> { let result: tuple<string, string> = json_float_text(value); if (len(result[1]) != 0) { return Outcome<Value, JsonError>::Fail(JsonError { code: \"XEN-JSON\", message: result[1], help: \"provide a finite floating-point value\" }) } return Outcome<Value, JsonError>::Pass(Value { raw: result[0] }) }\n\
+             export function float_value_or_panic(value: float) -> Value { let result: tuple<string, string> = json_float_text(value); if (len(result[1]) != 0) { panic(result[1]) } return Value { raw: result[0] } }\n\
              export function boolean_value(value: bool) -> Value { if (value) { return Value { raw: \"true\" } } else { return Value { raw: \"false\" } } }\n\
              export function null_value() -> Value { return Value { raw: \"null\" } }\n\
-             export function set(value: Value, key: string, child: Value) -> Value { let result: tuple<string, string> = json_object_set(value.raw, key, child.raw); if (len(result[1]) != 0) { panic(result[1]) } return Value { raw: result[0] } }\n\
-             export function remove(value: Value, key: string) -> Value { let result: tuple<string, string> = json_object_remove(value.raw, key); if (len(result[1]) != 0) { panic(result[1]) } return Value { raw: result[0] } }\n\
-             export function append(value: Value, child: Value) -> Value { let result: tuple<string, string> = json_array_append(value.raw, child.raw); if (len(result[1]) != 0) { panic(result[1]) } return Value { raw: result[0] } }\n\
-             export function set_at(value: Value, index: i64, child: Value) -> Value { let result: tuple<string, string> = json_array_set(value.raw, index, child.raw); if (len(result[1]) != 0) { panic(result[1]) } return Value { raw: result[0] } }\n\
-             export function remove_at(value: Value, index: i64) -> Value { let result: tuple<string, string> = json_array_remove(value.raw, index); if (len(result[1]) != 0) { panic(result[1]) } return Value { raw: result[0] } }\n\
-             export function length(value: Value) -> i64 { let result: tuple<i64, string> = json_size(value.raw); if (len(result[1]) != 0) { panic(result[1]) } return result[0] }\n\
-             export function keys(value: Value) -> Value { let result: tuple<string, string> = json_keys(value.raw); if (len(result[1]) != 0) { panic(result[1]) } return Value { raw: result[0] } }\n\
-             export function kind(value: Value) -> string { let result: tuple<string, string> = json_kind(value.raw); if (len(result[1]) != 0) { panic(result[1]) } return result[0] }\n\
-             export function is_null(value: Value) -> bool { return kind(value) == \"null\" }\n\
-             export function as_string(value: Value) -> string { let result: tuple<string, string> = json_string(value.raw); if (len(result[1]) != 0) { panic(result[1]) } return result[0] }\n\
-             export function as_i64(value: Value) -> i64 { let result: tuple<i64, string> = json_i64(value.raw); if (len(result[1]) != 0) { panic(result[1]) } return result[0] }\n\
-             export function as_float(value: Value) -> float { let result: tuple<float, string> = json_float(value.raw); if (len(result[1]) != 0) { panic(result[1]) } return result[0] }\n\
-             export function as_boolean(value: Value) -> bool { let result: tuple<bool, string> = json_bool(value.raw); if (len(result[1]) != 0) { panic(result[1]) } return result[0] }\n\
-             export function stringify(value: Value) -> string { let result: tuple<string, string> = json_format(value.raw); if (len(result[1]) != 0) { panic(result[1]) } return result[0] }\n\
-             export function validate(value: string) -> null { let error: string = json_validate(value); if (len(error) != 0) { panic(error) } return null }\n\
+             export function set(value: Value, key: string, child: Value) -> Outcome<Value, JsonError> { let result: tuple<string, string> = json_object_set(value.raw, key, child.raw); if (len(result[1]) != 0) { return Outcome<Value, JsonError>::Fail(JsonError { code: \"XEN-JSON\", message: result[1], help: \"set requires a JSON object; use an array operation for arrays\" }) } return Outcome<Value, JsonError>::Pass(Value { raw: result[0] }) }\n\
+             export function set_or_panic(value: Value, key: string, child: Value) -> Value { let result: tuple<string, string> = json_object_set(value.raw, key, child.raw); if (len(result[1]) != 0) { panic(result[1]) } return Value { raw: result[0] } }\n\
+             export function remove(value: Value, key: string) -> Outcome<Value, JsonError> { let result: tuple<string, string> = json_object_remove(value.raw, key); if (len(result[1]) != 0) { return Outcome<Value, JsonError>::Fail(JsonError { code: \"XEN-JSON\", message: result[1], help: \"remove requires an object containing the requested key\" }) } return Outcome<Value, JsonError>::Pass(Value { raw: result[0] }) }\n\
+             export function remove_or_panic(value: Value, key: string) -> Value { let result: tuple<string, string> = json_object_remove(value.raw, key); if (len(result[1]) != 0) { panic(result[1]) } return Value { raw: result[0] } }\n\
+             export function append(value: Value, child: Value) -> Outcome<Value, JsonError> { let result: tuple<string, string> = json_array_append(value.raw, child.raw); if (len(result[1]) != 0) { return Outcome<Value, JsonError>::Fail(JsonError { code: \"XEN-JSON\", message: result[1], help: \"append requires a JSON array\" }) } return Outcome<Value, JsonError>::Pass(Value { raw: result[0] }) }\n\
+             export function append_or_panic(value: Value, child: Value) -> Value { let result: tuple<string, string> = json_array_append(value.raw, child.raw); if (len(result[1]) != 0) { panic(result[1]) } return Value { raw: result[0] } }\n\
+             export function set_at(value: Value, index: i64, child: Value) -> Outcome<Value, JsonError> { let result: tuple<string, string> = json_array_set(value.raw, index, child.raw); if (len(result[1]) != 0) { return Outcome<Value, JsonError>::Fail(JsonError { code: \"XEN-JSON\", message: result[1], help: \"set_at requires an array and an in-range index\" }) } return Outcome<Value, JsonError>::Pass(Value { raw: result[0] }) }\n\
+             export function set_at_or_panic(value: Value, index: i64, child: Value) -> Value { let result: tuple<string, string> = json_array_set(value.raw, index, child.raw); if (len(result[1]) != 0) { panic(result[1]) } return Value { raw: result[0] } }\n\
+             export function remove_at(value: Value, index: i64) -> Outcome<Value, JsonError> { let result: tuple<string, string> = json_array_remove(value.raw, index); if (len(result[1]) != 0) { return Outcome<Value, JsonError>::Fail(JsonError { code: \"XEN-JSON\", message: result[1], help: \"remove_at requires an array and an in-range index\" }) } return Outcome<Value, JsonError>::Pass(Value { raw: result[0] }) }\n\
+             export function remove_at_or_panic(value: Value, index: i64) -> Value { let result: tuple<string, string> = json_array_remove(value.raw, index); if (len(result[1]) != 0) { panic(result[1]) } return Value { raw: result[0] } }\n\
+             export function length(value: Value) -> Outcome<i64, JsonError> { let result: tuple<i64, string> = json_size(value.raw); if (len(result[1]) != 0) { return Outcome<i64, JsonError>::Fail(JsonError { code: \"XEN-JSON\", message: result[1], help: \"length is available for JSON arrays and objects\" }) } return Outcome<i64, JsonError>::Pass(result[0]) }\n\
+             export function length_or_panic(value: Value) -> i64 { let result: tuple<i64, string> = json_size(value.raw); if (len(result[1]) != 0) { panic(result[1]) } return result[0] }\n\
+             export function keys(value: Value) -> Outcome<Value, JsonError> { let result: tuple<string, string> = json_keys(value.raw); if (len(result[1]) != 0) { return Outcome<Value, JsonError>::Fail(JsonError { code: \"XEN-JSON\", message: result[1], help: \"keys requires a JSON object\" }) } return Outcome<Value, JsonError>::Pass(Value { raw: result[0] }) }\n\
+             export function keys_or_panic(value: Value) -> Value { let result: tuple<string, string> = json_keys(value.raw); if (len(result[1]) != 0) { panic(result[1]) } return Value { raw: result[0] } }\n\
+             export function kind(value: Value) -> Outcome<string, JsonError> { let result: tuple<string, string> = json_kind(value.raw); if (len(result[1]) != 0) { return Outcome<string, JsonError>::Fail(JsonError { code: \"XEN-JSON\", message: result[1], help: \"ensure the Value contains valid JSON text\" }) } return Outcome<string, JsonError>::Pass(result[0]) }\n\
+             export function kind_or_panic(value: Value) -> string { let result: tuple<string, string> = json_kind(value.raw); if (len(result[1]) != 0) { panic(result[1]) } return result[0] }\n\
+             export function is_null(value: Value) -> Outcome<bool, JsonError> { let result: tuple<string, string> = json_kind(value.raw); if (len(result[1]) != 0) { return Outcome<bool, JsonError>::Fail(JsonError { code: \"XEN-JSON\", message: result[1], help: \"ensure the Value contains valid JSON text\" }) } return Outcome<bool, JsonError>::Pass(result[0] == \"null\") }\n\
+             export function is_null_or_panic(value: Value) -> bool { let result: tuple<string, string> = json_kind(value.raw); if (len(result[1]) != 0) { panic(result[1]) } return result[0] == \"null\" }\n\
+             export function as_string(value: Value) -> Outcome<string, JsonError> { let result: tuple<string, string> = json_string(value.raw); if (len(result[1]) != 0) { return Outcome<string, JsonError>::Fail(JsonError { code: \"XEN-JSON\", message: result[1], help: \"check that the JSON value is a string\" }) } return Outcome<string, JsonError>::Pass(result[0]) }\n\
+             export function as_string_or_panic(value: Value) -> string { let result: tuple<string, string> = json_string(value.raw); if (len(result[1]) != 0) { panic(result[1]) } return result[0] }\n\
+             export function as_i64(value: Value) -> Outcome<i64, JsonError> { let result: tuple<i64, string> = json_i64(value.raw); if (len(result[1]) != 0) { return Outcome<i64, JsonError>::Fail(JsonError { code: \"XEN-JSON\", message: result[1], help: \"check that the JSON value is an integer in the i64 range\" }) } return Outcome<i64, JsonError>::Pass(result[0]) }\n\
+             export function as_i64_or_panic(value: Value) -> i64 { let result: tuple<i64, string> = json_i64(value.raw); if (len(result[1]) != 0) { panic(result[1]) } return result[0] }\n\
+             export function as_float(value: Value) -> Outcome<float, JsonError> { let result: tuple<float, string> = json_float(value.raw); if (len(result[1]) != 0) { return Outcome<float, JsonError>::Fail(JsonError { code: \"XEN-JSON\", message: result[1], help: \"check that the JSON value is a number\" }) } return Outcome<float, JsonError>::Pass(result[0]) }\n\
+             export function as_float_or_panic(value: Value) -> float { let result: tuple<float, string> = json_float(value.raw); if (len(result[1]) != 0) { panic(result[1]) } return result[0] }\n\
+             export function as_boolean(value: Value) -> Outcome<bool, JsonError> { let result: tuple<bool, string> = json_bool(value.raw); if (len(result[1]) != 0) { return Outcome<bool, JsonError>::Fail(JsonError { code: \"XEN-JSON\", message: result[1], help: \"check that the JSON value is true or false\" }) } return Outcome<bool, JsonError>::Pass(result[0]) }\n\
+             export function as_boolean_or_panic(value: Value) -> bool { let result: tuple<bool, string> = json_bool(value.raw); if (len(result[1]) != 0) { panic(result[1]) } return result[0] }\n\
+             export function stringify(value: Value) -> Outcome<string, JsonError> { let result: tuple<string, string> = json_format(value.raw); if (len(result[1]) != 0) { return Outcome<string, JsonError>::Fail(JsonError { code: \"XEN-JSON\", message: result[1], help: \"ensure the Value contains valid JSON text before formatting\" }) } return Outcome<string, JsonError>::Pass(result[0]) }\n\
+             export function stringify_or_panic(value: Value) -> string { let result: tuple<string, string> = json_format(value.raw); if (len(result[1]) != 0) { panic(result[1]) } return result[0] }\n\
+             export function validate(value: string) -> Outcome<null, JsonError> { let error: string = json_validate(value); if (len(error) != 0) { return Outcome<null, JsonError>::Fail(JsonError { code: \"XEN-JSON\", message: error, help: \"check the JSON syntax and ensure there is only one complete value\" }) } return Outcome<null, JsonError>::Pass(null) }\n\
+             export function validate_or_panic(value: string) -> null { let error: string = json_validate(value); if (len(error) != 0) { panic(error) } return null }\n\
              export function escape(value: string) -> string { return json_escape(value) }\n\
-             export function format(value: string) -> string { let result: tuple<string, string> = json_format(value); if (len(result[1]) != 0) { panic(result[1]) } return result[0] }\n\
-             export function object(value: string) -> map<string, string> { let result: tuple<map<string, string>, string> = json_object(value); if (len(result[1]) != 0) { panic(result[1]) } return result[0] }\n\
-             export function string(value: string) -> string { let result: tuple<string, string> = json_string(value); if (len(result[1]) != 0) { panic(result[1]) } return result[0] }\n\
-             export function i64(value: string) -> i64 { let result: tuple<i64, string> = json_i64(value); if (len(result[1]) != 0) { panic(result[1]) } return result[0] }\n\
-             export function boolean(value: string) -> bool { let result: tuple<bool, string> = json_bool(value); if (len(result[1]) != 0) { panic(result[1]) } return result[0] }",
+             export function format(value: string) -> Outcome<string, JsonError> { let result: tuple<string, string> = json_format(value); if (len(result[1]) != 0) { return Outcome<string, JsonError>::Fail(JsonError { code: \"XEN-JSON\", message: result[1], help: \"check that the input is one complete valid JSON value\" }) } return Outcome<string, JsonError>::Pass(result[0]) }\n\
+             export function format_or_panic(value: string) -> string { let result: tuple<string, string> = json_format(value); if (len(result[1]) != 0) { panic(result[1]) } return result[0] }\n\
+             export function object(value: string) -> Outcome<map<string, string>, JsonError> { let result: tuple<map<string, string>, string> = json_object(value); if (len(result[1]) != 0) { return Outcome<map<string, string>, JsonError>::Fail(JsonError { code: \"XEN-JSON\", message: result[1], help: \"check that the input is a JSON object\" }) } return Outcome<map<string, string>, JsonError>::Pass(result[0]) }\n\
+             export function object_or_panic(value: string) -> map<string, string> { let result: tuple<map<string, string>, string> = json_object(value); if (len(result[1]) != 0) { panic(result[1]) } return result[0] }\n\
+             export function string(value: string) -> Outcome<string, JsonError> { let result: tuple<string, string> = json_string(value); if (len(result[1]) != 0) { return Outcome<string, JsonError>::Fail(JsonError { code: \"XEN-JSON\", message: result[1], help: \"check that the JSON input is a string value\" }) } return Outcome<string, JsonError>::Pass(result[0]) }\n\
+             export function string_or_panic(value: string) -> string { let result: tuple<string, string> = json_string(value); if (len(result[1]) != 0) { panic(result[1]) } return result[0] }\n\
+             export function i64(value: string) -> Outcome<i64, JsonError> { let result: tuple<i64, string> = json_i64(value); if (len(result[1]) != 0) { return Outcome<i64, JsonError>::Fail(JsonError { code: \"XEN-JSON\", message: result[1], help: \"check that the JSON input is an integer in the i64 range\" }) } return Outcome<i64, JsonError>::Pass(result[0]) }\n\
+             export function i64_or_panic(value: string) -> i64 { let result: tuple<i64, string> = json_i64(value); if (len(result[1]) != 0) { panic(result[1]) } return result[0] }\n\
+             export function boolean(value: string) -> Outcome<bool, JsonError> { let result: tuple<bool, string> = json_bool(value); if (len(result[1]) != 0) { return Outcome<bool, JsonError>::Fail(JsonError { code: \"XEN-JSON\", message: result[1], help: \"use the JSON literal true or false\" }) } return Outcome<bool, JsonError>::Pass(result[0]) }\n\
+             export function boolean_or_panic(value: string) -> bool { let result: tuple<bool, string> = json_bool(value); if (len(result[1]) != 0) { panic(result[1]) } return result[0] }",
         ),
         "time" => Some(
             "export function unix_seconds() -> i64 { return time_unix_seconds() }\n\
@@ -649,6 +738,7 @@ fn standard_native_source(name: &str) -> Option<&'static str> {
             "export function integer(minimum: i64, maximum: i64) -> i64 { return random_integer(minimum, maximum) }\n\
              export function byte_array(length: i64) -> bytes { return random_bytes(length) }",
         ),
+        "outcome" => Some("export enum Outcome<T, E> { Pass(T), Fail(E) }"),
         "net" => Some(
             "export function bind(address: string, backlog: i64) -> i64 { return tcp_bind(address, backlog) }\n\
              export function accept(listener: i64) -> i64 { return tcp_accept(listener) }\n\

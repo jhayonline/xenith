@@ -514,6 +514,30 @@ fn native_project_builds_and_runs_a_standard_library_import() {
 }
 
 #[test]
+fn native_project_imports_and_matches_std_outcome() {
+    let dir = fixture_project(
+        r#"grab { Outcome } from "std::outcome"
+function value(outcome: Outcome<i64, i64>) -> i64 {
+    return match outcome {
+        Outcome<i64, i64>::Pass(number) => number
+        Outcome<i64, i64>::Fail(error) => error
+    }
+}
+function main() -> i32 {
+    return i32(value(Outcome<i64, i64>::Pass(42i64)))
+}"#,
+    );
+    assert_eq!(
+        xenith(&dir.path().join("app"))
+            .arg("run")
+            .status()
+            .unwrap()
+            .code(),
+        Some(42)
+    );
+}
+
+#[test]
 fn native_project_rejects_an_imported_private_function() {
     let dir = fixture_project("grab { hidden } from \"helper\"\nfn main() -> i32 { return 0 }");
     let project = dir.path().join("app");
