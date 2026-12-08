@@ -20,16 +20,16 @@ function fail_fs_done(message: string) -> null {
 }
 
 function take_fs_text(result: Outcome<string, FsError>) -> string {
-    return match result {
-        Outcome<string, FsError>::Pass(value) => value
-        Outcome<string, FsError>::Fail(error) => fail_fs_text(error.message)
+    return match (result) {
+        Pass(value) => value
+        Fail(error) => fail_fs_text(error.message)
     }
 }
 
 function take_fs_done(result: Outcome<null, FsError>) -> null {
-    return match result {
-        Outcome<null, FsError>::Pass(value) => value
-        Outcome<null, FsError>::Fail(error) => fail_fs_done(error.message)
+    return match (result) {
+        Pass(value) => value
+        Fail(error) => fail_fs_done(error.message)
     }
 }
 
@@ -54,30 +54,30 @@ function fail_json_bool(message: string) -> bool {
 }
 
 function take_json_value(result: Outcome<Value, JsonError>) -> Value {
-    return match result {
-        Outcome<Value, JsonError>::Pass(value) => value
-        Outcome<Value, JsonError>::Fail(error) => fail_json_value(error.message)
+    return match (result) {
+        Pass(value) => value
+        Fail(error) => fail_json_value(error.message)
     }
 }
 
 function take_json_text(result: Outcome<string, JsonError>) -> string {
-    return match result {
-        Outcome<string, JsonError>::Pass(value) => value
-        Outcome<string, JsonError>::Fail(error) => fail_json_text(error.message)
+    return match (result) {
+        Pass(value) => value
+        Fail(error) => fail_json_text(error.message)
     }
 }
 
 function take_json_count(result: Outcome<i64, JsonError>) -> i64 {
-    return match result {
-        Outcome<i64, JsonError>::Pass(value) => value
-        Outcome<i64, JsonError>::Fail(error) => fail_json_count(error.message)
+    return match (result) {
+        Pass(value) => value
+        Fail(error) => fail_json_count(error.message)
     }
 }
 
 function take_json_bool(result: Outcome<bool, JsonError>) -> bool {
-    return match result {
-        Outcome<bool, JsonError>::Pass(value) => value
-        Outcome<bool, JsonError>::Fail(error) => fail_json_bool(error.message)
+    return match (result) {
+        Pass(value) => value
+        Fail(error) => fail_json_bool(error.message)
     }
 }
 

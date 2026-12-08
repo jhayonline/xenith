@@ -446,6 +446,15 @@ impl Parser {
             )])
         }
     }
+    fn variant_binding(&mut self) -> Result<Option<String>, Vec<Diagnostic>> {
+        if self.peek() != Some("(") {
+            return Ok(None);
+        }
+        self.take();
+        let name = self.identifier("variant binding")?;
+        self.need(")")?;
+        Ok(Some(name))
+    }
     fn ty(&mut self) -> Result<Type, Vec<Diagnostic>> {
         match self.take().as_deref() {
             Some("i32") => Ok(Type::I32),
@@ -1231,7 +1240,14 @@ impl Parser {
             return Ok(Expr::List(elements, span));
         }
         if s == "match" {
-            let subject = self.expr()?;
+            let subject = if self.peek() == Some("(") {
+                self.take();
+                let subject = self.expr()?;
+                self.need(")")?;
+                subject
+            } else {
+                self.expr()?
+            };
             self.need("{")?;
             let mut arms = Vec::new();
             while self.peek() != Some("}") {
@@ -1240,42 +1256,49 @@ impl Parser {
                     (None, None, None)
                 } else {
                     let mut enum_name = self.identifier("enum name")?;
+                    let mut type_arguments = Vec::new();
                     if self.peek() == Some("<") {
                         self.take();
-                        let mut type_arguments = vec![self.ty()?];
+                        type_arguments.push(self.ty()?);
                         while self.peek() == Some(",") {
                             self.take();
                             type_arguments.push(self.ty()?);
                         }
                         self.need(">")?;
-                        enum_name = format!(
-                            "{}__{}",
-                            enum_name,
-                            type_arguments
-                                .iter()
-                                .map(type_key)
-                                .collect::<Vec<_>>()
-                                .join("__")
-                        );
                     }
-                    self.need("::")?;
-                    if self.peek() != Some("=>")
-                        && self.tokens.get(self.i + 1).map(String::as_str) == Some("::")
-                    {
-                        let namespace_enum = self.identifier("enum name")?;
-                        self.need("::")?;
-                        enum_name = format!("{enum_name}__{namespace_enum}");
-                    }
-                    let variant = self.identifier("enum variant name")?;
-                    let binding = if self.peek() == Some("(") {
+                    if self.peek() == Some("::") {
                         self.take();
-                        let name = self.identifier("variant binding")?;
-                        self.need(")")?;
-                        Some(name)
+                        if !type_arguments.is_empty() {
+                            enum_name = format!(
+                                "{}__{}",
+                                enum_name,
+                                type_arguments
+                                    .iter()
+                                    .map(type_key)
+                                    .collect::<Vec<_>>()
+                                    .join("__")
+                            );
+                        }
+                        if self.peek() != Some("=>")
+                            && self.tokens.get(self.i + 1).map(String::as_str) == Some("::")
+                        {
+                            let namespace_enum = self.identifier("enum name")?;
+                            self.need("::")?;
+                            enum_name = format!("{enum_name}__{namespace_enum}");
+                        }
+                        let variant = self.identifier("enum variant name")?;
+                        let binding = self.variant_binding()?;
+                        (Some(enum_name), Some(variant), binding)
                     } else {
-                        None
-                    };
-                    (Some(enum_name), Some(variant), binding)
+                        if !type_arguments.is_empty() {
+                            return Err(vec![Diagnostic::at(
+                                "generic enum match patterns must name a variant with `::`",
+                                self.previous_location(),
+                            )]);
+                        }
+                        let binding = self.variant_binding()?;
+                        (None, Some(enum_name), binding)
+                    }
                 };
                 self.need("=>")?;
                 let body = self.expr()?;

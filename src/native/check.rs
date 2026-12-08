@@ -2850,6 +2850,17 @@ fn expr(
             for arm in arms {
                 let mut arm_names = names.clone();
                 if let Some(variant) = &arm.variant {
+                    if let Some(pattern_enum) = &arm.enum_name
+                        && pattern_enum != &enum_name
+                    {
+                        errors.push(Diagnostic {
+                            message: format!(
+                                "match arm names enum `{pattern_enum}`, but the matched value has type `{enum_name}`"
+                            ),
+                            span: None,
+                        });
+                        continue;
+                    }
                     let Some((_, payload)) = variants.iter().find(|(name, _)| name == variant)
                     else {
                         errors.push(Diagnostic {
@@ -3744,5 +3755,4 @@ mod incremental_tests {
         let (_, reused) = check_with_stats(&changed_program, Some(&previous)).unwrap();
         assert_eq!(reused, 1);
     }
-
 }

@@ -120,3 +120,30 @@ function main() -> i32 {
     link_host(&object, &executable).unwrap();
     assert_eq!(Command::new(executable).status().unwrap().code(), Some(42));
 }
+
+#[test]
+fn matches_generic_enum_variants_without_repeating_the_enum_type() {
+    let source = r#"
+enum Outcome<T, E> { Pass(T), Fail(E) }
+function unwrap(result: Outcome<null, string>) -> null {
+    return match (result) {
+        Pass(value) => value
+        Fail(error) => null
+    }
+}
+function main() -> i32 {
+    return match (Outcome<null, string>::Pass(null)) {
+        Pass(value) => 42
+        Fail(error) => 1
+    }
+}
+"#;
+    let program = parse(Path::new("src/main.xen"), source).unwrap();
+    let typed = check(&program).unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let object = directory.path().join("main.o");
+    let executable = directory.path().join("main");
+    emit_object(&typed, &object).unwrap();
+    link_host(&object, &executable).unwrap();
+    assert_eq!(Command::new(executable).status().unwrap().code(), Some(42));
+}

@@ -33,9 +33,9 @@ or `(status, stdout, stderr)`.
 
 ```xenith
 let parsed = parse(input)
-match parsed {
-    Outcome<Value, JsonError>::Pass(value) => echo("JSON is valid")
-    Outcome<Value, JsonError>::Fail(error) => echo("{error.code}: {error.message} — {error.help}")
+match (parsed) {
+    Pass(value) => echo("JSON is valid")
+    Fail(error) => echo("{error.code}: {error.message} — {error.help}")
 }
 ```
 
