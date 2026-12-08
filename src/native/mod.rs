@@ -1,3 +1,4 @@
+pub mod analyzer;
 pub mod cache;
 pub mod check;
 pub mod codegen;

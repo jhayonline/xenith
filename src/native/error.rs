@@ -92,8 +92,9 @@ fn render_diagnostic(
     source: &str,
     diagnostic: &Diagnostic,
 ) -> fmt::Result {
+    let code = diagnostic_code(&diagnostic.message);
     let Some(span) = diagnostic.span else {
-        write!(f, "error: {}", diagnostic.message)?;
+        write!(f, "error: {} [{code}]", diagnostic.message)?;
         if let Some((explanation, suggestion)) = diagnostic_help(&diagnostic.message) {
             writeln!(f)?;
             writeln!(f, "note: {explanation}")?;
@@ -119,7 +120,7 @@ fn render_diagnostic(
     let width = source[span.start..span.end].chars().count().max(1);
     write!(
         f,
-        "{}:{}:{}: error: {}\n{} | {}\n{} | {}{}",
+        "{}:{}:{}: error: {} [{code}]\n{} | {}\n{} | {}{}",
         path.display(),
         line_number,
         column,
@@ -136,6 +137,13 @@ fn render_diagnostic(
         if let Some(suggestion) = suggestion {
             write!(f, "help: {suggestion}")?;
         }
+    }
+    if let Some((misspelled, replacement)) = typo_suggestion(source, &diagnostic.message) {
+        writeln!(f)?;
+        write!(
+            f,
+            "help: did you mean `{replacement}` instead of `{misspelled}`?"
+        )?;
     }
     if let Some(name) = diagnostic
         .message
@@ -175,7 +183,73 @@ fn render_diagnostic(
     Ok(())
 }
 
-fn diagnostic_help(message: &str) -> Option<(&'static str, Option<&'static str>)> {
+pub fn diagnostic_code(message: &str) -> &'static str {
+    if message.starts_with("unknown name") || message.starts_with("unknown function") {
+        "XEN1001"
+    } else if message.starts_with("unknown type")
+        || message.starts_with("unknown struct")
+        || message.starts_with("unknown enum")
+    {
+        "XEN1002"
+    } else if message.starts_with("type mismatch") || message.starts_with("return type mismatch") {
+        "XEN2001"
+    } else if message.contains("duplicate") {
+        "XEN2002"
+    } else if message.contains("division by zero") {
+        "XEN3001"
+    } else if message.contains("index") || message.contains("key") {
+        "XEN3002"
+    } else if message.starts_with("expected") || message.starts_with("unexpected") {
+        "XEN0001"
+    } else {
+        "XEN0000"
+    }
+}
+
+pub fn typo_suggestion(source: &str, message: &str) -> Option<(String, String)> {
+    let unknown = [
+        "unknown name `",
+        "unknown type `",
+        "unknown struct `",
+        "unknown enum `",
+        "unknown function `",
+    ]
+    .iter()
+    .find_map(|prefix| message.strip_prefix(prefix)?.strip_suffix('`'))?;
+    let mut candidates: Vec<String> = source
+        .split(|character: char| !(character.is_ascii_alphanumeric() || character == '_'))
+        .filter(|word| !word.is_empty())
+        .map(str::to_owned)
+        .chain(["string", "i32", "i64", "float", "bool", "bytes", "null"].map(str::to_owned))
+        .collect();
+    candidates.sort();
+    candidates.dedup();
+    let best = candidates
+        .into_iter()
+        .filter(|candidate| candidate != unknown)
+        .map(|candidate| (edit_distance(unknown, &candidate), candidate))
+        .min_by_key(|(distance, candidate)| (*distance, candidate.len()))?;
+    let threshold = (unknown.chars().count() / 3).max(1);
+    (best.0 <= threshold).then_some((unknown.to_owned(), best.1))
+}
+
+fn edit_distance(left: &str, right: &str) -> usize {
+    let mut row: Vec<usize> = (0..=right.chars().count()).collect();
+    for (i, a) in left.chars().enumerate() {
+        let mut diagonal = row[0];
+        row[0] = i + 1;
+        for (j, b) in right.chars().enumerate() {
+            let above = row[j + 1];
+            row[j + 1] = (row[j + 1] + 1)
+                .min(row[j] + 1)
+                .min(diagonal + usize::from(a != b));
+            diagonal = above;
+        }
+    }
+    *row.last().unwrap_or(&0)
+}
+
+pub fn diagnostic_help(message: &str) -> Option<(&'static str, Option<&'static str>)> {
     if message.starts_with("unknown name `") {
         Some((
             "this name is not declared in the current scope",
@@ -252,6 +326,25 @@ fn diagnostic_help(message: &str) -> Option<(&'static str, Option<&'static str>)
         ))
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{diagnostic_code, typo_suggestion};
+
+    #[test]
+    fn diagnostics_have_stable_reference_codes() {
+        assert_eq!(diagnostic_code("unknown name `sting`"), "XEN1001");
+        assert_eq!(diagnostic_code("return type mismatch in `main`"), "XEN2001");
+    }
+
+    #[test]
+    fn unknown_name_suggests_a_nearby_builtin_type() {
+        assert_eq!(
+            typo_suggestion("let value: sting = \"hello\"", "unknown name `sting`"),
+            Some(("sting".into(), "string".into()))
+        );
     }
 }
 impl std::error::Error for NativeError {}
