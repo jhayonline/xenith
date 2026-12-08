@@ -28,6 +28,7 @@ inside a Rust string; Rust's type checker cannot validate its struct offsets.
 
 ## Compiler-backed language server
 
-`src/bin/xenith-lsp.rs` must use `native::syntax` and `native::check`. Keep
-diagnostic spans byte-based internally and convert them to UTF-16 positions at
-the LSP boundary.
+`src/bin/xenith-analyzer.rs` must use the shared project loader, parser, and
+checker. Keep diagnostic spans byte-based internally and convert them to UTF-16
+positions at the LSP boundary. Add editor features through `native::analyzer`
+and keep source-range conversion covered for Unicode text.

@@ -5,7 +5,7 @@ edition = "2024"
 
 [dependencies]
 
-# Language server (xenith-lsp binary only)
+# Language server (xenith-analyzer binary only)
 tokio = { version = "1.52.2", features = ["full"] }
 tower-lsp = "0.20.0"
 cranelift-codegen = "0.116"

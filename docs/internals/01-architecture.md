@@ -23,9 +23,17 @@ types, expressions, and statements into `native::syntax::Program`. The checker
 resolves names, validates types and control flow, specializes generic uses, and
 produces a `TypedProgram`. Code generation consumes only checked programs.
 
-The language server uses the same parser and checker to publish diagnostics.
-Keeping that path shared means an error shown in the editor comes from the same
-frontend as `xenith check`.
+`xenith-analyzer` uses the same parser, project loader, and checker as the
+compiler. Its syntax-backed source index provides compiler diagnostics,
+completion, hover, signature help, semantic tokens, navigation, references,
+rename, code actions, document and workspace symbols. Workspace symbol search
+indexes `.xen` files under the project root and overlays open buffers. Local
+name resolution respects function and brace-delimited scopes. It applies
+incremental LSP text edits, checks diagnostics off the async executor, and
+discards stale document versions. Parsing and type checking still rerun against
+the updated project after edits. The analyzer is not yet backed by a persistent, project-wide semantic database;
+cross-file references and rename need stronger symbol identity before they can
+be considered safe.
 
 ## Native backend
 

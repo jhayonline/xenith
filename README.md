@@ -38,8 +38,11 @@ the [compiler notes](docs/internals/README.md) for implementation details.
 
 ## Tools
 
-`xenith-lsp` publishes syntax and type diagnostics using the compiler frontend.
-The repository also includes a Neovim setup guide at
+`xenith-analyzer` provides compiler diagnostics with Xenith error codes and
+suggestions, completion, hover, signature help, semantic tokens, navigation,
+code actions, document symbols, and workspace symbol search over LSP. The
+initial editor setup targets Neovim; the server uses the standard protocol and
+can be connected to other LSP clients later. See the
 [Editor setup](docs/tutorial/18-editor-setup.md).
 
 ## Current status

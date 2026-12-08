@@ -1,6 +1,6 @@
 # Xenith for Neovim
 
-Filetype detection, syntax highlighting, indenting, and the `xenith-lsp`
+Filetype detection, syntax highlighting, indenting, and the `xenith-analyzer`
 language server.
 
 ## Install
@@ -11,7 +11,7 @@ Build and install the binaries first — the plugin runs the server by name:
 cargo install --path /path/to/xenith
 ```
 
-That puts `xenith` and `xenith-lsp` in `~/.cargo/bin`.
+That puts `xenith` and `xenith-analyzer` in `~/.cargo/bin`.
 
 ### lazy.nvim
 
@@ -51,8 +51,8 @@ Copy or symlink the contents of this directory into `~/.config/nvim`, then call
 
 ```lua
 require("xenith").setup({
-  cmd = { "xenith-lsp" },   -- server command
-  root_markers = { ".git" },-- project root detection
+  cmd = { "xenith-analyzer" },   -- server command
+  root_markers = { "xenith.toml", ".git" }, -- project root detection
   enable = true,            -- false to skip the server entirely
   server = {                -- merged into vim.lsp.config
     capabilities = require("cmp_nvim_lsp").default_capabilities(),
@@ -65,7 +65,13 @@ registers the language server.
 
 ## What the server does
 
-`xenith-lsp` publishes syntax and type diagnostics as you edit. It uses the
-compiler's parser and checker, so those diagnostics follow the same rules as
-`xenith check`. Completion, hover, navigation, and rename are not implemented
-yet.
+`xenith-analyzer` provides compiler-backed diagnostics with Xenith error codes,
+help text and typo quick fixes; completion, hover, signature help, semantic
+tokens, go to definition, references, rename, code actions, document symbols,
+and workspace symbol search. Workspace symbols index `.xen` files under the
+project root, with open buffers taking precedence over disk contents.
+
+Completions understand explicitly annotated struct receivers. Symbol resolution
+respects function and brace-delimited local scopes. Cross-file references and
+rename are still limited; use these operations on symbols in the current file
+until project-wide semantic identity is implemented.

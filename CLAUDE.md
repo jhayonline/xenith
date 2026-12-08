@@ -12,8 +12,8 @@ data-oriented programs. The native compiler is the only execution path.
 | `src/native/codegen.rs` | Cranelift object generation and host linking |
 | `src/native/runtime.rs` | Generated C runtime and host primitives |
 | `src/native/project.rs` | Projects, module loading, standard module wrappers |
-| `src/native/orm.rs` | SQLite schemas, migrations, and queries |
-| `src/bin/xenith-lsp.rs` | Compiler-backed syntax and type diagnostics |
+| `src/native/analyzer.rs` | Syntax-backed indexes for LSP editor features |
+| `src/bin/xenith-analyzer.rs` | LSP server for compiler diagnostics and editor features |
 | `tests/native_*.rs` | Compiled program and runtime integration coverage |
 
 ## Development
