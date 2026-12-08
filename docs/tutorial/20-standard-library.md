@@ -3,7 +3,8 @@
 Import only the names a program uses:
 
 ```xenith
-grab { Value, parse, get, at, kind, as_string, as_i64, stringify } from "std::json"
+grab { Outcome } from "std::outcome"
+grab { Value, JsonError, parse, get, at, kind, as_string, as_i64, stringify } from "std::json"
 grab { connect, read, write, close } from "std::net"
 grab { unix_millis, monotonic_millis, sleep_millis } from "std::time"
 grab { integer, byte_array } from "std::random"
@@ -19,30 +20,44 @@ are implemented in the generated native runtime.
 
 ## Error handling conventions
 
-Fallible standard-library calls return their successful value directly and
-raise a catchable Xenith `Error` on failure. Side-effect calls return `null` on
-success. Use `try/catch` when a program can recover from an I/O, parsing,
-database, network, or process-launch failure. Tuples remain for ordinary
-results with multiple parts, such as `(value, found)` for an optional
-environment variable or `(status, stdout, stderr)` for a completed subprocess.
-Those fields are data, not error indicators.
+`std::json.parse`, `get`, `at`, `set`, `remove`, `append`, `set_at`,
+`remove_at`, `length`, `keys`, `kind`, `is_null`, `stringify`, `format`,
+`object`, `float_value`, scalar decoders, and `validate` return an `Outcome`.
+Match `Pass(value)` for success and `Fail(error)` for invalid JSON, missing
+keys, invalid array access, or invalid conversions; `JsonError` provides a
+stable code, message, and help text. Other standard-library calls are still
+being migrated to `Outcome`; their current error behavior is documented with
+each module.
+Tuples remain appropriate for ordinary multi-part data such as `(value, found)`
+or `(status, stdout, stderr)`.
+
+```xenith
+let parsed = parse(input)
+match parsed {
+    Outcome<Value, JsonError>::Pass(value) => echo("JSON is valid")
+    Outcome<Value, JsonError>::Fail(error) => echo("{error.code}: {error.message} — {error.help}")
+}
+```
 
 ## Data and storage
 
 - **`std::json`** validates JSON, pretty-prints arbitrary JSON with `format`,
   returns a quoted JSON string from `escape`, decodes objects, and converts
-  string, integer, floating-point, and boolean scalar values. `parse` returns
-  an immutable `Value` view over a JSON value;
-  `get` and `at` traverse object fields and array elements recursively. Create
-  objects and arrays with `create_object` and `create_array`; update them with
-  `set`, object `remove`, `append`, `set_at`, and array `remove_at`. `length` counts object fields or
-  array elements, and `keys` returns an array `Value` that can be traversed
+  string, integer, floating-point, and boolean scalar values. `parse`, `get`,
+  `at`, `set`, `remove`, `append`, `set_at`, `remove_at`, `length`, `keys`,
+  `kind`, `is_null`, `stringify`, `format`, `object`, `float_value`, scalar decoders, and `validate` return
+  `Outcome` values; on success, `Value` is an immutable view. `get` and `at`
+  traverse object fields and array elements recursively. Create objects and
+  arrays with `create_object` and `create_array`; update them with `set`, object
+  `remove`, `append`, `set_at`, and array `remove_at`. `length` counts object
+  fields or array elements, and `keys` returns an array `Value` that can be traversed
   with `at`. Create scalar values with `string_value`, `integer`,
   `float_value`, `boolean_value`, and `null_value`. Use `kind`, `is_null`,
   `as_string`, `as_i64`, `as_float`, and `as_boolean` to inspect and read
-  values. `stringify` produces formatted JSON. Access, mutation, conversion,
-  validation, and formatting failures raise catchable errors. These operations
-  return new immutable values, leaving the original intact.
+  values. `stringify` and `format` produce formatted JSON, and `object` decodes
+  a JSON object into a string map. Successful mutations return new immutable
+  values, leaving the original intact. `_or_panic` names are temporary
+  compatibility wrappers for existing programs.
   Parsing and traversal validate nested containers iteratively, without a fixed
   nesting-depth limit. `Value` remains an immutable source-text view, so each
   traversal scans the source text; this keeps the representation simple and
@@ -61,12 +76,15 @@ Those fields are data, not error indicators.
 
 ## Operating system and network
 
-- **`std::fs`** reads, writes, and manages files and directories. Reads return
-  contents directly; writes and directory changes return `null` on success.
-  File and directory failures raise catchable errors.
+- **`std::fs`** reads, writes, and manages files and directories. Fallible
+  operations return `Outcome<T, FsError>`; `exists`, `is_file`, and `is_dir`
+  remain boolean checks. `FsError` carries a diagnostic code, message, and help
+  text. Match `Outcome::Pass(value)` or `Outcome::Fail(error)` to handle a
+  result explicitly.
 - **`std::env`** reads process arguments and environment variables. `get`
   returns `(value, found)` because an unset variable is a normal lookup result;
-  `cwd` returns a string and raises if it cannot read the working directory.
+  `cwd` returns `Outcome<string, EnvError>` when the working directory cannot
+  be read.
 - **`std::cli`** parses `std::env.args()` into positional arguments, valued
   options, and flags. It accepts `--key=value`, `--key value`, short options,
   grouped short flags, and `--` to end option parsing. `parse` returns the
@@ -74,12 +92,11 @@ Those fields are data, not error indicators.
   Repeated options use the last value; short option names are one-character
   keys such as `"n"`. Use `--key=value` when a value begins with `-`.
 - **`std::io`** reads all standard input and writes to standard output or
-  standard error. Read and write failures raise catchable errors; writes return
-  `null` on success.
+  standard error. Fallible operations return `Outcome<T, IoError>`.
 - **`std::process`** runs a program directly with an argument list (without a
   shell), captures stdout and stderr, and reports its exit status. `run` returns
-  `(status, stdout, stderr)`; launch or capture failures raise. A nonzero child
-  exit status is a normal result and does not raise.
+  `Outcome<ProcessOutput, ProcessError>`; a nonzero child exit status is a
+  normal result in `ProcessOutput.status`.
 - **`std::net`** provides raw TCP listeners and connections, byte reads and
   writes, timeouts, and local and peer addresses. Fallible operations raise
   catchable errors; successful writes and timeout changes return `null`. It

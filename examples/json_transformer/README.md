@@ -4,7 +4,8 @@ A small Xenith command line program that reads a JSON object, escapes its
 `name` field, adds `2` to its integer `score` field, and pretty-prints the
 result to the terminal and a new file.
 It exercises process arguments, file I/O, JSON decoding, escaping and pretty
-formatting, collections, and catchable runtime errors.
+formatting, collections, and explicit `Outcome` handling for JSON and file
+errors.
 The program uses `std::json.Value` to parse the object, access its fields,
 convert scalar values, and serialize the result.
 

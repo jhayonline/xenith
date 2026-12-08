@@ -87,12 +87,22 @@ function main() -> i32 {
 fn standard_io_reads_stdin_and_writes_stdout_and_stderr() {
     let dir = tempfile::tempdir().unwrap();
     let source = r#"
-grab { read_stdin, write_stdout_line, write_stderr_line } from "std::io"
+grab { Outcome } from "std::outcome"
+grab { IoError, read_stdin, write_stdout_line, write_stderr_line } from "std::io"
+function take_text(result: Outcome<string, IoError>) -> string {
+    return match result { Outcome<string, IoError>::Pass(value) => value Outcome<string, IoError>::Fail(error) => "" }
+}
+function take_done(result: Outcome<null, IoError>) -> null {
+    return match result { Outcome<null, IoError>::Pass(value) => value Outcome<null, IoError>::Fail(error) => null }
+}
 function main() -> i32 {
-    let input = read_stdin()
+    let input_result = read_stdin()
+    let input = take_text(input_result)
     if (input != "payload") { return 1 }
-    write_stdout_line("out")
-    write_stderr_line("err")
+    let stdout_result = write_stdout_line("out")
+    let stderr_result = write_stderr_line("err")
+    take_done(stdout_result)
+    take_done(stderr_result)
     return 0
 }
 "#;
@@ -115,30 +125,47 @@ fn subprocess_capture_drains_both_streams_and_preserves_arguments() {
     let dir = tempfile::tempdir().unwrap();
     let child_source = r#"
 grab { args } from "std::env"
-grab { write_stdout_line, write_stderr } from "std::io"
+grab { Outcome } from "std::outcome"
+grab { IoError, write_stdout_line, write_stderr } from "std::io"
+function ignore_io(result: Outcome<null, IoError>) -> null {
+    return match result { Outcome<null, IoError>::Pass(value) => value Outcome<null, IoError>::Fail(error) => null }
+}
 function main() -> i32 {
     let arguments = args()
     let mut i: i32 = 0
     while (i < 12000) {
-        write_stderr("123456789\n")
+        ignore_io(write_stderr("123456789\n"))
         i = i + 1
     }
-    write_stdout_line(arguments[1])
+    ignore_io(write_stdout_line(arguments[1]))
     return 7
 }
 "#;
     let child = compile(child_source, dir.path(), "child");
     let parent_source = format!(
         r#"
-grab {{ run }} from "std::process"
+grab {{ Outcome }} from "std::outcome"
+grab {{ ProcessError, ProcessOutput, run }} from "std::process"
+function take_process(result: Outcome<ProcessOutput, ProcessError>) -> ProcessOutput {{
+    return match result {{
+        Outcome<ProcessOutput, ProcessError>::Pass(value) => value
+        Outcome<ProcessOutput, ProcessError>::Fail(error) => ProcessOutput {{ status: -1, stdout: "", stderr: "" }}
+    }}
+}}
 function main() -> i32 {{
     let no_args: list<string> = []
     let arguments: list<string> = ["one argument; still one"]
-    let child = run("{}", arguments)
-    if (child[0] != 7) {{ return 2 }}
-    if (child[1] != "one argument; still one\n") {{ return 3 }}
-    if (len(child[2]) != 120000) {{ return 4 }}
-    try {{ run("/definitely/not/a/xenith-command", no_args) return 5 }} catch (error) {{ }}
+    let child_result = run("{}", arguments)
+    let child = take_process(child_result)
+    if (child.status != 7) {{ return 2 }}
+    if (child.stdout != "one argument; still one\n") {{ return 3 }}
+    if (len(child.stderr) != 120000) {{ return 4 }}
+    let failed_result = run("/definitely/not/a/xenith-command", no_args)
+    let launch_failed: bool = match failed_result {{
+        Outcome<ProcessOutput, ProcessError>::Pass(value) => false
+        Outcome<ProcessOutput, ProcessError>::Fail(error) => error.code == "XEN-PROCESS" && len(error.help) > 0
+    }}
+    if (!launch_failed) {{ return 5 }}
     return 0
 }}
 "#,

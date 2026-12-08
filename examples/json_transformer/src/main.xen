@@ -1,6 +1,42 @@
 grab { args } from "std::env"
-grab { read, write } from "std::fs"
-grab { Value, parse as parse_json, get as get_field, kind as kind_of, as_string, as_i64, escape as escape_json, stringify as stringify_json } from "std::json"
+grab { Outcome } from "std::outcome"
+grab { FsError, read, write } from "std::fs"
+grab { Value, JsonError, parse, get, kind, as_string, as_i64, escape as escape_json, stringify } from "std::json"
+
+function take_file_text(result: Outcome<string, FsError>) -> tuple<string, string> {
+    return match result {
+        Outcome<string, FsError>::Pass(value) => (value, "")
+        Outcome<string, FsError>::Fail(error) => ("", error.message)
+    }
+}
+
+function file_write_error(result: Outcome<null, FsError>) -> string {
+    return match result {
+        Outcome<null, FsError>::Pass(value) => ""
+        Outcome<null, FsError>::Fail(error) => error.message
+    }
+}
+
+function take_value(result: Outcome<Value, JsonError>) -> tuple<Value, string> {
+    return match result {
+        Outcome<Value, JsonError>::Pass(value) => (value, "")
+        Outcome<Value, JsonError>::Fail(error) => (Value { raw: "null" }, error.message)
+    }
+}
+
+function take_text(result: Outcome<string, JsonError>) -> tuple<string, string> {
+    return match result {
+        Outcome<string, JsonError>::Pass(value) => (value, "")
+        Outcome<string, JsonError>::Fail(error) => ("", error.message)
+    }
+}
+
+function take_i64(result: Outcome<i64, JsonError>) -> tuple<i64, string> {
+    return match result {
+        Outcome<i64, JsonError>::Pass(value) => (value, "")
+        Outcome<i64, JsonError>::Fail(error) => (0i64, error.message)
+    }
+}
 
 function main() -> i32 {
     let arguments = args()
@@ -9,32 +45,71 @@ function main() -> i32 {
         return 2
     }
 
-    try {
-        let input = read(arguments[1])
+        let input_result = take_file_text(read(arguments[1]))
+        if (len(input_result[1]) > 0) {
+            echo(input_result[1])
+            return 1
+        }
+        let input = input_result[0]
 
-        let decoded = parse_json(input)
+        let decoded_result = take_value(parse(input))
+        if (len(decoded_result[1]) > 0) {
+            echo(decoded_result[1])
+            return 1
+        }
+        let decoded = decoded_result[0]
 
-        let root_kind = kind_of(decoded)
-        if (root_kind != "object") {
-            panic("input must be a JSON object")
+        let kind_result = take_text(kind(decoded))
+        if (len(kind_result[1]) > 0) {
+            echo(kind_result[1])
+            return 1
+        }
+        if (kind_result[0] != "object") {
+            echo("input must be a JSON object")
+            return 1
         }
 
-        let name_value = get_field(decoded, "name")
-        let name = as_string(name_value)
+        let name_value_result = take_value(get(decoded, "name"))
+        if (len(name_value_result[1]) > 0) {
+            echo(name_value_result[1])
+            return 1
+        }
+        let name_result = take_text(as_string(name_value_result[0]))
+        if (len(name_result[1]) > 0) {
+            echo(name_result[1])
+            return 1
+        }
 
-        let score_value = get_field(decoded, "score")
-        let score = as_i64(score_value)
+        let score_value_result = take_value(get(decoded, "score"))
+        if (len(score_value_result[1]) > 0) {
+            echo(score_value_result[1])
+            return 1
+        }
+        let score_result = take_i64(as_i64(score_value_result[0]))
+        if (len(score_result[1]) > 0) {
+            echo(score_result[1])
+            return 1
+        }
 
-        let escaped_name = escape_json(name)
-        let updated_score = score + 2i64
+        let escaped_name = escape_json(name_result[0])
+        let updated_score = score_result[0] + 2i64
         let output = "{{\"name\":{escaped_name},\"score\":{updated_score}}}"
-        let output_value = parse_json(output)
-        let pretty_json = stringify_json(output_value)
-        write(arguments[2], "{pretty_json}\n")
+        let output_value_result = take_value(parse(output))
+        if (len(output_value_result[1]) > 0) {
+            echo(output_value_result[1])
+            return 1
+        }
+        let pretty_result = take_text(stringify(output_value_result[0]))
+        if (len(pretty_result[1]) > 0) {
+            echo(pretty_result[1])
+            return 1
+        }
+        let pretty_json = pretty_result[0]
+        let write_error = file_write_error(write(arguments[2], "{pretty_json}\n"))
+        if (len(write_error) > 0) {
+            echo(write_error)
+            return 1
+        }
         echo(pretty_json)
         return 0
-    } catch (error) {
-        echo(error.message)
-        return 1
-    }
 }
