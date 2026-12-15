@@ -61,12 +61,37 @@ pub fn check_incremental_with_files(
     check_with_stats(program, previous).map(|(typed, _)| typed)
 }
 
+/// `Option<T>` is built in: `Some(value)` or `None`, for a value that may be
+/// absent. A program that declares its own `Option` keeps it.
+const OPTION_SOURCE: &str = "enum Option<T> { Some(T), None }";
+
+fn declares_type(program: &Program, name: &str) -> bool {
+    program.structs.iter().any(|structure| structure.name == name)
+        || program.enums.iter().any(|enumeration| enumeration.name == name)
+}
+
+fn with_option_enum(program: &Program) -> Program {
+    let mut program = program.clone();
+    let prelude = parse(std::path::Path::new("std::option"), OPTION_SOURCE)
+        .expect("the Option declaration parses");
+    program.enums.extend(prelude.enums);
+    program
+}
+
 fn check_with_stats(
     program: &Program,
     previous: Option<&TypedProgram>,
 ) -> Result<(TypedProgram, usize), Vec<LocatedDiagnostic>> {
     let mut errors = vec![];
     WIDENED_LITERALS.with(|widened| widened.borrow_mut().clear());
+    CONTEXTUAL_VARIANTS.with(|variants| variants.borrow_mut().clear());
+    let with_option;
+    let program = if declares_type(program, "Option") {
+        program
+    } else {
+        with_option = with_option_enum(program);
+        &with_option
+    };
     let mut program = match monomorphize(program) {
         Ok(program) => program,
         Err(errors) => {
@@ -140,6 +165,13 @@ fn check_with_stats(
             (structure.name.clone(), fields)
         })
         .collect();
+    let variant_names: HashSet<String> = layouts
+        .values()
+        .filter_map(|layout| layout.variants.as_ref())
+        .flatten()
+        .map(|(name, _)| name.clone())
+        .filter(|name| !signatures.contains_key(name))
+        .collect();
     let mut defaults: HashMap<String, Vec<(String, Expr)>> = HashMap::new();
     for structure in program.structs.iter().filter(|structure| structure.type_params.is_empty()) {
         for field in &structure.fields {
@@ -154,7 +186,7 @@ fn check_with_stats(
                     "default for field `{}` of `{}` builds a `{}` from its own defaults, which would never end",
                     field.name, structure.name, structure.name
                 ))
-            } else if !constant_default(&default) {
+            } else if !constant_default(&default, &variant_names) {
                 Some(format!(
                     "default for field `{}` of `{}` must be a constant: a literal, an enum variant, or a list, map or struct of constants",
                     field.name, structure.name
@@ -216,6 +248,7 @@ fn check_with_stats(
     // literals are not in WIDENED_LITERALS. Only xenith-analyzer passes a
     // previous result, and it never generates code from it.
     let widened = WIDENED_LITERALS.with(|widened| std::mem::take(&mut *widened.borrow_mut()));
+    let variants = CONTEXTUAL_VARIANTS.with(|variants| std::mem::take(&mut *variants.borrow_mut()));
     if errors.is_empty() {
         for function in &mut program.functions {
             visit_exprs_mut(&mut function.body, &mut |expression| {
@@ -224,6 +257,22 @@ fn check_with_stats(
                     && widened.contains(&address)
                 {
                     *ty = Type::I64;
+                }
+                if let Some(enum_name) = variants.get(&address) {
+                    let rewritten = match expression {
+                        Expr::Call { name, arguments, .. } => Expr::EnumVariant {
+                            enum_name: enum_name.clone(),
+                            variant: std::mem::take(name),
+                            arguments: std::mem::take(arguments),
+                        },
+                        Expr::Name(name) => Expr::EnumVariant {
+                            enum_name: enum_name.clone(),
+                            variant: std::mem::take(name),
+                            arguments: Vec::new(),
+                        },
+                        _ => return,
+                    };
+                    *expression = rewritten;
                 }
             });
         }
@@ -3909,7 +3958,77 @@ fn expect_type(
         widen_literals(expression);
         return Some(Type::I64);
     }
+    if let Some(ty) = contextual_variant(expression, expected, names, signatures, layouts, errors) {
+        return Some(ty);
+    }
     expr(expression, names, signatures, layouts, errors)
+}
+
+thread_local! {
+    /// Bare variants such as `Some(x)` and `None` the checker resolved against
+    /// an expected enum type, by node address, with that enum's name.
+    /// check_with_stats rewrites them into enum variants once checking
+    /// succeeds.
+    static CONTEXTUAL_VARIANTS: std::cell::RefCell<HashMap<usize, String>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+/// Where an enum is expected, `Variant(arguments)` and `Variant` name one of
+/// its variants without the enum's name: `title: Option<string> = None`,
+/// `Some("Finder")`. A function or binding of that name takes precedence.
+fn contextual_variant(
+    expression: &Expr,
+    expected: Option<&Type>,
+    names: &HashMap<String, (Type, bool)>,
+    signatures: &HashMap<String, FunctionSignature>,
+    layouts: &HashMap<String, StructLayout>,
+    errors: &mut Vec<Diagnostic>,
+) -> Option<Type> {
+    let Some(Type::Named(enum_name)) = expected else {
+        return None;
+    };
+    let variants = layouts.get(enum_name)?.variants.as_ref()?;
+    let node = unlocated(expression);
+    let (variant, arguments) = match node {
+        Expr::Call { name, arguments, .. } => (name, arguments.as_slice()),
+        Expr::Name(name) => (name, &[][..]),
+        _ => return None,
+    };
+    if names.contains_key(variant) || signatures.contains_key(variant) {
+        return None;
+    }
+    let (_, payload) = variants.iter().find(|(name, _)| name == variant)?;
+    if payload.len() != arguments.len() {
+        errors.push(Diagnostic {
+            message: format!(
+                "variant `{variant}` of `{}` takes {} {}",
+                super::analyzer::display_type(&Type::Named(enum_name.clone())),
+                payload.len(),
+                if payload.len() == 1 { "value" } else { "values" }
+            ),
+            span: expression_span(expression),
+        });
+        return Some(Type::Named(enum_name.clone()));
+    }
+    for (argument, expected) in arguments.iter().zip(payload) {
+        let actual = expect_type(argument, Some(expected), names, signatures, layouts, errors);
+        if actual.as_ref() != Some(expected) {
+            errors.push(Diagnostic {
+                message: format!(
+                    "`{variant}` expects `{}`, found `{}`",
+                    super::analyzer::display_type(expected),
+                    display_optional_type(actual.as_ref()),
+                ),
+                span: expression_span(argument),
+            });
+        }
+    }
+    CONTEXTUAL_VARIANTS.with(|variants| {
+        variants
+            .borrow_mut()
+            .insert(node as *const Expr as usize, enum_name.clone())
+    });
+    Some(Type::Named(enum_name.clone()))
 }
 
 /// Type the two operands of an arithmetic or comparison operator, letting a
@@ -4073,18 +4192,23 @@ fn fill_struct_defaults(
 
 /// A field default must be a constant: it is evaluated wherever the struct
 /// is built, so it cannot depend on names in scope there.
-fn constant_default(expression: &Expr) -> bool {
+/// `variants` holds the enum variant names no function shares, which a
+/// default may use bare, as in `None` or `Some(1)`.
+fn constant_default(expression: &Expr, variants: &HashSet<String>) -> bool {
+    let constant = |expression: &Expr| constant_default(expression, variants);
     match unlocated(expression) {
         Expr::Int(..) | Expr::Float(_) | Expr::Bool(_) | Expr::String(_) | Expr::Null => true,
-        Expr::Neg(inner) => constant_default(inner),
-        Expr::Binary(left, _, right, _) => constant_default(left) && constant_default(right),
-        Expr::EnumVariant { arguments, .. } | Expr::List(arguments, _) | Expr::Tuple(arguments) => {
-            arguments.iter().all(constant_default)
+        Expr::Name(name) => variants.contains(name),
+        Expr::Call { name, arguments, .. } => {
+            variants.contains(name) && arguments.iter().all(constant)
         }
-        Expr::Map(pairs, _) => pairs
-            .iter()
-            .all(|(key, value)| constant_default(key) && constant_default(value)),
-        Expr::StructLiteral { fields, .. } => fields.iter().all(|(_, value)| constant_default(value)),
+        Expr::Neg(inner) => constant(inner),
+        Expr::Binary(left, _, right, _) => constant(left) && constant(right),
+        Expr::EnumVariant { arguments, .. } | Expr::List(arguments, _) | Expr::Tuple(arguments) => {
+            arguments.iter().all(constant)
+        }
+        Expr::Map(pairs, _) => pairs.iter().all(|(key, value)| constant(key) && constant(value)),
+        Expr::StructLiteral { fields, .. } => fields.iter().all(|(_, value)| constant(value)),
         _ => false,
     }
 }
@@ -4119,12 +4243,23 @@ fn typed_literal(
             widen_literals(value);
             Some(Type::I64)
         }
-        (Some(Type::List(element)), Expr::List(elements, _))
-            if **element == Type::I64
-                && !elements.is_empty()
-                && elements.iter().all(flexible_integer) =>
-        {
-            elements.iter().for_each(widen_literals);
+        // Each element of an annotated list literal is typed against the
+        // element type, so `[1, 2]` can be a list<i64> and `[Some(1), None]`
+        // a list<Option<i64>>.
+        (Some(Type::List(element)), Expr::List(elements, _)) if !elements.is_empty() => {
+            for item in elements {
+                let actual = expect_type(item, Some(element), names, signatures, layouts, errors);
+                if actual.is_some() && actual.as_ref() != Some(&**element) {
+                    errors.push(Diagnostic {
+                        message: format!(
+                            "list element has type `{}`, but the list holds `{}`",
+                            display_optional_type(actual.as_ref()),
+                            super::analyzer::display_type(element),
+                        ),
+                        span: expression_span(item),
+                    });
+                }
+            }
             Some(Type::List(element.clone()))
         }
         (Some(Type::List(element)), Expr::List(elements, _)) if elements.is_empty() => {
@@ -4133,7 +4268,7 @@ fn typed_literal(
         (Some(Type::Map(key, value)), Expr::Map(pairs, _)) if pairs.is_empty() => {
             Some(Type::Map(key.clone(), value.clone()))
         }
-        _ => expr(value, names, signatures, layouts, errors),
+        _ => expect_type(value, annotation.as_ref(), names, signatures, layouts, errors),
     }
 }
 
