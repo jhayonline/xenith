@@ -1627,19 +1627,34 @@ fn concrete_combinations(values: &[(String, Type)], count: usize) -> Vec<(Vec<St
 }
 
 fn abi_lanes(ty: &Type, layouts: &HashMap<String, StructLayout>) -> usize {
+    abi_lanes_within(ty, layouts, &mut Vec::new())
+}
+
+/// `visiting` holds the named types being sized, so a recursive struct, which
+/// validate_layout reports, ends the count instead of recursing forever.
+fn abi_lanes_within(ty: &Type, layouts: &HashMap<String, StructLayout>, visiting: &mut Vec<String>) -> usize {
     match ty {
         Type::String | Type::Function(_, _) => 2,
-        Type::Tuple(items) => items.iter().map(|item| abi_lanes(item, layouts)).sum(),
-        Type::Named(name) => layouts
-            .get(name)
-            .map(|layout| {
-                layout
-                    .fields
-                    .iter()
-                    .map(|(_, field)| abi_lanes(field, layouts))
-                    .sum()
-            })
-            .unwrap_or(1),
+        Type::Tuple(items) => items
+            .iter()
+            .map(|item| abi_lanes_within(item, layouts, visiting))
+            .sum(),
+        Type::Named(name) => {
+            if visiting.contains(name) {
+                return 1;
+            }
+            let Some(layout) = layouts.get(name) else {
+                return 1;
+            };
+            visiting.push(name.clone());
+            let lanes = layout
+                .fields
+                .iter()
+                .map(|(_, field)| abi_lanes_within(field, layouts, visiting))
+                .sum();
+            visiting.pop();
+            lanes
+        }
         _ => 1,
     }
 }
