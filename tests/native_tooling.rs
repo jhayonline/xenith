@@ -170,3 +170,27 @@ fn a_project_for_a_newer_edition_is_refused_clearly() {
     fs::write(root.join("xenith.toml"), "[package]\nname = \"app\"\nedition = \"2024\"\n").unwrap();
     assert!(xenith(&root, &["check"]).status.success());
 }
+
+#[test]
+fn doctor_proves_the_toolchain_by_building_a_program() {
+    let directory = tempfile::tempdir().unwrap();
+    let output = xenith(directory.path(), &["doctor"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{stdout}");
+    assert!(stdout.contains("ok   cc"), "{stdout}");
+    assert!(stdout.contains("ok   build  compiled, linked and ran a test program"), "{stdout}");
+}
+
+#[test]
+fn doctor_says_how_to_install_a_missing_c_compiler() {
+    let directory = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_xenith"))
+        .arg("doctor")
+        .current_dir(directory.path())
+        .env("PATH", directory.path())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("FAIL cc") && stdout.contains("no C compiler found"), "{stdout}");
+}
