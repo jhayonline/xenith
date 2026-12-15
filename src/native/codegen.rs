@@ -3140,19 +3140,27 @@ fn lower_inner(
                 .into_iter()
                 .map(|(ty, offset)| b.ins().load(ty, MemFlags::new(), pointer, offset))
                 .collect();
+            // The collection is a temporary, released below, and it owns the
+            // strings and references in its elements. The element taken out
+            // keeps them: the collection's slot gets fresh copies of its
+            // strings to free, and managed values gain a reference.
             if base_is_owned {
-                if let Some(lane) = managed_lane(&element_type) {
+                if managed_descriptor_supported(&element_type, l) {
+                    let (offsets, kinds, count) = managed_lane_metadata(b, &element_type, l);
+                    let width = b
+                        .ins()
+                        .iconst(types::I64, return_layout(&element_type, l).0 as i64);
+                    let count = b.ins().iconst(types::I64, count);
                     let _ = runtime_call(
                         b,
                         m,
-                        "xenith_retain",
-                        vec![AbiParam::new(m.target_config().pointer_type())],
+                        "xenith_copy_managed_strings",
+                        vec![AbiParam::new(types::I64); 5],
                         vec![],
-                        &[values[lane]],
+                        &[pointer, width, count, offsets, kinds],
                     );
                 }
-            }
-            if base_is_owned {
+                adjust_managed_value(b, &values, &element_type, true, m, l);
                 release_owned_temporary_with_layouts(b, base, &raw, &base_type, m, l);
             }
             (values, element_type)
