@@ -158,11 +158,24 @@ the syntax below shows the intent and does not have to be the final form.
    `"{gap}"` with `gap: i32`. Please support field access, calls and
    arithmetic, for `i32`, `i64`, `float` and `bool` values too.
 
+   **Implemented** (`5f789da`). `{...}` takes any expression: fields, calls,
+   indexing, arithmetic, `!`. Its value may be `string`, `i32`, `i64`,
+   `float` or `bool`; floats print as the shortest exact text (`0.25`, `3.0`).
+   `{{` and `}}` write literal braces. One limit: a string literal cannot
+   appear inside the braces (`"{join(names, ", ")}"`), because it would end
+   the outer string; put it in a variable first.
+
 5. **Integer literals that take their type from context.**
    `for (let mut i: i64 = 1; i < 10; i = i + 1)` fails ("arithmetic operands
    require integers") until every literal is written as `1i64`. A literal
    compared with, added to or assigned to an `i64` should become an `i64`. The
    rule that variables of different integer types never mix silently can stay.
+
+   **Implemented** (`b78231d`). An unsuffixed literal is an `i64` beside an
+   `i64` operand, in an `i64` annotation, assignment, return, argument, enum
+   payload, struct field, `list<i64>` literal, `range` bound or match arm, and
+   an `i32` otherwise. A literal too big for `i32` is an `i64`. Typed values
+   of different integer types still never mix.
 
 6. **Struct fields with defaults, and partial construction.** A config has
    dozens of settings and a user sets three of them. OsXLand needs something
@@ -176,6 +189,15 @@ the syntax below shows the intent and does not have to be the final form.
 
    An update syntax such as `General { gaps_in: 4, ..general() }` would also
    do, if defaults don't fit the language.
+
+   **Implemented** (`b77679a`, `dc56af8`), as field defaults:
+   `struct General { gaps_in: i32 = 8 }`, then `General { gaps_in: 4 }`, or
+   `General {}` for all defaults. A default must be a constant: a literal, an
+   enum variant such as `Dir::Left`, or a list, map or struct of constants, so
+   `general: General = General {}` and `apps: list<string> = []` both work.
+   Fields without a default stay required. `Name {}` is only a struct when
+   `Name` is capitalised. Defaults inside the `osxland` library also work
+   through `grab * as osx from "osxland"`.
 
 7. **A stable release to pin.** A `xenith --version` flag, and a version
    OsXLand can require (minimum and edition). Once a config written against
@@ -241,6 +263,11 @@ the syntax below shows the intent and does not have to be the final form.
     payloads appear in the history, so this may already work; a test with this
     exact shape would help.
 
+    **Works, now tested** (`6445e43`): a `list<Action>` of
+    `Action::Workspace(3)` and `Action::MoveFocus(Dir::Left)`, matched with a
+    nested match on the payload. Arms are written `Action::Workspace(n) => …`,
+    one per line, without commas.
+
 ### P2: nice to have
 
 14. **Reading the environment at config time** (`std::env` exists already).
@@ -285,6 +312,12 @@ function main() -> i32 {
 Note: this example also uses named arguments (`rule(app: …, float: true)`).
 That is optional; a struct argument with defaults does the same job.
 
+Status of this example after items 1–10 and 13: everything in it compiles
+except two things. Tuple elements are read with `pair[0]`, not `pair.0`, and
+there are no named arguments, so `rule` should take a struct with defaults:
+`rule(Rule { app: "com.apple.finder", float: true })`. Rebuild after an edit
+was 0.10 s for a config of this size.
+
 ## Working together
 
 - Each session works only in its own repo. Coordinate through this file and
@@ -304,16 +337,16 @@ That is optional; a struct argument with defaults does the same job.
 | 1 | Library module import (+ analyzer) | done, `649a905` |
 | 2 | Diagnostics as JSON, stable exit codes | done, `614951f` |
 | 3 | Clean stdout, executable path | done, `614951f` |
-| 4 | Expression interpolation | open |
-| 5 | Literal types from context | open |
-| 6 | Struct field defaults or update syntax | open |
+| 4 | Expression interpolation | done, `5f789da` |
+| 5 | Literal types from context | done, `b78231d` |
+| 6 | Struct field defaults or update syntax | done (defaults), `b77679a` |
 | 7 | `--version`, compatibility promise | done, `6832e8d` |
 | 8 | Homebrew install, clear `cc` error | done, `v0.1.0` |
 | 9 | String `+`, `join` | done, `6f2d780` |
 | 10 | `range` loops | done, `7919b78` |
 | 11 | JSON encoding or builders that can't fail | open |
 | 12 | Optional values | open |
-| 13 | Enum payloads in lists and matches (test) | open |
+| 13 | Enum payloads in lists and matches (test) | works, tested in `6445e43` |
 | 14 | Environment at config time | works today |
 | 15 | Configs split across files | works today |
 | 16 | Runtime errors with location, as JSON | open |
