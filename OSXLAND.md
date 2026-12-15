@@ -9,8 +9,8 @@ this before working on anything this file lists, and keep it up to date.
 **Everything this file asks for is implemented and released in Xenith 0.2.0.**
 All 16 items are done or work as they are; see the checklist at the end and
 the notes under each item. On top of that, the owner chose the style configs
-are written in (item 17, below): it is on Xenith's `main` and ships in the next
-release. Install with `brew install jhayonline/xenith/xenith`,
+are written in (item 17): it is on Xenith's `main` and ships in the next
+release. See "New since 0.2.0: how configs are written" below. Install with `brew install jhayonline/xenith/xenith`,
 then run `xenith doctor` to check the toolchain. Require `xenith >= 0.2.0`, and
 write `edition = "2027"` in the config's `xenith.toml`.
 
@@ -70,6 +70,85 @@ write `edition = "2027"` in the config's `xenith.toml`.
 One limit to design around: a string literal cannot appear inside `{…}` in an
 interpolated string, so `"{join(names, ", ")}"` does not compile. Put the
 separator in a variable first.
+
+### New since 0.2.0: how configs are written
+
+The owner chose this config style (item 17). It is on Xenith's `main`
+(`25df186`) and is not in 0.2.0, so it ships in the next release. Until then,
+install from `main`:
+
+```sh
+cargo install --locked --git https://github.com/jhayonline/xenith
+```
+
+That build still reports `xenith 0.2.0`, so don't detect the feature by
+version: require the next release once it is out.
+
+**The syntax.** The whole config is one `Config` value handed to `emit`:
+
+```xenith
+grab { Config, Bind, Direction, emit } from "osxland"
+
+function main() -> i32 {
+    return emit(Config {
+        general:    { gaps_in: 6, gaps_out: 10 },
+        decoration: { rounding: 12, border: "#00d5ff" },
+        notch:      { screenshots: true },
+        binds:      movement() + workspaces(),
+        rules:      [{ app: "com.apple.finder", float: true }],
+        exec_once:  ["open -a Ghostty"],
+    })
+}
+
+function movement() -> list<Bind> {
+    let mut binds: list<Bind> = []
+    let keys: list<tuple<string, Direction>> = [("H", Left), ("J", Down), ("K", Up), ("L", Right)]
+    for (pair in keys) {
+        binds = append(binds, { mods: "SUPER", key: pair[0], action: MoveFocus(pair[1]) })
+        binds = append(binds, { mods: "SUPER SHIFT", key: pair[0], action: SwapWindow(pair[1]) })
+    }
+    return binds
+}
+
+function workspaces() -> list<Bind> {
+    let mut binds: list<Bind> = []
+    for (i in range(1, 10)) {
+        binds = append(binds, { mods: "SUPER", key: "{i}", action: Workspace(i) })
+        binds = append(binds, { mods: "SUPER SHIFT", key: "{i}", action: MoveToWorkspace(i) })
+    }
+    return binds
+}
+```
+
+The rules behind it:
+
+1. **Struct names are left out where the type is known.** In a field, an
+   argument, a list element, an `append` value, a return value or an annotated
+   `let`, `{ gaps_in: 6 }` builds the struct that place expects. Writing the
+   name (`General { gaps_in: 6 }`) still works.
+2. **Fields left out take their defaults; `{}` takes them all.** A field
+   without a default must be given. The compiler names the struct in its
+   errors: ``unknown field `wide` of `General` ``, ``missing field `key` ``,
+   ``field `gaps_in` of `General` expects `i32`, found `string` ``.
+3. **Enum variants need no prefix where the type is known,** including inside
+   tuples in a typed list: `("H", Left)`, `MoveFocus(pair[1])`, `Workspace(i)`.
+   `Direction::Left` still works anywhere.
+4. **`+` joins two lists of the same type** into a new list, leaving both
+   unchanged, so sections of binds can live in their own functions.
+5. **Braces are a map where a map is expected,** and wherever the context
+   doesn't ask for a struct, so existing map literals are unaffected.
+6. **Tuples are read with `pair[0]`,** not `pair.0`.
+
+**What the `osxland` library changes:**
+
+- Name the direction enum `Direction`, not `Dir`.
+- Section defaults can be written `general: General = {}`.
+- Drop helper functions such as `bind(…)`, `movefocus(…)` and `workspace(…)`.
+  Configs build `Bind { … }` and `Action` variants directly, so the library
+  exports only its types and `emit`.
+
+The full stand-in library, the JSON it prints, and what the same config needs
+under 0.2.0 are under "The config OsXLand wants users to write" below.
 
 ## What OsXLand is
 
