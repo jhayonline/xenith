@@ -147,3 +147,42 @@ function main() -> i32 {
     link_host(&object, &executable).unwrap();
     assert_eq!(Command::new(executable).status().unwrap().code(), Some(42));
 }
+
+#[test]
+fn lists_of_enums_with_enum_payloads_match_and_print() {
+    // The shape OsXLand's key bindings use: actions such as
+    // Action::Workspace(3) and Action::MoveFocus(Dir::Left) in a list.
+    let source = r#"
+    enum Dir { Left, Right }
+    enum Action { Workspace(i64), MoveFocus(Dir), Close }
+    fn describe(action: Action) -> string {
+        return match action {
+            Action::Workspace(number) => "workspace {number}"
+            Action::MoveFocus(dir) => match dir {
+                Dir::Left => "focus left"
+                Dir::Right => "focus right"
+            }
+            Action::Close => "close"
+        }
+    }
+    fn main() -> i32 {
+        let actions: list<Action> = [Action::Workspace(3), Action::MoveFocus(Dir::Left), Action::MoveFocus(Dir::Right), Action::Close]
+        for (action in actions) {
+            echo(describe(action))
+        }
+        return len(actions)
+    }"#;
+    let program = parse(Path::new("main.xen"), source).unwrap();
+    let typed = check(&program).unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let object = directory.path().join("main.o");
+    let executable = directory.path().join("main");
+    emit_object(&typed, &object).unwrap();
+    link_host(&object, &executable).unwrap();
+    let output = Command::new(executable).output().unwrap();
+    assert_eq!(output.status.code(), Some(4));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "workspace 3\nfocus left\nfocus right\nclose\n"
+    );
+}
