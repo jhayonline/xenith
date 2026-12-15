@@ -12,6 +12,7 @@ grab { open, execute, prepare, bind_i64, bind_string, step, column_i64, column_s
 grab { parse as parse_args, has_flag, option } from "std::cli"
 grab { read_stdin, write_stdout_line, write_stderr_line } from "std::io"
 grab { run as run_process } from "std::process"
+grab { join } from "std::text"
 ```
 
 Modules are checked and compiled as part of the project. Their exports are
@@ -111,5 +112,12 @@ match (parsed) {
 
 ## Built-ins
 
-The compiler also provides a small set of global built-ins, including `echo`
-and `len`. Their accepted argument types are checked by the compiler.
+The compiler also provides a small set of global built-ins, including `echo`,
+`len` and `range`. Their accepted argument types are checked by the compiler.
+`range(start, end)` takes two `i32` or two `i64` values and returns the list of
+integers from `start` up to, not including, `end`.
+
+## Text
+
+**`std::text`** has `join(parts, separator)`, which puts `separator` between the
+strings in `parts`: `join(["SUPER", "SHIFT", "Q"], "+")` is `"SUPER+SHIFT+Q"`.

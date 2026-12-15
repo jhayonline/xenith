@@ -44,7 +44,20 @@ if count > 0 {
 
 Strings support `\"`, `\\`, `\n`, `\r`, and `\t` escapes. Interpolate a
 string or `i64` variable with `{name}`. Write `{{` and `}}` for literal braces
-inside a string.
+inside a string. `+` joins two strings:
+
+```xenith
+let combo: string = mods + "+" + key
+```
+
+`range(start, end)` is the list of integers from `start` up to, not including,
+`end`, which makes counting loops short:
+
+```xenith
+for (i in range(1, 10)) {
+    total = total + i
+}
+```
 
 Functions, records, and enums use declarations:
 
@@ -107,10 +120,13 @@ function main() -> i32 {
 
 `xenith new name` creates a project with `src/main.xen`. `grab` imports
 functions and types from another Xenith module or a standard module. Exported
-declarations are available to importing modules.
+declarations are available to importing modules. A module path names a file
+next to the importing file, or a library package declared under
+`[dependencies]` in `xenith.toml`; see [the `xenith` command](../cli.md).
 
 The standard modules currently offer `std::fs`, `std::env`, `std::config`,
-`std::json`, `std::db`, `std::net`, `std::time`, and `std::random`. See
+`std::json`, `std::db`, `std::net`, `std::time`, `std::random`, and
+`std::text`. See
 [standard modules](20-standard-library.md).
 
 ## Current limits

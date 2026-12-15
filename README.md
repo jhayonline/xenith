@@ -36,6 +36,14 @@ support.
 See the [tutorial](docs/tutorial/README.md) for the current language subset and
 the [compiler notes](docs/internals/README.md) for implementation details.
 
+## Command line
+
+`xenith doctor` checks that the machine can build programs, and `xenith
+--version` prints the compiler version and edition. `check` and `build` accept
+`--message-format json` for tools, and exit codes separate program errors from
+toolchain failures. Projects can depend on library packages through
+`[dependencies]` in `xenith.toml`. See [the `xenith` command](docs/cli.md).
+
 ## Tools
 
 `xenith-analyzer` provides compiler diagnostics with Xenith error codes and
