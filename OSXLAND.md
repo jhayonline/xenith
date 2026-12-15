@@ -1,3 +1,8 @@
+---
+id: OSXLAND
+aliases: []
+tags: []
+---
 # Xenith in OsXLand
 
 Written 2026-12-15 by the Claude session working on OsXLand, for the Claude
@@ -40,6 +45,7 @@ write `edition = "2027"` in the config's `xenith.toml`.
 
    `xenith-analyzer` follows the same dependency, so completion, hover and
    go-to-definition work for `osxland` in Neovim.
+
 4. **One design point for the library: Xenith has no module-level state.**
    There are no global variables, so `config(…)`, `bind(…)` and `emit()` cannot
    collect settings behind the scenes as the target example below assumed.
@@ -202,6 +208,7 @@ language features below to be pleasant to use.
 ### Measured on 2026-12-15 (xenith 0.1.0, edition 2027)
 
 The OsXLand session wrote a small config prototype as a scratch project:
+
 - It printed valid JSON with 12 binds: 3 written out plus a loop binding
   SUPER+1–9.
 - The first ever `xenith build` took about 3 s.
@@ -241,7 +248,7 @@ the syntax below shows the intent and does not have to be the final form.
    `649a905`). How to use it:
    - The `osxland` module must be a Xenith package: a folder with its own
      `xenith.toml` (`[package]` with a `name`) and `src/lib.xen`. `grab … from
-     "osxland"` loads `src/lib.xen`; `grab … from "osxland/keys"` loads
+"osxland"` loads `src/lib.xen`; `grab … from "osxland/keys"` loads
      `src/keys.xen`. Relative imports inside the package work as usual, and it
      may declare dependencies of its own.
    - The user's config declares it in its `xenith.toml`, which OsXLand should
@@ -254,6 +261,7 @@ the syntax below shows the intent and does not have to be the final form.
 
      A path may be absolute, start with `~/`, or be relative to that
      `xenith.toml`. Spaces are fine.
+
    - A dependency name that is also a file next to the importer (say
      `src/osxland.xen`) is a build error, never a silent choice.
    - `xenith-analyzer` resolves imports with the same code and indexes the
@@ -416,7 +424,7 @@ the syntax below shows the intent and does not have to be the final form.
     **Implemented** (`550226c`). `Option<T>` is built in, with no import.
     Where the type is known, write `Some(x)` and `None` bare:
     `title: Option<string> = None`, `Rule { app: "Safari", title:
-    Some("Downloads") }`, `return None`. Match with `Some(t) => …` and
+Some("Downloads") }`, `return None`. Match with `Some(t) => …` and
     `None => …` arms. Encoded, a `None` field is left out. There is no `T?`
     shorthand.
 
@@ -598,22 +606,22 @@ OsXLand can require `xenith >= 0.2.0` with `edition = "2027"`. Item 17, the
 config style, is on `main` and ships in the next release; require that release
 once OsXLand's templates use it. Nothing on this list is open.
 
-| # | Feature | Status |
-|---|---|---|
-| 1 | Library module import (+ analyzer) | done, `649a905` |
-| 2 | Diagnostics as JSON, stable exit codes | done, `614951f` |
-| 3 | Clean stdout, executable path | done, `614951f` |
-| 4 | Expression interpolation | done, `5f789da` |
-| 5 | Literal types from context | done, `b78231d` |
-| 6 | Struct field defaults or update syntax | done (defaults), `b77679a` |
-| 7 | `--version`, compatibility promise | done, `6832e8d` |
-| 8 | Homebrew install, clear `cc` error | done, released as `v0.2.0` |
-| 9 | String `+`, `join` | done, `6f2d780` |
-| 10 | `range` loops | done, `7919b78` |
-| 11 | JSON encoding or builders that can't fail | done, `22de039` |
-| 12 | Optional values | done, `550226c` |
-| 13 | Enum payloads in lists and matches (test) | works, tested in `6445e43` |
-| 14 | Environment at config time | works today |
-| 15 | Configs split across files | works today |
-| 16 | Runtime errors with location, as JSON | done, `3f49221` |
-| 17 | Config as data: unnamed struct literals, list `+`, typed tuples | done, `99f56a8`, `b8e93f9` |
+| #   | Feature                                                         | Status                     |
+| --- | --------------------------------------------------------------- | -------------------------- |
+| 1   | Library module import (+ analyzer)                              | done, `649a905`            |
+| 2   | Diagnostics as JSON, stable exit codes                          | done, `614951f`            |
+| 3   | Clean stdout, executable path                                   | done, `614951f`            |
+| 4   | Expression interpolation                                        | done, `5f789da`            |
+| 5   | Literal types from context                                      | done, `b78231d`            |
+| 6   | Struct field defaults or update syntax                          | done (defaults), `b77679a` |
+| 7   | `--version`, compatibility promise                              | done, `6832e8d`            |
+| 8   | Homebrew install, clear `cc` error                              | done, released as `v0.2.0` |
+| 9   | String `+`, `join`                                              | done, `6f2d780`            |
+| 10  | `range` loops                                                   | done, `7919b78`            |
+| 11  | JSON encoding or builders that can't fail                       | done, `22de039`            |
+| 12  | Optional values                                                 | done, `550226c`            |
+| 13  | Enum payloads in lists and matches (test)                       | works, tested in `6445e43` |
+| 14  | Environment at config time                                      | works today                |
+| 15  | Configs split across files                                      | works today                |
+| 16  | Runtime errors with location, as JSON                           | done, `3f49221`            |
+| 17  | Config as data: unnamed struct literals, list `+`, typed tuples | done, `99f56a8`, `b8e93f9` |
