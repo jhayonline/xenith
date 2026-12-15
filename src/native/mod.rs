@@ -2,6 +2,7 @@ pub mod analyzer;
 pub mod cache;
 pub mod check;
 pub mod codegen;
+pub mod doctor;
 pub mod error;
 pub mod project;
 pub mod runtime;

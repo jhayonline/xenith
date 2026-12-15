@@ -70,7 +70,7 @@ fn main() {
     let _ = args.next();
     let Some(command) = args.next() else {
         fail(NativeError::usage(
-            "expected `new`, `check`, `build`, or `run`",
+            "expected `new`, `check`, `build`, `run`, `doctor`, or `--version`",
         ));
     };
     match command.to_string_lossy().as_ref() {
@@ -80,6 +80,20 @@ fn main() {
                 native::project::VERSION,
                 native::project::EDITION
             );
+        }
+        "doctor" => {
+            let checks = native::doctor::run();
+            for check in &checks {
+                let status = if check.ok { "ok  " } else { "FAIL" };
+                let mut lines = check.detail.lines();
+                println!("{status} {:<6} {}", check.name, lines.next().unwrap_or(""));
+                for line in lines {
+                    println!("            {line}");
+                }
+            }
+            if checks.iter().any(|check| !check.ok) {
+                std::process::exit(3);
+            }
         }
         "new" => {
             let Some(name) = args.next() else {
@@ -146,7 +160,7 @@ fn main() {
             );
         }
         _ => fail(NativeError::usage(
-            "expected `new`, `check`, `build`, or `run`",
+            "expected `new`, `check`, `build`, `run`, `doctor`, or `--version`",
         )),
     }
 }
