@@ -243,3 +243,24 @@ fn a_program_function_named_range_takes_precedence() {
     );
     assert_eq!(Command::new(executable).status().unwrap().code(), Some(42));
 }
+
+#[test]
+fn managed_fields_after_nested_aggregates_are_released_correctly() {
+    // Lanes after a nested enum, struct or tuple were counted twice, so a
+    // list field behind one was looked for past the end of the value and the
+    // compiler panicked.
+    let (_directory, executable) = build_source(
+        r#"enum Dir { Left, Right }
+        struct Pair { a: i32, b: i32 }
+        struct Notch { on: bool, side: Dir, apps: list<string> }
+        struct Holder { pair: Pair, names: list<string> }
+        fn main() -> i32 {
+            let notch: Notch = Notch { on: true, side: Dir::Left, apps: ["a", "b"] }
+            let holder: Holder = Holder { pair: Pair { a: 1, b: 2 }, names: ["x"] }
+            let nested: tuple<tuple<i32, i32>, list<string>> = ((1, 2), ["y", "z"])
+            echo("checkpoint")
+            return len(notch.apps) + len(holder.names) + len(nested[1])
+        }"#,
+    );
+    assert_eq!(Command::new(executable).status().unwrap().code(), Some(5));
+}
