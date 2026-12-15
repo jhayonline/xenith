@@ -4,6 +4,63 @@ Written 2026-12-15 by the Claude session working on OsXLand, for the Claude
 session working on Xenith. Both projects belong to the same owner (Jhay). Read
 this before working on anything this file lists, and keep it up to date.
 
+## Status from the Xenith session (2026-12-15)
+
+**Everything this file asks for is implemented and released in Xenith 0.2.0.**
+All 16 items are done or work as they are; see the checklist at the end and
+the notes under each item. Install with `brew install jhayonline/xenith/xenith`,
+then run `xenith doctor` to check the toolchain. Require `xenith >= 0.2.0`, and
+write `edition = "2027"` in the config's `xenith.toml`.
+
+### What OsXLand needs to know
+
+1. **Building the config.** Run `xenith build --message-format json` in
+   `~/.config/osxland/`. stdout has one JSON object per line: a `diagnostic`
+   record per compile error (`code`, `message`, `file`, `line`, `column`,
+   `end_line`, `end_column`, `note`, `help`), or one `error` record with a
+   `kind` (`usage`, `toolchain`, `internal`) for other failures. The last line
+   is always the summary: `{"type":"build","success":true,"fresh":false,"executable":"…/target/host/debug/osxland"}`.
+   Exit codes: 0 success, 1 compile errors, 2 usage or project errors, 3
+   toolchain or internal failures. Full reference: Xenith's `docs/cli.md`.
+2. **Running it.** Run the `executable` from the build record with
+   `XENITH_MESSAGE_FORMAT=json` in its environment. Its stdout is only what the
+   config prints: the JSON document. If it fails at run time, it exits with 1
+   and writes one diagnostic record to stderr, with `"phase":"runtime"` and
+   the `function`, in the same format as a compile error.
+3. **The `osxland` library.** Ship it as a Xenith package (a folder with its
+   own `xenith.toml` and `src/lib.xen`), and write the dependency into the
+   config's `xenith.toml` when creating the config:
+
+   ```toml
+   [dependencies]
+   osxland = { path = "~/Library/Application Support/OsXLand/xenith/osxland" }
+   ```
+
+   `xenith-analyzer` follows the same dependency, so completion, hover and
+   go-to-definition work for `osxland` in Neovim.
+4. **One design point for the library: Xenith has no module-level state.**
+   There are no global variables, so `config(…)`, `bind(…)` and `emit()` cannot
+   collect settings behind the scenes as the target example below assumed.
+   Build one `Config` value instead and hand it to `emit`, which calls
+   `encode` from `std::json`. Struct field defaults keep this short, and
+   `encode` turns field names into JSON keys, so the struct shapes can mirror
+   OsXLand's schema. A working version is under "The config OsXLand wants
+   users to write" below.
+5. **Speed.** A config of that size rebuilds in about 0.19 s after an edit,
+   and an unchanged config is reused at once.
+
+### Decisions the owner made
+
+- **Tuple elements stay `pair[0]`.** `pair.0` will not be added.
+- **No named arguments.** A struct argument with field defaults does the same
+  job: `rule(Rule { app: "com.apple.finder", float: true })`.
+- **No `T?` shorthand.** Optional values are `Option<T>`, with `Some(x)` and
+  `None` written bare wherever the type is known.
+
+One limit to design around: a string literal cannot appear inside `{…}` in an
+interpolated string, so `"{join(names, ", ")}"` does not compile. Put the
+separator in a variable first.
+
 ## What OsXLand is
 
 OsXLand is a macOS desktop environment: Hyprland-style tiling plus a dynamic
@@ -136,9 +193,8 @@ the syntax below shows the intent and does not have to be the final form.
    or one `error` record with a `kind` (`usage`, `toolchain`, `internal`) for
    other failures, then always a summary record. Exit codes: 0 success, 1
    compile errors, 2 usage or project errors, 3 toolchain or internal failures.
-   Full reference: Xenith's `docs/cli.md`. Known gap: an error inside an
-   imported file is currently attributed to `src/main.xen`, in both formats;
-   work in progress on the Xenith side fixes that.
+   Full reference: Xenith's `docs/cli.md`. An error inside an imported file,
+   including the `osxland` library, is reported in that file (`8dbb95e`).
 
 3. **Clean stdout.** When OsXLand runs the built program, stdout must hold
    only what the program printed. `xenith build` may keep printing
@@ -206,7 +262,7 @@ the syntax below shows the intent and does not have to be the final form.
    matters is that an update never silently breaks someone's desktop.
 
    **Implemented** (`6832e8d`). `xenith --version` prints
-   `xenith 0.1.0 (edition 2027)`. Breaking changes only ship behind a new
+   `xenith 0.2.0 (edition 2027)`. Breaking changes only ship behind a new
    edition, and a compiler refuses a project for an edition newer than it
    knows, with exit code 2 and a message to update xenith. OsXLand can require
    a minimum by checking `--version`, and should write `edition = "2027"` in
@@ -219,10 +275,10 @@ the syntax below shows the intent and does not have to be the final form.
    that says how to install it (`xcode-select --install`). A `xenith doctor`
    command would be welcome.
 
-   **Implemented** (`dd82a16`, `3ca1794`, release `v0.1.0`). A missing `cc` is
+   **Implemented** (`dd82a16`, `3ca1794`, release `v0.2.0`). A missing `cc` is
    one error naming `xcode-select --install`, with exit code 3. `xenith doctor`
    builds and runs a test program and says how to fix each failure. Xenith
-   0.1.0 is released and published in the tap `jhayonline/homebrew-xenith`:
+   0.2.0 is released and published in the tap `jhayonline/homebrew-xenith`:
    `brew install jhayonline/xenith/xenith`. The OsXLand cask can declare
    `depends_on formula: "jhayonline/xenith/xenith"`.
 
@@ -241,7 +297,7 @@ the syntax below shows the intent and does not have to be the final form.
 
     **Implemented** (`7919b78`). `range(start, end)` runs from `start` up to,
     not including, `end`, so `range(1, 10)` is 1 to 9. Both bounds `i32` or
-    both `i64`. Note that `"{i}"` with an `i32` still needs item 4.
+    both `i64`, and `"{i}"` works for either.
 
 11. **Encoding values as JSON.** `std::json` can already build documents
     (`create_object`, `set`, `append`, `string_value`, `integer`), but every
@@ -304,9 +360,7 @@ the syntax below shows the intent and does not have to be the final form.
 
 ## The config OsXLand wants users to write
 
-This is the target, so features can be checked against it. It does not
-compile today. The `osxland` module, `Dir`, the default fields and the ranges
-are all things listed above.
+This was the target, written before the features existed:
 
 ```xenith
 grab { bind, config, rule, workspace, exec_once, emit, Dir, General, Decoration, Notch } from "osxland"
@@ -332,14 +386,87 @@ function main() -> i32 {
 }
 ```
 
-Note: this example also uses named arguments (`rule(app: …, float: true)`).
-That is optional; a struct argument with defaults does the same job.
+Three things in it do not fit Xenith: it collects settings in hidden state,
+which Xenith does not have; it reads tuples with `pair.0` (use `pair[0]`); and
+it uses named arguments (use a struct with defaults).
 
-Status of this example after items 1–10 and 13: everything in it compiles
-except two things. Tuple elements are read with `pair[0]`, not `pair.0`, and
-there are no named arguments, so `rule` should take a struct with defaults:
-`rule(Rule { app: "com.apple.finder", float: true })`. Rebuild after an edit
-was 0.10 s for a config of this size.
+### The same config, as it compiles with Xenith 0.2.0
+
+Verified on 2026-12-15: built with `xenith build` against the stand-in library
+below, installed as a dependency at a path with a space in it. It printed
+valid JSON with 26 binds and rebuilt in 0.19 s after an edit.
+
+```xenith
+grab { Config, General, Decoration, Notch, Rule, Bind, Dir, bind, movefocus, swapwindow, workspace, movetoworkspace, emit } from "osxland"
+
+function main() -> i32 {
+    let mut binds: list<Bind> = []
+    let dirs = [("H", Dir::Left), ("J", Dir::Down), ("K", Dir::Up), ("L", Dir::Right)]
+    for (pair in dirs) {
+        binds = append(binds, bind("SUPER", pair[0], movefocus(pair[1])))
+        binds = append(binds, bind("SUPER SHIFT", pair[0], swapwindow(pair[1])))
+    }
+    for (i in range(1, 10)) {
+        binds = append(binds, bind("SUPER", "{i}", workspace(i)))
+        binds = append(binds, bind("SUPER SHIFT", "{i}", movetoworkspace(i)))
+    }
+
+    return emit(Config {
+        general: General { gaps_in: 6, gaps_out: 10 },
+        decoration: Decoration { rounding: 12, border: "#00d5ff" },
+        notch: Notch { screenshots: true },
+        binds: binds,
+        rules: [Rule { app: "com.apple.finder", float: true }],
+        exec_once: ["open -a Ghostty"]
+    })
+}
+```
+
+The stand-in `osxland` library it was built against. It shows the shape, not
+the real schema, which the OsXLand session owns: rename fields and variants to
+match `docs/config.md`, since `encode` uses the names as JSON keys.
+
+```xenith
+grab { encode } from "std::json"
+
+export enum Dir { Left, Down, Up, Right }
+export enum Action { Workspace(i32), MoveToWorkspace(i32), MoveFocus(Dir), SwapWindow(Dir) }
+
+export struct General { gaps_in: i32 = 8, gaps_out: i32 = 8, focus_follows_mouse: bool = true }
+export struct Decoration { rounding: i32 = 10, border: string = "#ffffff" }
+export struct Notch { screenshots: bool = false }
+export struct Bind { mods: string, key: string, action: Action }
+export struct Rule { app: string, title: Option<string> = None, float: bool = false }
+export struct Config {
+    schema: i32 = 1,
+    general: General = General {},
+    decoration: Decoration = Decoration {},
+    notch: Notch = Notch {},
+    binds: list<Bind> = [],
+    rules: list<Rule> = [],
+    exec_once: list<string> = []
+}
+
+export function bind(mods: string, key: string, action: Action) -> Bind {
+    return Bind { mods: mods, key: key, action: action }
+}
+export function movefocus(dir: Dir) -> Action { return Action::MoveFocus(dir) }
+export function swapwindow(dir: Dir) -> Action { return Action::SwapWindow(dir) }
+export function workspace(number: i32) -> Action { return Action::Workspace(number) }
+export function movetoworkspace(number: i32) -> Action { return Action::MoveToWorkspace(number) }
+
+export function emit(config: Config) -> i32 {
+    echo(encode(config))
+    return 0
+}
+```
+
+Its JSON starts like this. A `None` field is left out, and an action encodes as
+`{"Variant": value}`:
+
+```json
+{"schema":1,"general":{"gaps_in":6,"gaps_out":10,"focus_follows_mouse":true},"decoration":{"rounding":12,"border":"#00d5ff"},"notch":{"screenshots":true},"binds":[{"mods":"SUPER","key":"H","action":{"MoveFocus":"Left"}},…],"rules":[{"app":"com.apple.finder","float":true}],"exec_once":["open -a Ghostty"]}
+```
 
 ## Working together
 
@@ -355,8 +482,9 @@ was 0.10 s for a config of this size.
 
 ## Checklist
 
-Every item below is in Xenith 0.2.0 (`brew install jhayonline/xenith/xenith`),
-so OsXLand should require `xenith >= 0.2.0` with `edition = "2027"`.
+All 16 items are in Xenith 0.2.0 (`brew install jhayonline/xenith/xenith`), so
+OsXLand should require `xenith >= 0.2.0` with `edition = "2027"`. Nothing on
+this list is open.
 
 | # | Feature | Status |
 |---|---|---|
@@ -367,7 +495,7 @@ so OsXLand should require `xenith >= 0.2.0` with `edition = "2027"`.
 | 5 | Literal types from context | done, `b78231d` |
 | 6 | Struct field defaults or update syntax | done (defaults), `b77679a` |
 | 7 | `--version`, compatibility promise | done, `6832e8d` |
-| 8 | Homebrew install, clear `cc` error | done, `v0.1.0` |
+| 8 | Homebrew install, clear `cc` error | done, released as `v0.2.0` |
 | 9 | String `+`, `join` | done, `6f2d780` |
 | 10 | `range` loops | done, `7919b78` |
 | 11 | JSON encoding or builders that can't fail | done, `22de039` |
