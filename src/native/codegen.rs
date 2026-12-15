@@ -2589,6 +2589,7 @@ fn lower_inner(
             let mut types = Vec::new();
             for element in elements {
                 let (element_values, element_type) = lower(b, element, v, ids, m, l);
+                emit_retain_borrowed_with_layouts(b, element, &element_values, &element_type, m, l);
                 values.extend(element_values);
                 types.push(element_type);
             }
@@ -3027,18 +3028,13 @@ fn lower_inner(
             for (field, field_type) in &l[name].fields {
                 // Lowered against the field's type, so an empty list or map
                 // gets the field's element type.
-                out.extend(
-                    lower_binding(
-                        b,
-                        &fields.iter().find(|(n, _)| n == field).unwrap().1,
-                        Some(field_type),
-                        v,
-                        ids,
-                        m,
-                        l,
-                    )
-                    .0,
-                );
+                let value = &fields.iter().find(|(n, _)| n == field).unwrap().1;
+                let lowered = lower_binding(b, value, Some(field_type), v, ids, m, l);
+                // The struct owns its fields: a value borrowed from a name
+                // or another struct gains a reference, as list elements and
+                // enum payloads do.
+                emit_retain_borrowed_with_layouts(b, value, &lowered.0, &lowered.1, m, l);
+                out.extend(lowered.0);
             }
             (out, Type::Named(name.clone()))
         }
