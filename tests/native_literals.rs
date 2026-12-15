@@ -101,3 +101,16 @@ fn enum_payloads_and_methods_take_i64_literals() {
     }"#;
     assert_eq!(run(source), Some(42));
 }
+
+#[test]
+fn map_literal_entries_take_the_annotated_types() {
+    let source = r#"
+    fn main() -> i32 {
+        let scores: map<string, i64> = {"a": 40, "b": 2}
+        let wanted: map<string, Option<i64>> = {"x": Some(1), "y": None}
+        let total: i64 = scores["a"] + scores["b"]
+        if (wanted["y"] != None) { return 1 }
+        return i32(total)
+    }"#;
+    assert_eq!(run(source), Some(42));
+}
