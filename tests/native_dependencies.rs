@@ -309,3 +309,36 @@ fn a_namespaced_call_inside_an_interpolation_is_resolved() {
     let output = build_and_run(&config, "config");
     assert_eq!(String::from_utf8_lossy(&output.stdout), "Cmd+Q\n");
 }
+
+#[test]
+fn library_struct_defaults_work_through_named_and_namespaced_imports() {
+    let directory = tempfile::tempdir().unwrap();
+    package(
+        &directory.path().join("osxland"),
+        "osxland",
+        &[],
+        &[(
+            "lib.xen",
+            "export enum Dir { Left, Right }\nexport struct Notch { side: Dir = Dir::Right, gaps: i64 = 6 }\nexport function gaps(notch: Notch) -> i64 { return notch.gaps }\n",
+        )],
+    );
+    let config = package(
+        &directory.path().join("config"),
+        "config",
+        &[("osxland", "../osxland")],
+        &[(
+            "main.xen",
+            r#"grab { Notch, gaps } from "osxland"
+grab * as osx from "osxland"
+function main() -> i32 {
+    let named: Notch = Notch {}
+    let spaced = osx.Notch { gaps: 2 }
+    echo("{gaps(named)} {spaced.gaps}")
+    return 0
+}
+"#,
+        )],
+    );
+    let output = build_and_run(&config, "config");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "6 2\n");
+}

@@ -1,0 +1,93 @@
+//! Struct fields with defaults, and struct literals that leave them out.
+
+use std::{path::Path, process::Command};
+use xenith::native::{
+    check::check,
+    codegen::{emit_object, link_host},
+    syntax::parse,
+};
+
+fn run(source: &str) -> std::process::Output {
+    let program = parse(Path::new("main.xen"), source).unwrap();
+    let typed = check(&program).unwrap_or_else(|errors| panic!("{errors:?}"));
+    let directory = tempfile::tempdir().unwrap();
+    let object = directory.path().join("main.o");
+    let executable = directory.path().join("main");
+    emit_object(&typed, &object).unwrap();
+    link_host(&object, &executable).unwrap();
+    Command::new(executable).output().unwrap()
+}
+
+fn errors(source: &str) -> Vec<String> {
+    let program = parse(Path::new("main.xen"), source).unwrap();
+    check(&program)
+        .err()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|error| error.message)
+        .collect()
+}
+
+#[test]
+fn left_out_fields_take_their_defaults() {
+    let output = run(r##"
+    enum Dir { Left, Right }
+    struct General { gaps_in: i32 = 8, gaps_out: i32 = 8, focus_follows_mouse: bool = true }
+    struct Decoration { rounding: i64 = 10, border: string = "#ffffff", opacity: float = 0.9 }
+    struct Notch { screenshots: bool = false, side: Dir = Dir::Left, apps: list<string> = [] }
+    struct Config { general: General = General {}, name: string }
+    fn describe(general: General) -> string {
+        return "in={general.gaps_in} out={general.gaps_out} follow={general.focus_follows_mouse}"
+    }
+    fn main() -> i32 {
+        echo(describe(General { gaps_in: 4 }))
+        echo(describe(General {}))
+        let decoration: Decoration = Decoration { border: "#00d5ff" }
+        echo("rounding={decoration.rounding} border={decoration.border} opacity={decoration.opacity}")
+        let notch: Notch = Notch { screenshots: true }
+        echo("screenshots={notch.screenshots} apps={len(notch.apps)}")
+        let config: Config = Config { name: "mine" }
+        echo("{config.name} {describe(config.general)}")
+        let explicit: Notch = Notch { apps: [] }
+        return len(explicit.apps)
+    }"##);
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "in=4 out=8 follow=true\nin=8 out=8 follow=true\nrounding=10 border=#00d5ff opacity=0.9\nscreenshots=true apps=0\nmine in=8 out=8 follow=true\n"
+    );
+}
+
+#[test]
+fn a_field_without_a_default_is_still_required() {
+    let found = errors("struct Config { name: string, gaps: i32 = 4 } fn main() -> i32 { let c: Config = Config { gaps: 1 } return 0 }");
+    assert!(found.iter().any(|m| m == "missing field `name`"), "{found:?}");
+}
+
+#[test]
+fn defaults_must_be_constants_of_the_field_type() {
+    let found = errors("fn size() -> i32 { return 4 } struct G { gaps: i32 = size() } fn main() -> i32 { return 0 }");
+    assert!(found.iter().any(|m| m.contains("default for field `gaps` of `G` must be a constant")), "{found:?}");
+    let found = errors("struct G { gaps: i32 = \"wide\" } fn main() -> i32 { return 0 }");
+    assert!(
+        found.iter().any(|m| m.contains("default for field `gaps` of `G` has type `string`, but the field is `i32`")),
+        "{found:?}"
+    );
+}
+
+#[test]
+fn a_struct_whose_default_contains_itself_is_filled_once() {
+    let output = run(r#"
+    struct Node { value: i32 = 1, kids: list<Node> = [Node {}] }
+    fn main() -> i32 {
+        let root: Node = Node { value: 2 }
+        return root.value + len(root.kids)
+    }"#);
+    assert_eq!(output.status.code(), Some(3));
+}
+
+#[test]
+fn an_empty_block_after_a_lowercase_name_is_still_a_block() {
+    let output = run("fn main() -> i32 { let ready: bool = true if ready {} return 7 }");
+    assert_eq!(output.status.code(), Some(7));
+}
