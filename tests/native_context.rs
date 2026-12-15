@@ -177,3 +177,18 @@ fn a_struct_built_from_a_temporary_keeps_the_list_it_shares() {
     }"#);
     assert_eq!(String::from_utf8_lossy(&output.stdout), "2 y 6 2\n");
 }
+
+#[test]
+fn a_misspelled_variant_names_its_enum_and_the_closest_variant() {
+    let base = "enum Key { H, J, Return } enum Direction { Left, Right } \
+                fn first(keys: list<tuple<Key, Direction>>) -> i32 { return len(keys) }";
+    let found = errors(&format!("{base} fn main() -> i32 {{ return first([(Hh, Left)]) }}"));
+    assert!(found.iter().any(|m| m == "unknown variant `Hh` of `Key`: did you mean `H`?"), "{found:?}");
+    let found = errors(&format!("{base} fn main() -> i32 {{ return first([(j, Left)]) }}"));
+    assert!(found.iter().any(|m| m == "unknown variant `j` of `Key`: did you mean `J`?"), "{found:?}");
+    let found = errors(&format!("{base} fn main() -> i32 {{ return first([(H, Up)]) }}"));
+    assert!(found.iter().any(|m| m == "unknown variant `Up` of `Direction`"), "{found:?}");
+    // A lowercase name that is not close to a variant is still an unknown name.
+    let found = errors(&format!("{base} fn main() -> i32 {{ return first([(missing, Left)]) }}"));
+    assert!(found.iter().any(|m| m == "unknown name `missing`"), "{found:?}");
+}
