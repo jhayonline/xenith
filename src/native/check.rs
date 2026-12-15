@@ -4326,7 +4326,24 @@ fn contextual_variant(
     if names.contains_key(variant) || signatures.contains_key(variant) {
         return None;
     }
-    let (_, payload) = variants.iter().find(|(name, _)| name == variant)?;
+    let Some((_, payload)) = variants.iter().find(|(name, _)| name == variant) else {
+        // An enum is expected and nothing else has this name, so it is a
+        // misspelled variant: say which enum, and the closest variant.
+        let capitalized = variant.chars().next().is_some_and(char::is_uppercase);
+        let suggestion = super::error::closest(variant, variants.iter().map(|(name, _)| name.as_str()));
+        if !capitalized && suggestion.is_none() {
+            return None;
+        }
+        errors.push(Diagnostic {
+            message: format!(
+                "unknown variant `{variant}` of `{}`{}",
+                super::analyzer::display_type(&Type::Named(enum_name.clone())),
+                suggestion.map_or(String::new(), |name| format!(": did you mean `{name}`?")),
+            ),
+            span: expression_span(expression),
+        });
+        return Some(Type::Named(enum_name.clone()));
+    };
     if payload.len() != arguments.len() {
         errors.push(Diagnostic {
             message: format!(

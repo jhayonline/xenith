@@ -205,7 +205,10 @@ fn render_diagnostic(
 }
 
 pub fn diagnostic_code(message: &str) -> &'static str {
-    if message.starts_with("unknown name") || message.starts_with("unknown function") {
+    if message.starts_with("unknown name")
+        || message.starts_with("unknown function")
+        || message.starts_with("unknown variant")
+    {
         "XEN1001"
     } else if message.starts_with("unknown type")
         || message.starts_with("unknown struct")
@@ -264,6 +267,20 @@ pub fn typo_suggestion(source: &str, message: &str) -> Option<(String, String)> 
     (best.0 <= threshold).then_some((unknown.to_owned(), best.1))
 }
 
+/// The candidate closest to a misspelled `name`: one that differs only in
+/// case, or else one within a few edits.
+pub fn closest<'a>(name: &str, candidates: impl Iterator<Item = &'a str> + Clone) -> Option<&'a str> {
+    if let Some(same) = candidates.clone().find(|candidate| candidate.eq_ignore_ascii_case(name)) {
+        return Some(same);
+    }
+    let threshold = (name.chars().count() / 3).max(1);
+    candidates
+        .map(|candidate| (edit_distance(name, candidate), candidate))
+        .filter(|(distance, _)| *distance <= threshold)
+        .min_by_key(|(distance, candidate)| (*distance, candidate.len()))
+        .map(|(_, candidate)| candidate)
+}
+
 fn edit_distance(left: &str, right: &str) -> usize {
     let mut row: Vec<usize> = (0..=right.chars().count()).collect();
     for (i, a) in left.chars().enumerate() {
@@ -281,7 +298,12 @@ fn edit_distance(left: &str, right: &str) -> usize {
 }
 
 pub fn diagnostic_help(message: &str) -> Option<(&'static str, Option<&'static str>)> {
-    if message.starts_with("unknown name `") {
+    if message.starts_with("unknown variant `") {
+        Some((
+            "an enum value is expected here, so the name must be one of its variants",
+            None,
+        ))
+    } else if message.starts_with("unknown name `") {
         Some((
             "this name is not declared in the current scope",
             Some("check the spelling, or declare it with `let` before using it"),
