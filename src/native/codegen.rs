@@ -96,6 +96,12 @@ fn emit_object_on_this_thread(program: &TypedProgram, output: &Path) -> Result<(
             .map_err(|e| NativeError::not_implemented(e.to_string()))?;
         ids.insert(f.name.clone(), (id, f.result.clone()));
     }
+    FUNCTION_PARAMETERS.with(|parameters| {
+        *parameters.borrow_mut() = all_functions
+            .iter()
+            .map(|f| (f.name.clone(), f.params.iter().map(|param| param.ty.clone()).collect()))
+            .collect();
+    });
     for f in &all_functions {
         emit(
             &mut module,
@@ -917,6 +923,14 @@ struct InFlightArgument {
     lanes: Vec<Value>,
     ty: Type,
     owned_temporary: bool,
+}
+
+thread_local! {
+    /// The parameter types of each function being compiled, for lowering a
+    /// function named as a value, as in `map(items, describe)`, to the full
+    /// callback type that `map`, `filter` and calls through it rely on.
+    static FUNCTION_PARAMETERS: std::cell::RefCell<HashMap<String, Vec<Type>>> =
+        std::cell::RefCell::new(HashMap::new());
 }
 
 thread_local! {
@@ -2946,9 +2960,12 @@ fn lower_inner(
             }
             let callee = m.declare_func_in_func(ids[n].0, b.func);
             let env = b.ins().iconst(types::I64, 0);
+            let parameters = FUNCTION_PARAMETERS
+                .with(|parameters| parameters.borrow().get(n).cloned())
+                .unwrap_or_default();
             (
                 vec![b.ins().func_addr(types::I64, callee), env],
-                Type::Function(vec![], Box::new(ids[n].1.clone())),
+                Type::Function(parameters, Box::new(ids[n].1.clone())),
             )
         }
         Expr::Closure {
