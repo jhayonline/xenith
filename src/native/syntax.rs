@@ -131,7 +131,10 @@ pub enum Stmt {
 }
 #[derive(Debug, Clone)]
 pub enum Expr {
-    Int(i64, Type),
+    /// The value, its type, and whether a suffix (`i32` or `i64`) fixed that
+    /// type. An unsuffixed literal is `i32` unless its context needs `i64`;
+    /// the checker decides.
+    Int(i64, Type, bool),
     Float(f64),
     Bool(bool),
     Null,
@@ -1476,7 +1479,7 @@ impl Parser {
                         span,
                     )]);
                 }
-                return Ok(Expr::Int(value, ty));
+                return Ok(Expr::Int(value, ty, true));
             }
         }
         if self.peek() == Some(".")
@@ -1495,14 +1498,12 @@ impl Parser {
                 .map_err(|_| vec![Diagnostic::at("invalid float literal", span)]);
         }
         if let Ok(n) = s.parse::<i64>() {
-            if i32::try_from(n).is_err() {
-                return Err(vec![Diagnostic::at(
-                    "i32 integer literal out of range",
-                    span,
-                )]);
+            // Too big for i32, an unsuffixed literal can only be an i64.
+            return Ok(if i32::try_from(n).is_ok() {
+                Expr::Int(n, Type::I32, false)
             } else {
-                return Ok(Expr::Int(n, Type::I32));
-            }
+                Expr::Int(n, Type::I64, true)
+            });
         }
         if s.strip_prefix('-')
             .unwrap_or(&s)
@@ -1890,18 +1891,22 @@ fn non_decimal_integer_literal(text: &str, span: Span) -> Option<Result<Expr, Ve
         .strip_prefix("0x")
         .map(|digits| (16, digits))
         .or_else(|| text.strip_prefix("0b").map(|digits| (2, digits)))?;
-    let (digits, ty) = if let Some(digits) = digits.strip_suffix("i64") {
-        (digits, Type::I64)
+    let (digits, mut ty, mut explicit) = if let Some(digits) = digits.strip_suffix("i64") {
+        (digits, Type::I64, true)
     } else if let Some(digits) = digits.strip_suffix("i32") {
-        (digits, Type::I32)
+        (digits, Type::I32, true)
     } else {
-        (digits, Type::I32)
+        (digits, Type::I32, false)
     };
     let magnitude = match i128::from_str_radix(digits, radix) {
         Ok(value) => value,
         Err(_) => return Some(Err(vec![Diagnostic::at("invalid numeric literal", span)])),
     };
     let value = if negative { -magnitude } else { magnitude };
+    if !explicit && (value < i32::MIN as i128 || value > i32::MAX as i128) {
+        ty = Type::I64;
+        explicit = true;
+    }
     let in_range = match ty {
         Type::I32 => value >= i32::MIN as i128 && value <= i32::MAX as i128,
         Type::I64 => value >= i64::MIN as i128 && value <= i64::MAX as i128,
@@ -1913,7 +1918,7 @@ fn non_decimal_integer_literal(text: &str, span: Span) -> Option<Result<Expr, Ve
             span,
         )]));
     }
-    Some(Ok(Expr::Int(value as i64, ty)))
+    Some(Ok(Expr::Int(value as i64, ty, explicit)))
 }
 
 fn is_identifier(name: &str) -> bool {

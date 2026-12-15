@@ -66,7 +66,8 @@ fn check_with_stats(
     previous: Option<&TypedProgram>,
 ) -> Result<(TypedProgram, usize), Vec<LocatedDiagnostic>> {
     let mut errors = vec![];
-    let program = match monomorphize(program) {
+    WIDENED_LITERALS.with(|widened| widened.borrow_mut().clear());
+    let mut program = match monomorphize(program) {
         Ok(program) => program,
         Err(errors) => {
             return Err(errors
@@ -139,7 +140,14 @@ fn check_with_stats(
         }
         error_files.resize(errors.len(), Some(function.file.clone()));
     }
+    // Functions reused from `previous` were not checked again, so their
+    // literals are not in WIDENED_LITERALS. Only xenith-analyzer passes a
+    // previous result, and it never generates code from it.
+    let widened = WIDENED_LITERALS.with(|widened| std::mem::take(&mut *widened.borrow_mut()));
     if errors.is_empty() {
+        for function in &mut program.functions {
+            apply_widened_literals(&mut function.body, &widened);
+        }
         Ok((
             TypedProgram(program.clone(), signatures, layouts),
             reused_functions,
@@ -472,7 +480,7 @@ fn infer_generic_expr(
 ) -> Option<Type> {
     match expr {
         Expr::Located(inner, _) => infer_generic_expr(inner, env, signatures),
-        Expr::Int(_, ty) => Some(ty.clone()),
+        Expr::Int(_, ty, _) => Some(ty.clone()),
         Expr::Float(_) => Some(Type::Float),
         Expr::Bool(_) => Some(Type::Bool),
         Expr::Null => Some(Type::Null),
@@ -2078,7 +2086,8 @@ fn check_function(
                     value,
                 } = init.as_ref()
                 {
-                    let value_type = expr(value, &loop_names, signatures, layouts, errors);
+                    let value_type =
+                        typed_literal(value, ty, &loop_names, signatures, layouts, errors);
                     if let Some(annotation) = ty {
                         validate_type(annotation, layouts, errors);
                     }
@@ -2188,7 +2197,14 @@ fn check_function(
                             span: expression_span(value),
                         });
                     }
-                    if let Some(value_type) = expr(value, &names, signatures, layouts, errors) {
+                    if let Some(value_type) = expect_type(
+                        value,
+                        Some(&binding_type),
+                        &names,
+                        signatures,
+                        layouts,
+                        errors,
+                    ) {
                         if value_type != binding_type {
                             errors.push(Diagnostic {
                                 message: format!(
@@ -2218,7 +2234,6 @@ fn check_function(
                     }
                 }
                 let index_type = expr(index, &names, signatures, layouts, errors);
-                let value_type = expr(value, &names, signatures, layouts, errors);
                 let expected = match base_type {
                     Some(Type::List(element)) => {
                         if index_type != Some(Type::I32) {
@@ -2255,6 +2270,8 @@ fn check_function(
                         None
                     }
                 };
+                let value_type =
+                    expect_type(value, expected.as_ref(), &names, signatures, layouts, errors);
                 if expected != value_type {
                     errors.push(Diagnostic {
                         message: "indexed assignment type mismatch".into(),
@@ -2264,7 +2281,8 @@ fn check_function(
             }
             Stmt::Return(value) => {
                 returned = true;
-                let actual = expr(value, &names, signatures, layouts, errors);
+                let actual =
+                    expect_type(value, Some(&function.result), &names, signatures, layouts, errors);
                 if actual != Some(function.result.clone()) {
                     errors.push(Diagnostic {
                         message: format!(
@@ -2396,7 +2414,8 @@ fn check_block(
                     value,
                 } = init.as_ref()
                 {
-                    let value_type = expr(value, &loop_names, signatures, layouts, errors);
+                    let value_type =
+                        typed_literal(value, ty, &loop_names, signatures, layouts, errors);
                     if let Some(annotation) = ty {
                         validate_type(annotation, layouts, errors);
                     }
@@ -2485,7 +2504,7 @@ fn check_block(
                             span: None,
                         });
                     }
-                    let actual = expr(value, &names, signatures, layouts, errors);
+                    let actual = expect_type(value, Some(&ty), &names, signatures, layouts, errors);
                     if actual.as_ref() != Some(&ty) {
                         errors.push(Diagnostic {
                             message: format!(
@@ -2513,7 +2532,6 @@ fn check_block(
                     }
                 }
                 let index_type = expr(index, &names, signatures, layouts, errors);
-                let value_type = expr(value, &names, signatures, layouts, errors);
                 let expected = match base_type {
                     Some(Type::List(element)) => {
                         if index_type != Some(Type::I32) {
@@ -2544,6 +2562,8 @@ fn check_block(
                     }
                     _ => None,
                 };
+                let value_type =
+                    expect_type(value, expected.as_ref(), &names, signatures, layouts, errors);
                 if expected != value_type {
                     errors.push(Diagnostic {
                         message: "indexed assignment type mismatch".into(),
@@ -2554,7 +2574,8 @@ fn check_block(
             Stmt::Return(value) => {
                 flow.returns = true;
                 flow.can_fall_through = false;
-                let actual = expr(value, &names, signatures, layouts, errors);
+                let actual =
+                    expect_type(value, Some(&function.result), &names, signatures, layouts, errors);
                 if actual != Some(function.result.clone()) {
                     errors.push(Diagnostic {
                         message: format!(
@@ -2686,7 +2707,7 @@ fn expr(
             }
             ty
         }
-        Expr::Int(_, ty) => Some(ty.clone()),
+        Expr::Int(_, ty, _) => Some(ty.clone()),
         Expr::Float(_) => Some(Type::Float),
         Expr::Bool(_) => Some(Type::Bool),
         Expr::Null => Some(Type::Null),
@@ -2851,7 +2872,9 @@ fn expr(
                 });
             }
             for (argument, expected) in arguments.iter().zip(payload) {
-                if expr(argument, names, signatures, layouts, errors) != Some(expected.clone()) {
+                if expect_type(argument, Some(expected), names, signatures, layouts, errors)
+                    != Some(expected.clone())
+                {
                     errors.push(Diagnostic {
                         message: format!("variant `{enum_name}::{variant}` payload type mismatch"),
                         span: None,
@@ -2877,6 +2900,10 @@ fn expr(
             };
             let mut seen = HashSet::new();
             let mut result: Option<Type> = None;
+            // Arms that are only integer literals are typed last, so they can
+            // take the type the other arms agree on: `Close => 0` beside an
+            // i64 arm is an i64.
+            let mut literal_arms = Vec::new();
             for arm in arms {
                 let mut arm_names = names.clone();
                 if let Some(variant) = &arm.variant {
@@ -2911,7 +2938,25 @@ fn expr(
                         }
                     }
                 }
+                if flexible_integer(&arm.body) {
+                    literal_arms.push((arm, arm_names));
+                    continue;
+                }
                 let arm_type = expr(&arm.body, &arm_names, signatures, layouts, errors);
+                if let Some(previous) = &result {
+                    if Some(previous.clone()) != arm_type {
+                        errors.push(Diagnostic {
+                            message: "match arms must have the same type".into(),
+                            span: None,
+                        });
+                    }
+                } else {
+                    result = arm_type;
+                }
+            }
+            for (arm, arm_names) in literal_arms {
+                let arm_type =
+                    expect_type(&arm.body, result.as_ref(), &arm_names, signatures, layouts, errors);
                 if let Some(previous) = &result {
                     if Some(previous.clone()) != arm_type {
                         errors.push(Diagnostic {
@@ -3015,7 +3060,7 @@ fn expr(
                     });
                 }
                 for (index, (argument, expected)) in arguments.iter().zip(parameters).enumerate() {
-                    let actual = expr(argument, names, signatures, layouts, errors);
+                    let actual = expect_type(argument, Some(expected), names, signatures, layouts, errors);
                     if actual.as_ref() != Some(expected) {
                         errors.push(Diagnostic {
                             message: format!(
@@ -3061,7 +3106,7 @@ fn expr(
                     for (index, (argument, expected)) in
                         arguments.iter().zip(&signature.parameters).enumerate()
                     {
-                        let actual = expr(argument, names, signatures, layouts, errors);
+                        let actual = expect_type(argument, Some(expected), names, signatures, layouts, errors);
                         if actual.as_ref() != Some(expected) {
                             errors.push(Diagnostic {
                                 message: format!(
@@ -3101,8 +3146,8 @@ fn expr(
                     });
                     return Some(Type::List(Box::new(Type::I32)));
                 }
-                let start = expr(&arguments[0], names, signatures, layouts, errors);
-                let end = expr(&arguments[1], names, signatures, layouts, errors);
+                let (start, end) =
+                    operand_types(&arguments[0], &arguments[1], names, signatures, layouts, errors);
                 return match (start, end) {
                     (Some(Type::I32), Some(Type::I32)) => Some(Type::List(Box::new(Type::I32))),
                     (Some(Type::I64), Some(Type::I64)) => Some(Type::List(Box::new(Type::I64))),
@@ -3423,9 +3468,19 @@ fn expr(
                             (names.get(receiver), signatures.get(method))
                         {
                             let mut argument_types = vec![Some(receiver_type.clone())];
-                            argument_types.extend(arguments.iter().map(|argument| {
-                                expr(argument, names, signatures, layouts, errors)
-                            }));
+                            // The receiver is parameter 0.
+                            argument_types.extend(arguments.iter().enumerate().map(
+                                |(index, argument)| {
+                                    expect_type(
+                                        argument,
+                                        method_signature.parameters.get(index + 1),
+                                        names,
+                                        signatures,
+                                        layouts,
+                                        errors,
+                                    )
+                                },
+                            ));
                             if argument_types.len() != method_signature.parameters.len() {
                                 errors.push(Diagnostic {
                                     message: format!(
@@ -3475,7 +3530,17 @@ fn expr(
                 }
                 let argument_types: Vec<_> = arguments
                     .iter()
-                    .map(|argument| expr(argument, names, signatures, layouts, errors))
+                    .enumerate()
+                    .map(|(index, argument)| {
+                        expect_type(
+                            argument,
+                            signature.parameters.get(index),
+                            names,
+                            signatures,
+                            layouts,
+                            errors,
+                        )
+                    })
                     .collect();
                 for (index, (argument_type, parameter_type)) in
                     argument_types.iter().zip(&signature.parameters).enumerate()
@@ -3517,7 +3582,14 @@ fn expr(
             }
             let field_types: Vec<_> = fields
                 .iter()
-                .map(|(_, value)| expr(value, names, signatures, layouts, errors))
+                .map(|(field, value)| {
+                    let expected = layout
+                        .fields
+                        .iter()
+                        .find(|(name, _)| name == field)
+                        .map(|(_, ty)| ty);
+                    expect_type(value, expected, names, signatures, layouts, errors)
+                })
                 .collect();
             for (field, ty) in &layout.fields {
                 match fields.iter().position(|(given, _)| given == field) {
@@ -3578,7 +3650,7 @@ fn expr(
             (Some(Type::List(element)), Some(Type::I32)) => Some(*element),
             (Some(Type::Map(key, value)), Some(index)) if *key == index => Some(*value),
             (Some(Type::Tuple(elements)), Some(Type::I32)) => {
-                let Expr::Int(index, _) = unlocated(index) else {
+                let Expr::Int(index, ..) = unlocated(index) else {
                     errors.push(Diagnostic {
                         message: "tuple index must be a constant integer".into(),
                         span: None,
@@ -3620,8 +3692,7 @@ fn expr(
             }
         },
         Expr::Compare(left, operator, right) => {
-            let left = expr(left, names, signatures, layouts, errors);
-            let right = expr(right, names, signatures, layouts, errors);
+            let (left, right) = operand_types(left, right, names, signatures, layouts, errors);
             if left != right {
                 errors.push(Diagnostic {
                     message: "comparison operands must have same type".into(),
@@ -3638,8 +3709,8 @@ fn expr(
             Some(Type::Bool)
         }
         Expr::Binary(left, operator, right, operator_span) => {
-            let left_type = expr(left, names, signatures, layouts, errors);
-            let right_type = expr(right, names, signatures, layouts, errors);
+            let (left_type, right_type) =
+                operand_types(left, right, names, signatures, layouts, errors);
             if *operator == '+' && left_type == Some(Type::String) && right_type == Some(Type::String) {
                 return Some(Type::String);
             }
@@ -3653,7 +3724,7 @@ fn expr(
                     message: "arithmetic operands require integers".into(),
                     span: Some(*operator_span),
                 });
-            } else if *operator == '/' && matches!(unlocated(right), Expr::Int(0, _)) {
+            } else if *operator == '/' && matches!(unlocated(right), Expr::Int(0, ..)) {
                 errors.push(Diagnostic {
                     message: "division by zero".into(),
                     span: Some(*operator_span),
@@ -3669,6 +3740,184 @@ fn expr(
     }
 }
 
+thread_local! {
+    /// Unsuffixed integer literals the checker typed as `i64` because their
+    /// context required it, by node address. check_with_stats writes `i64`
+    /// into exactly these nodes once checking succeeds, so codegen emits each
+    /// literal at the type it was checked as.
+    static WIDENED_LITERALS: std::cell::RefCell<HashSet<usize>> =
+        std::cell::RefCell::new(HashSet::new());
+}
+
+/// An expression built only from unsuffixed integer literals, such as `5`,
+/// `-1` or `2 * 3`. Its integer type can come from where it is used.
+fn flexible_integer(expression: &Expr) -> bool {
+    match unlocated(expression) {
+        Expr::Int(_, Type::I32, false) => true,
+        Expr::Neg(inner) => flexible_integer(inner),
+        Expr::Binary(left, _, right, _) => flexible_integer(left) && flexible_integer(right),
+        _ => false,
+    }
+}
+
+fn widen_literals(expression: &Expr) {
+    match unlocated(expression) {
+        literal @ Expr::Int(..) => {
+            WIDENED_LITERALS.with(|widened| {
+                widened.borrow_mut().insert(literal as *const Expr as usize)
+            });
+        }
+        Expr::Neg(inner) => widen_literals(inner),
+        Expr::Binary(left, _, right, _) => {
+            widen_literals(left);
+            widen_literals(right);
+        }
+        _ => {}
+    }
+}
+
+/// Type an expression whose context requires `expected`. An unsuffixed
+/// integer literal, or arithmetic on only such literals, takes an expected
+/// `i64`, so `i < 10` and `let n: i64 = 1` need no suffix. Anything else is
+/// typed as usual and the caller compares. Two typed integer values of
+/// different types still never mix.
+fn expect_type(
+    expression: &Expr,
+    expected: Option<&Type>,
+    names: &HashMap<String, (Type, bool)>,
+    signatures: &HashMap<String, FunctionSignature>,
+    layouts: &HashMap<String, StructLayout>,
+    errors: &mut Vec<Diagnostic>,
+) -> Option<Type> {
+    if expected == Some(&Type::I64) && flexible_integer(expression) {
+        widen_literals(expression);
+        return Some(Type::I64);
+    }
+    expr(expression, names, signatures, layouts, errors)
+}
+
+/// Type the two operands of an arithmetic or comparison operator, letting a
+/// literal side take the other side's type.
+fn operand_types(
+    left: &Expr,
+    right: &Expr,
+    names: &HashMap<String, (Type, bool)>,
+    signatures: &HashMap<String, FunctionSignature>,
+    layouts: &HashMap<String, StructLayout>,
+    errors: &mut Vec<Diagnostic>,
+) -> (Option<Type>, Option<Type>) {
+    if flexible_integer(left) && !flexible_integer(right) {
+        let right_type = expr(right, names, signatures, layouts, errors);
+        let left_type = expect_type(left, right_type.as_ref(), names, signatures, layouts, errors);
+        (left_type, right_type)
+    } else {
+        let left_type = expr(left, names, signatures, layouts, errors);
+        let right_type = expect_type(right, left_type.as_ref(), names, signatures, layouts, errors);
+        (left_type, right_type)
+    }
+}
+
+/// Write `i64` into the literals the checker widened.
+fn apply_widened_literals(statements: &mut [Stmt], widened: &HashSet<usize>) {
+    for statement in statements {
+        match statement {
+            Stmt::While { condition, body } => {
+                apply_widened_expr(condition, widened);
+                apply_widened_literals(body, widened);
+            }
+            Stmt::For {
+                init,
+                condition,
+                step,
+                body,
+            } => {
+                apply_widened_literals(std::slice::from_mut(&mut **init), widened);
+                apply_widened_expr(condition, widened);
+                apply_widened_literals(std::slice::from_mut(&mut **step), widened);
+                apply_widened_literals(body, widened);
+            }
+            Stmt::ForIn { iterable, body, .. } => {
+                apply_widened_expr(iterable, widened);
+                apply_widened_literals(body, widened);
+            }
+            Stmt::If {
+                condition,
+                then_body,
+                else_body,
+            } => {
+                apply_widened_expr(condition, widened);
+                apply_widened_literals(then_body, widened);
+                apply_widened_literals(else_body, widened);
+            }
+            Stmt::Let { value, .. }
+            | Stmt::Assign { value, .. }
+            | Stmt::Return(value)
+            | Stmt::Expr(value)
+            | Stmt::Panic { value, .. } => apply_widened_expr(value, widened),
+            Stmt::IndexAssign { base, index, value } => {
+                apply_widened_expr(base, widened);
+                apply_widened_expr(index, widened);
+                apply_widened_expr(value, widened);
+            }
+            Stmt::TryCatch {
+                body, catch_body, ..
+            } => {
+                apply_widened_literals(body, widened);
+                apply_widened_literals(catch_body, widened);
+            }
+            Stmt::Stop | Stmt::Skip => {}
+        }
+    }
+}
+
+fn apply_widened_expr(expression: &mut Expr, widened: &HashSet<usize>) {
+    let address = expression as *const Expr as usize;
+    match expression {
+        Expr::Int(_, ty, _) if widened.contains(&address) => *ty = Type::I64,
+        Expr::Located(inner, _) | Expr::Neg(inner) | Expr::Not(inner) => {
+            apply_widened_expr(inner, widened)
+        }
+        Expr::Field { base, .. } => apply_widened_expr(base, widened),
+        Expr::Closure { body, .. } => apply_widened_expr(body, widened),
+        Expr::Call { arguments, .. }
+        | Expr::Tuple(arguments)
+        | Expr::List(arguments, _)
+        | Expr::EnumVariant { arguments, .. } => {
+            for argument in arguments {
+                apply_widened_expr(argument, widened);
+            }
+        }
+        Expr::Map(items, _) => {
+            for (key, value) in items {
+                apply_widened_expr(key, widened);
+                apply_widened_expr(value, widened);
+            }
+        }
+        Expr::Match { subject, arms } => {
+            apply_widened_expr(subject, widened);
+            for arm in arms {
+                apply_widened_expr(&mut arm.body, widened);
+            }
+        }
+        Expr::StructLiteral { fields, .. } => {
+            for (_, value) in fields {
+                apply_widened_expr(value, widened);
+            }
+        }
+        Expr::Index { base, index, .. } => {
+            apply_widened_expr(base, widened);
+            apply_widened_expr(index, widened);
+        }
+        Expr::Logical(left, _, right)
+        | Expr::Compare(left, _, right)
+        | Expr::Binary(left, _, right, _) => {
+            apply_widened_expr(left, widened);
+            apply_widened_expr(right, widened);
+        }
+        _ => {}
+    }
+}
+
 fn typed_literal(
     value: &Expr,
     annotation: &Option<Type>,
@@ -3678,6 +3927,18 @@ fn typed_literal(
     errors: &mut Vec<Diagnostic>,
 ) -> Option<Type> {
     match (annotation, unlocated(value)) {
+        (Some(Type::I64), _) if flexible_integer(value) => {
+            widen_literals(value);
+            Some(Type::I64)
+        }
+        (Some(Type::List(element)), Expr::List(elements, _))
+            if **element == Type::I64
+                && !elements.is_empty()
+                && elements.iter().all(flexible_integer) =>
+        {
+            elements.iter().for_each(widen_literals);
+            Some(Type::List(element.clone()))
+        }
         (Some(Type::List(element)), Expr::List(elements, _)) if elements.is_empty() => {
             Some(Type::List(element.clone()))
         }
@@ -3751,7 +4012,7 @@ fn constant_arithmetic_overflows(
     right: &Expr,
     ty: Option<&Type>,
 ) -> bool {
-    let (Expr::Int(left, _), Expr::Int(right, _)) = (unlocated(left), unlocated(right)) else {
+    let (Expr::Int(left, ..), Expr::Int(right, ..)) = (unlocated(left), unlocated(right)) else {
         return false;
     };
     match ty {
@@ -3781,7 +4042,7 @@ fn constant_arithmetic_overflows(
 }
 
 fn constant_negation_overflows(value: &Expr, ty: Option<&Type>) -> bool {
-    let Expr::Int(value, _) = unlocated(value) else {
+    let Expr::Int(value, ..) = unlocated(value) else {
         return false;
     };
     match ty {

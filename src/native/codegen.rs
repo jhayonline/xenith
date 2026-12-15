@@ -272,7 +272,7 @@ fn capture_expr_type(
 ) -> Option<Type> {
     match expression {
         Expr::Located(inner, _) => capture_expr_type(inner, scope, signatures, layouts),
-        Expr::Int(_, ty) => Some(ty.clone()),
+        Expr::Int(_, ty, _) => Some(ty.clone()),
         Expr::Float(_) => Some(Type::Float),
         Expr::Bool(_) => Some(Type::Bool),
         Expr::Null => Some(Type::Null),
@@ -464,7 +464,7 @@ fn collect_closure_expr(
             collect_closure_expr(right, out, captures, scope);
         }
         Expr::Interpolated(_, _)
-        | Expr::Int(_, _)
+        | Expr::Int(..)
         | Expr::Float(_)
         | Expr::Bool(_)
         | Expr::Null
@@ -1964,7 +1964,7 @@ fn lower_for_in(
         value: Expr::Binary(
             Box::new(Expr::Name(index_name.clone())),
             '+',
-            Box::new(Expr::Int(1, Type::I32)),
+            Box::new(Expr::Int(1, Type::I32, true)),
             Span::new(0, 0),
         ),
     };
@@ -2403,7 +2403,7 @@ fn lower_inner(
 ) -> (Vec<Value>, Type) {
     match x {
         Expr::Located(inner, _) => lower(b, inner, v, ids, m, l),
-        Expr::Int(n, t) => (vec![b.ins().iconst(flat(t, l)[0], *n)], t.clone()),
+        Expr::Int(n, t, _) => (vec![b.ins().iconst(flat(t, l)[0], *n)], t.clone()),
         Expr::Float(value) => (vec![b.ins().f64const(*value)], Type::Float),
         Expr::Bool(value) => (
             vec![b.ins().iconst(types::I8, i64::from(*value))],
@@ -3073,7 +3073,7 @@ fn lower_inner(
                     (*value, pointer)
                 }
                 Type::Tuple(elements) => {
-                    let Expr::Int(position, _) = unlocated(index_expr) else {
+                    let Expr::Int(position, ..) = unlocated(index_expr) else {
                         unreachable!()
                     };
                     let position = usize::try_from(*position).unwrap_or(0);
@@ -6688,7 +6688,7 @@ fn infer_lowered_type(
 ) -> Type {
     match expression {
         Expr::Located(inner, _) => infer_lowered_type(inner, values, ids, layouts),
-        Expr::Int(_, ty) => ty.clone(),
+        Expr::Int(_, ty, _) => ty.clone(),
         Expr::Null => Type::Null,
         Expr::Float(_) => Type::Float,
         Expr::Tuple(items) => Type::Tuple(

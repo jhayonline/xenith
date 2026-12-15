@@ -626,7 +626,7 @@ fn namespace_expr(
         Expr::Located(inner, _) => {
             namespace_expr(inner, namespace, exported_functions, exported_types);
         }
-        Expr::Int(_, ty) => namespace_type(ty, namespace, exported_types),
+        Expr::Int(_, ty, _) => namespace_type(ty, namespace, exported_types),
         Expr::List(values, _) | Expr::Tuple(values) => {
             for value in values {
                 namespace_expr(value, namespace, exported_functions, exported_types);
