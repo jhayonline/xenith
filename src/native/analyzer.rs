@@ -53,6 +53,10 @@ pub struct IndexedModule {
     pub source: String,
     pub analysis: Analysis,
     pub program: Option<Program>,
+    /// The module's imports. They come from the program when the source
+    /// parses, and otherwise from its `grab` statements alone, so a module
+    /// being edited still sees what it imports.
+    pub imports: Vec<syntax::Import>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -96,11 +100,10 @@ impl WorkspaceIndex {
     fn load_imported_modules(&mut self) {
         let mut pending: Vec<PathBuf> = self.modules.keys().cloned().collect();
         while let Some(path) = pending.pop() {
-            let Some(program) = self.modules.get(&path).and_then(|module| module.program.clone())
-            else {
+            let Some(imports) = self.modules.get(&path).map(|module| module.imports.clone()) else {
                 continue;
             };
-            for import in &program.imports {
+            for import in &imports {
                 let Some(target) = resolve_import_path(&path, &import.path) else {
                     continue;
                 };
@@ -119,6 +122,10 @@ impl WorkspaceIndex {
         let path = canonical_or_original(&path);
         let analysis = Analysis::new(&path, &source);
         let program = syntax::parse(&path, &source).ok();
+        let imports = program.as_ref().map_or_else(
+            || salvage_imports(&path, &analysis.tokens, &source),
+            |program| program.imports.clone(),
+        );
         self.modules.insert(
             path.clone(),
             IndexedModule {
@@ -126,6 +133,7 @@ impl WorkspaceIndex {
                 source,
                 analysis,
                 program,
+                imports,
             },
         );
     }
@@ -161,7 +169,10 @@ impl WorkspaceIndex {
                 symbol.name == *target_name
                     && matches!(
                         symbol.kind,
-                        SymbolKind::FUNCTION | SymbolKind::STRUCT | SymbolKind::ENUM
+                        SymbolKind::FUNCTION
+                            | SymbolKind::STRUCT
+                            | SymbolKind::ENUM
+                            | SymbolKind::CONSTANT
                     )
             })?;
             return Some((module, symbol));
@@ -488,10 +499,10 @@ impl WorkspaceIndex {
                 }
                 return standard_items(&import.path);
             }
-            let Some(Type::Named(type_name)) =
-                infer_member_receiver_type(self, module, receiver, offset)
-            else {
-                return Vec::new();
+            let type_name = match infer_member_receiver_type(self, module, receiver, offset) {
+                Some(Type::Named(type_name)) => type_name,
+                Some(other) => return builtin_methods(&other),
+                None => return Vec::new(),
             };
             let Some((owner, actual_type)) = self.resolve_type_module(module, &type_name) else {
                 return Vec::new();
@@ -524,7 +535,7 @@ impl WorkspaceIndex {
             .filter(|symbol| {
                 matches!(
                     symbol.kind,
-                    SymbolKind::FUNCTION | SymbolKind::STRUCT | SymbolKind::ENUM
+                    SymbolKind::FUNCTION | SymbolKind::STRUCT | SymbolKind::ENUM | SymbolKind::CONSTANT
                 )
             })
             .map(|symbol| {
@@ -606,6 +617,23 @@ impl WorkspaceIndex {
                 }
             }
             return None;
+        }
+        if module
+            .analysis
+            .tokens
+            .get(index + 1)
+            .is_some_and(|next| next.text == ":")
+            && index
+                .checked_sub(1)
+                .is_some_and(|previous| matches!(module.analysis.tokens[previous].text.as_str(), "{" | ","))
+        {
+            if let Some(open) = enclosing_opener(&module.analysis.tokens, index)
+                .filter(|open| module.analysis.tokens[*open].text == "{")
+            {
+                if let Some((owner, structure)) = self.literal_struct(module, open, 0) {
+                    return self.field_id(owner, &structure, &token.text);
+                }
+            }
         }
         if token_is_struct_literal_field(&module.analysis.tokens, index) {
             if let Some((type_name, type_offset)) =
@@ -689,11 +717,15 @@ impl WorkspaceIndex {
                     symbol.name == token.text
                         && matches!(
                             symbol.kind,
-                            SymbolKind::FUNCTION | SymbolKind::STRUCT | SymbolKind::ENUM
+                            SymbolKind::FUNCTION
+                                | SymbolKind::STRUCT
+                                | SymbolKind::ENUM
+                                | SymbolKind::CONSTANT
                         )
                 })
             })
             .map(|symbol| symbol_id(module, symbol))
+            .or_else(|| self.variant_id(module, index))
     }
 
     fn imported_symbol(
@@ -720,6 +752,10 @@ impl WorkspaceIndex {
                         .enums
                         .iter()
                         .any(|item| item.name == name && item.exported),
+                    SymbolKind::CONSTANT => program
+                        .constants
+                        .iter()
+                        .any(|item| item.name == name && item.exported),
                     _ => false,
                 }
         })?;
@@ -735,7 +771,7 @@ impl WorkspaceIndex {
         if let Some(symbol) = module.analysis.definition(name, offset) {
             if matches!(
                 symbol.kind,
-                SymbolKind::FUNCTION | SymbolKind::STRUCT | SymbolKind::ENUM
+                SymbolKind::FUNCTION | SymbolKind::STRUCT | SymbolKind::ENUM | SymbolKind::CONSTANT
             ) {
                 return Some(symbol_id(module, symbol));
             }
@@ -814,6 +850,644 @@ impl WorkspaceIndex {
     }
 }
 
+/// A type together with the module whose names it is written in.
+type TypeIn<'a> = (&'a IndexedModule, Type);
+
+const KEYWORDS: &[&str] = &[
+    "function", "fn", "struct", "enum", "let", "mut", "if", "else", "while", "for", "in",
+    "return", "match", "grab", "from", "true", "false", "null", "break", "continue", "const",
+    "export", "try", "catch", "panic", "as",
+];
+
+impl WorkspaceIndex {
+    /// The struct or enum that `name` refers to when written in `from`: the
+    /// module that declares it and its name there.
+    fn declared_type<'a>(
+        &'a self,
+        from: &'a IndexedModule,
+        name: &str,
+    ) -> Option<(&'a IndexedModule, String)> {
+        let declares = |module: &IndexedModule, name: &str| {
+            module.program.as_ref().is_some_and(|program| {
+                program.structs.iter().any(|item| item.name == name)
+                    || program.enums.iter().any(|item| item.name == name)
+            })
+        };
+        if declares(from, name) {
+            return Some((from, name.to_owned()));
+        }
+        for import in &from.imports {
+            let original = if let Some(binding) =
+                import.names.iter().find(|binding| binding.local == name)
+            {
+                binding.original.clone()
+            } else if let Some(rest) = import
+                .namespace
+                .as_ref()
+                .and_then(|namespace| name.strip_prefix(&format!("{namespace}__")))
+            {
+                rest.to_owned()
+            } else {
+                continue;
+            };
+            let target = self
+                .modules
+                .get(&resolve_import_path(&from.path, &import.path)?)?;
+            return declares(target, &original).then_some((target, original));
+        }
+        None
+    }
+
+    /// A function callable as `name` from `module`, with the module declaring it.
+    fn function_named<'a>(
+        &'a self,
+        module: &'a IndexedModule,
+        name: &str,
+    ) -> Option<(&'a IndexedModule, &'a Function)> {
+        if let Some(function) = module
+            .program
+            .as_ref()
+            .and_then(|program| program.functions.iter().find(|item| item.name == name))
+        {
+            return Some((module, function));
+        }
+        for import in &module.imports {
+            let Some(binding) = import.names.iter().find(|binding| binding.local == name) else {
+                continue;
+            };
+            let target = self
+                .modules
+                .get(&resolve_import_path(&module.path, &import.path)?)?;
+            let function = target
+                .program
+                .as_ref()?
+                .functions
+                .iter()
+                .find(|item| item.name == binding.original && item.exported)?;
+            return Some((target, function));
+        }
+        None
+    }
+
+    /// The type the expression starting at token `start` must have, read from
+    /// what surrounds it: a struct literal field, a list or tuple element, a
+    /// call argument, an annotated `let` or `const`, a `return`, or a closure
+    /// body. It works on tokens, so it still answers while the buffer is being
+    /// edited and does not parse.
+    fn expected_type<'a>(
+        &'a self,
+        module: &'a IndexedModule,
+        start: usize,
+        depth: usize,
+    ) -> Option<TypeIn<'a>> {
+        if depth > 32 {
+            return None;
+        }
+        let tokens = &module.analysis.tokens;
+        let text = |index: usize| tokens.get(index).map(|token| token.text.as_str());
+        let previous = tokens.get(start.checked_sub(1)?)?;
+        match previous.text.as_str() {
+            ":" => {
+                let key = start.checked_sub(2)?;
+                if !is_identifier(&tokens[key].text)
+                    || !matches!(key.checked_sub(1).and_then(text), Some("{" | ","))
+                {
+                    return None;
+                }
+                let open = enclosing_opener(tokens, key)?;
+                if tokens[open].text != "{" {
+                    return None;
+                }
+                let (owner, name) = self.literal_struct(module, open, depth + 1)?;
+                let field = struct_in(owner, &name)?
+                    .fields
+                    .iter()
+                    .find(|field| field.name == tokens[key].text)?;
+                Some((owner, field.ty.clone()))
+            }
+            ">" if start >= 2 && text(start - 2) == Some("=") && adjacent(tokens, start - 2) => {
+                // `fn(...) -> type => body`
+                let arrow = start - 2;
+                let from = (arrow.saturating_sub(64)..arrow).rev().find(|index| {
+                    text(*index) == Some("-")
+                        && text(index + 1) == Some(">")
+                        && adjacent(tokens, *index)
+                        && index.checked_sub(1).and_then(text) == Some(")")
+                })?;
+                Some((module, parse_type_between(tokens, from + 2, arrow)?))
+            }
+            "=" => {
+                if start >= 2 && adjacent(tokens, start - 2) {
+                    return None;
+                }
+                // `let name: type = value` and `const NAME: type = value`
+                let colon = (start.saturating_sub(64)..start - 1)
+                    .rev()
+                    .take_while(|index| !matches!(text(*index), Some(";" | "{" | "}" | "=")))
+                    .find(|index| text(*index) == Some(":"))?;
+                if !matches!(
+                    colon.checked_sub(2).and_then(text),
+                    Some("let" | "mut" | "const")
+                ) {
+                    return None;
+                }
+                Some((module, parse_type_between(tokens, colon + 1, start - 1)?))
+            }
+            "return" => enclosing_return_type(tokens, start).map(|ty| (module, ty)),
+            "[" => self.element_type(module, start - 1, depth),
+            "(" => self.argument_type(module, start - 1, 0, depth),
+            "," => {
+                let open = enclosing_opener(tokens, start - 1)?;
+                match tokens[open].text.as_str() {
+                    "[" => self.element_type(module, open, depth),
+                    "(" => {
+                        let position = (open + 1..start)
+                            .filter(|index| {
+                                text(*index) == Some(",")
+                                    && enclosing_opener(tokens, *index) == Some(open)
+                            })
+                            .count();
+                        self.argument_type(module, open, position, depth)
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn element_type<'a>(
+        &'a self,
+        module: &'a IndexedModule,
+        open: usize,
+        depth: usize,
+    ) -> Option<TypeIn<'a>> {
+        match self.expected_type(module, open, depth + 1)? {
+            (owner, Type::List(item)) => Some((owner, *item)),
+            _ => None,
+        }
+    }
+
+    /// The type of the `position`th item in the parenthesis at `open`: a call
+    /// argument, a variant payload or a tuple element.
+    fn argument_type<'a>(
+        &'a self,
+        module: &'a IndexedModule,
+        open: usize,
+        position: usize,
+        depth: usize,
+    ) -> Option<TypeIn<'a>> {
+        let tokens = &module.analysis.tokens;
+        let callee = open
+            .checked_sub(1)
+            .map(|index| &tokens[index])
+            .filter(|token| is_identifier(&token.text) && !KEYWORDS.contains(&token.text.as_str()));
+        if let Some(callee) = callee {
+            if open >= 2 && tokens[open - 2].text == "." {
+                return None;
+            }
+            if let Some((owner, function)) = self.function_named(module, &callee.text) {
+                return Some((owner, function.params.get(position)?.ty.clone()));
+            }
+            let (owner, Type::Named(name)) = self.expected_type(module, open - 1, depth + 1)?
+            else {
+                return None;
+            };
+            let (owner, name) = self.declared_type(owner, &name)?;
+            let variant = enum_in(owner, &name)?
+                .variants
+                .iter()
+                .find(|variant| variant.name == callee.text)?;
+            return Some((owner, variant.payload.get(position)?.clone()));
+        }
+        match self.expected_type(module, open, depth + 1)? {
+            (owner, Type::Tuple(items)) => Some((owner, items.get(position)?.clone())),
+            (owner, other) if position == 0 => Some((owner, other)),
+            _ => None,
+        }
+    }
+
+    /// The struct a literal opening at the `{` token `open` builds, whether it
+    /// is named (`General { ... }`) or takes its type from where it stands.
+    fn literal_struct<'a>(
+        &'a self,
+        module: &'a IndexedModule,
+        open: usize,
+        depth: usize,
+    ) -> Option<(&'a IndexedModule, String)> {
+        let tokens = &module.analysis.tokens;
+        let (owner, name) = match open.checked_sub(1).map(|index| &tokens[index]) {
+            Some(name) if is_identifier(&name.text) => {
+                let declaration = open >= 2
+                    && matches!(tokens[open - 2].text.as_str(), ">" | "struct" | "enum");
+                if declaration || KEYWORDS.contains(&name.text.as_str()) {
+                    return None;
+                }
+                let name = if open >= 3 && tokens[open - 2].text == "." {
+                    format!("{}__{}", tokens[open - 3].text, name.text)
+                } else {
+                    name.text.clone()
+                };
+                (module, name)
+            }
+            _ => match self.expected_type(module, open, depth + 1)? {
+                (owner, Type::Named(name)) => (owner, name),
+                _ => return None,
+            },
+        };
+        let (owner, name) = self.declared_type(owner, &name)?;
+        struct_in(owner, &name)?;
+        Some((owner, name))
+    }
+
+    /// The fields to offer when the cursor at `offset` is where a field name
+    /// goes in a struct literal, named or not. Fields already given are left out.
+    pub fn literal_fields(
+        &self,
+        path: &Path,
+        offset: usize,
+    ) -> Option<Vec<(String, String, CompletionItemKind)>> {
+        let module = self.modules.get(&canonical_or_original(path))?;
+        let tokens = &module.analysis.tokens;
+        let start = tokens.partition_point(|token| token.span.end <= offset);
+        let previous = start.checked_sub(1)?;
+        let open = match tokens[previous].text.as_str() {
+            "{" => previous,
+            "," => enclosing_opener(tokens, previous)?,
+            _ => return None,
+        };
+        if tokens[open].text != "{" {
+            return None;
+        }
+        let (owner, name) = self.literal_struct(module, open, 0)?;
+        let close = matching_brace(tokens, open).unwrap_or(tokens.len());
+        let given: Vec<&str> = (open + 1..close)
+            .filter(|index| {
+                tokens.get(index + 1).is_some_and(|token| token.text == ":")
+                    && matches!(tokens[index - 1].text.as_str(), "{" | ",")
+                    && enclosing_opener(tokens, *index) == Some(open)
+                    && tokens[*index].span.start != offset
+            })
+            .map(|index| tokens[index].text.as_str())
+            .collect();
+        Some(
+            struct_in(owner, &name)?
+                .fields
+                .iter()
+                .filter(|field| !given.contains(&field.name.as_str()))
+                .map(|field| {
+                    (
+                        field.name.clone(),
+                        format!("{}: {}", field.name, display_type(&field.ty)),
+                        CompletionItemKind::FIELD,
+                    )
+                })
+                .collect(),
+        )
+    }
+
+    /// Whether the cursor at `offset` is the value after `name:` in a struct
+    /// literal, rather than a type after `name:` in a declaration.
+    pub fn in_literal_value(&self, path: &Path, offset: usize) -> bool {
+        let Some(module) = self.modules.get(&canonical_or_original(path)) else {
+            return false;
+        };
+        let tokens = &module.analysis.tokens;
+        let start = tokens.partition_point(|token| token.span.end <= offset);
+        start >= 3
+            && tokens[start - 1].text == ":"
+            && matches!(tokens[start - 3].text.as_str(), "{" | ",")
+            && enclosing_opener(tokens, start - 2)
+                .filter(|open| tokens[*open].text == "{")
+                .and_then(|open| self.literal_struct(module, open, 0))
+                .is_some()
+    }
+
+    /// The variants of the enum expected where the cursor at `offset` starts
+    /// an expression, so `mods: [` offers `Super` and `Shift`.
+    pub fn expected_variants(
+        &self,
+        path: &Path,
+        offset: usize,
+    ) -> Vec<(String, String, CompletionItemKind)> {
+        let Some(module) = self.modules.get(&canonical_or_original(path)) else {
+            return Vec::new();
+        };
+        let start = module
+            .analysis
+            .tokens
+            .partition_point(|token| token.span.end <= offset);
+        let Some((owner, Type::Named(name))) = self.expected_type(module, start, 0) else {
+            return Vec::new();
+        };
+        let Some((owner, name)) = self.declared_type(owner, &name) else {
+            return Vec::new();
+        };
+        let Some(enumeration) = enum_in(owner, &name) else {
+            return Vec::new();
+        };
+        enumeration
+            .variants
+            .iter()
+            .map(|variant| {
+                (
+                    variant.name.clone(),
+                    variant_detail(&enumeration.name, variant),
+                    CompletionItemKind::ENUM_MEMBER,
+                )
+            })
+            .collect()
+    }
+
+    /// A bare variant such as `Left` resolved through the type expected where
+    /// it stands, or failing that, through the enums the module can see.
+    fn variant_id(&self, module: &IndexedModule, index: usize) -> Option<SymbolId> {
+        let token = &module.analysis.tokens[index];
+        if !is_identifier(&token.text) || KEYWORDS.contains(&token.text.as_str()) {
+            return None;
+        }
+        if let Some((owner, Type::Named(name))) = self.expected_type(module, index, 0) {
+            if let Some((owner, name)) = self.declared_type(owner, &name) {
+                if let Some(id) = variant_symbol(owner, &name, &token.text) {
+                    return Some(id);
+                }
+            }
+        }
+        let local = module
+            .program
+            .iter()
+            .flat_map(|program| program.enums.iter().map(|item| (module, item)));
+        let imported = module
+            .imports
+            .iter()
+            .filter_map(|import| self.modules.get(&resolve_import_path(&module.path, &import.path)?))
+            .filter_map(|target| Some((target, target.program.as_ref()?)))
+            .flat_map(|(target, program)| {
+                program
+                    .enums
+                    .iter()
+                    .filter(|item| item.exported)
+                    .map(move |item| (target, item))
+            });
+        local
+            .chain(imported)
+            .find_map(|(owner, item)| variant_symbol(owner, &item.name, &token.text))
+    }
+
+    /// The symbol a name inside a string interpolation such as `{TERMINAL}`
+    /// refers to, for hover and go-to-definition.
+    pub fn symbol_named(&self, path: &Path, name: &str, offset: usize) -> Option<SymbolId> {
+        let module = self.modules.get(&canonical_or_original(path))?;
+        if let Some(symbol) = module.analysis.definition(name, offset) {
+            return Some(symbol_id(module, symbol));
+        }
+        for import in &module.imports {
+            if let Some(binding) = import.names.iter().find(|binding| binding.local == name) {
+                return self.imported_symbol(module, &import.path, &binding.original);
+            }
+        }
+        None
+    }
+}
+
+/// The imports of a module that does not parse, read by parsing each of its
+/// `grab ... from "path"` statements on its own.
+fn salvage_imports(path: &Path, tokens: &[NameToken], source: &str) -> Vec<syntax::Import> {
+    let mut imports = Vec::new();
+    for (index, token) in tokens.iter().enumerate() {
+        if token.text != "grab" {
+            continue;
+        }
+        let Some(target) = tokens[index + 1..]
+            .iter()
+            .take(256)
+            .position(|candidate| candidate.text == "from")
+            .map(|offset| index + 1 + offset + 1)
+            .and_then(|at| tokens.get(at))
+            .filter(|candidate| candidate.text.starts_with('"'))
+        else {
+            continue;
+        };
+        if let Ok(program) = syntax::parse(path, &source[token.span.start..target.span.end]) {
+            imports.extend(program.imports);
+        }
+    }
+    imports
+}
+
+fn struct_in<'a>(module: &'a IndexedModule, name: &str) -> Option<&'a Struct> {
+    module
+        .program
+        .as_ref()?
+        .structs
+        .iter()
+        .find(|item| item.name == name)
+}
+
+fn enum_in<'a>(module: &'a IndexedModule, name: &str) -> Option<&'a Enum> {
+    module
+        .program
+        .as_ref()?
+        .enums
+        .iter()
+        .find(|item| item.name == name)
+}
+
+fn variant_symbol(owner: &IndexedModule, enum_name: &str, variant: &str) -> Option<SymbolId> {
+    let enumeration = owner
+        .analysis
+        .symbols
+        .iter()
+        .find(|symbol| symbol.kind == SymbolKind::ENUM && symbol.name == enum_name)?;
+    owner
+        .analysis
+        .symbols
+        .iter()
+        .find(|symbol| {
+            symbol.kind == SymbolKind::ENUM_MEMBER
+                && symbol.name == variant
+                && enumeration.full_span.start <= symbol.span.start
+                && symbol.span.end <= enumeration.full_span.end
+        })
+        .map(|symbol| symbol_id(owner, symbol))
+}
+
+fn variant_detail(enum_name: &str, variant: &syntax::EnumVariant) -> String {
+    if variant.payload.is_empty() {
+        format!("{enum_name}::{}", variant.name)
+    } else {
+        format!(
+            "{enum_name}::{}({})",
+            variant.name,
+            variant
+                .payload
+                .iter()
+                .map(display_type)
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    }
+}
+
+/// Whether the token at `index` touches the next one, as the halves of `=>`,
+/// `->` and `==` do.
+fn adjacent(tokens: &[NameToken], index: usize) -> bool {
+    tokens
+        .get(index + 1)
+        .is_some_and(|next| tokens[index].span.end == next.span.start)
+}
+
+/// The nearest bracket, parenthesis or brace opened before `index` and not
+/// closed by then.
+fn enclosing_opener(tokens: &[NameToken], index: usize) -> Option<usize> {
+    let mut depth = 0usize;
+    for at in (0..index).rev() {
+        match tokens[at].text.as_str() {
+            ")" | "]" | "}" => depth += 1,
+            "(" | "[" | "{" => {
+                if depth == 0 {
+                    return Some(at);
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The declared result type of the function whose block body holds `start`.
+fn enclosing_return_type(tokens: &[NameToken], start: usize) -> Option<Type> {
+    let text = |index: usize| tokens.get(index).map(|token| token.text.as_str());
+    for keyword in (0..start)
+        .rev()
+        .filter(|index| matches!(text(*index), Some("function" | "fn")))
+    {
+        let mut at = keyword + 1;
+        if text(at).is_some_and(is_identifier) {
+            at += 1;
+        }
+        if text(at) != Some("(") {
+            continue;
+        }
+        let Some(close) = (at..tokens.len()).find(|index| {
+            text(*index) == Some(")") && enclosing_opener(tokens, *index) == Some(at)
+        }) else {
+            continue;
+        };
+        at = close + 1;
+        if text(at) != Some("-") || text(at + 1) != Some(">") {
+            continue;
+        }
+        at += 2;
+        let Some(ty) = parse_type_tokens(tokens, &mut at) else {
+            continue;
+        };
+        if text(at) != Some("{") {
+            continue;
+        }
+        if matching_brace(tokens, at).is_none_or(|end| at < start && start <= end) {
+            return Some(ty);
+        }
+    }
+    None
+}
+
+/// A type written in tokens `from..to`, which it must fill exactly.
+fn parse_type_between(tokens: &[NameToken], from: usize, to: usize) -> Option<Type> {
+    let mut at = from;
+    let ty = parse_type_tokens(&tokens[..to.min(tokens.len())], &mut at)?;
+    (at == to).then_some(ty)
+}
+
+fn parse_type_tokens(tokens: &[NameToken], at: &mut usize) -> Option<Type> {
+    let text = |index: usize| tokens.get(index).map(|token| token.text.as_str());
+    let name = text(*at)?.to_owned();
+    *at += 1;
+    let ty = match name.as_str() {
+        "list" | "map" | "tuple" if text(*at) == Some("<") => {
+            *at += 1;
+            let mut items = vec![parse_type_tokens(tokens, at)?];
+            while text(*at) == Some(",") {
+                *at += 1;
+                items.push(parse_type_tokens(tokens, at)?);
+            }
+            if text(*at) != Some(">") {
+                return None;
+            }
+            *at += 1;
+            match (name.as_str(), items.len()) {
+                ("list", 1) => Type::List(Box::new(items.remove(0))),
+                ("map", 2) => {
+                    let value = items.pop()?;
+                    Type::Map(Box::new(items.pop()?), Box::new(value))
+                }
+                ("tuple", _) => Type::Tuple(items),
+                _ => return None,
+            }
+        }
+        "fn" if text(*at) == Some("(") => {
+            *at += 1;
+            let mut parameters = Vec::new();
+            while text(*at) != Some(")") {
+                parameters.push(parse_type_tokens(tokens, at)?);
+                if text(*at) == Some(",") {
+                    *at += 1;
+                }
+            }
+            *at += 1;
+            let result = if text(*at) == Some("-") && text(*at + 1) == Some(">") {
+                *at += 2;
+                parse_type_tokens(tokens, at)?
+            } else {
+                Type::Null
+            };
+            Type::Function(parameters, Box::new(result))
+        }
+        "null" => Type::Null,
+        _ if is_identifier(&name) && !KEYWORDS.contains(&name.as_str()) => {
+            if text(*at) == Some(".") && text(*at + 1).is_some_and(is_identifier) {
+                let inner = text(*at + 1)?.to_owned();
+                *at += 2;
+                Type::Named(format!("{name}__{inner}"))
+            } else {
+                primitive_or_named_type(&name)
+            }
+        }
+        _ => return None,
+    };
+    if text(*at) == Some("?") {
+        *at += 1;
+    }
+    Some(ty)
+}
+
+/// The methods a list, string or map value offers: built-in operations that
+/// take the value as their first argument.
+fn builtin_methods(ty: &Type) -> Vec<(String, String, CompletionItemKind)> {
+    let methods: &[(&str, &str)] = match ty {
+        Type::List(_) => &[
+            ("len", "len() -> i32"),
+            ("append", "append(item) -> list"),
+            ("map", "map(fn(item) -> U) -> list<U>"),
+            ("filter", "filter(fn(item) -> bool) -> list"),
+            ("flat_map", "flat_map(fn(item) -> list<U>) -> list<U>"),
+            ("contains", "contains(item) -> bool"),
+        ],
+        Type::Map(_, _) => &[
+            ("len", "len() -> i32"),
+            ("contains", "contains(key) -> bool"),
+            ("remove", "remove(key) -> i32"),
+        ],
+        Type::String | Type::Bytes => &[("len", "len() -> i32")],
+        _ => &[],
+    };
+    methods
+        .iter()
+        .map(|(name, detail)| ((*name).to_owned(), (*detail).to_owned(), CompletionItemKind::METHOD))
+        .collect()
+}
+
 fn exported_items(module: &IndexedModule) -> Vec<(String, String, CompletionItemKind)> {
     let Some(program) = &module.program else {
         return Vec::new();
@@ -840,7 +1514,18 @@ fn exported_items(module: &IndexedModule) -> Vec<(String, String, CompletionItem
             CompletionItemKind::ENUM,
         ));
     }
+    for constant in program.constants.iter().filter(|item| item.exported) {
+        items.push((
+            constant.name.clone(),
+            constant_detail(constant),
+            CompletionItemKind::CONSTANT,
+        ));
+    }
     items
+}
+
+pub fn constant_detail(constant: &syntax::Constant) -> String {
+    format!("const {}: {}", constant.name, display_type(&constant.ty))
 }
 
 fn standard_items(path: &str) -> Vec<(String, String, CompletionItemKind)> {
@@ -1125,6 +1810,10 @@ fn infer_variable_type(
     let tokens = &module.analysis.tokens;
     let after = &tokens[index + 1..];
     if after.first().is_some_and(|token| token.text == ":") {
+        let mut at = index + 2;
+        if let Some(ty) = parse_type_tokens(tokens, &mut at) {
+            return Some(ty);
+        }
         return after
             .get(1)
             .map(|token| primitive_or_named_type(&token.text));
@@ -1697,6 +2386,24 @@ fn index_partial(tokens: &[NameToken], source: &str) -> Analysis {
                     Vec::new(),
                 ));
             }
+            "const" if tokens.get(index + 2).is_some_and(|token| token.text == ":") => {
+                let detail = format!("const {}", name.text);
+                symbols.push(Symbol {
+                    name: name.text.clone(),
+                    detail: detail.clone(),
+                    kind: SymbolKind::CONSTANT,
+                    span: name.span,
+                    full_span: name.span,
+                });
+                document_symbols.push(document_symbol(
+                    name.text.clone(),
+                    detail,
+                    SymbolKind::CONSTANT,
+                    name.span,
+                    name.span,
+                    Vec::new(),
+                ));
+            }
             "let" => {
                 let binding = if name.text == "mut" {
                     tokens.get(index + 2)
@@ -1774,20 +2481,7 @@ fn index_program(program: &Program, tokens: &[NameToken], source: &str) -> Analy
             let mut children = Vec::new();
             for variant in &enumeration.variants {
                 if let Some(span) = name_in_block(tokens, &enumeration.name, &variant.name) {
-                    let detail = if variant.payload.is_empty() {
-                        variant.name.clone()
-                    } else {
-                        format!(
-                            "{}({})",
-                            variant.name,
-                            variant
-                                .payload
-                                .iter()
-                                .map(display_type)
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        )
-                    };
+                    let detail = variant_detail(&enumeration.name, variant);
                     symbols.push(Symbol {
                         name: variant.name.clone(),
                         detail: detail.clone(),
@@ -1822,6 +2516,25 @@ fn index_program(program: &Program, tokens: &[NameToken], source: &str) -> Analy
                 children,
             ));
         }
+    }
+
+    for constant in &program.constants {
+        let detail = constant_detail(constant);
+        symbols.push(Symbol {
+            name: constant.name.clone(),
+            detail: detail.clone(),
+            kind: SymbolKind::CONSTANT,
+            span: constant.span,
+            full_span: constant.span,
+        });
+        document_symbols.push(document_symbol(
+            constant.name.clone(),
+            detail,
+            SymbolKind::CONSTANT,
+            constant.span,
+            constant.span,
+            Vec::new(),
+        ));
     }
 
     for function in &program.functions {
@@ -2314,6 +3027,35 @@ pub fn completion_words(analysis: &Analysis) -> Vec<(String, String, CompletionI
             CompletionItemKind::FUNCTION,
         ),
         (
+            "map",
+            "map(items, fn(item) -> U) -> list<U>: transform each item",
+            CompletionItemKind::FUNCTION,
+        ),
+        (
+            "filter",
+            "filter(items, fn(item) -> bool) -> list: keep matching items",
+            CompletionItemKind::FUNCTION,
+        ),
+        (
+            "flat_map",
+            "flat_map(items, fn(item) -> list<U>) -> list<U>: join the lists each item gives",
+            CompletionItemKind::FUNCTION,
+        ),
+        (
+            "range",
+            "range(start, end) -> list<i32>: start up to, not including, end",
+            CompletionItemKind::FUNCTION,
+        ),
+        (
+            "contains",
+            "contains(collection, item) -> bool",
+            CompletionItemKind::FUNCTION,
+        ),
+        ("const", "top-level constant", CompletionItemKind::KEYWORD),
+        ("export", "export a declaration", CompletionItemKind::KEYWORD),
+        ("try", "handle errors", CompletionItemKind::KEYWORD),
+        ("catch", "error handler", CompletionItemKind::KEYWORD),
+        (
             "std::env",
             "process arguments and environment",
             CompletionItemKind::MODULE,
@@ -2372,6 +3114,8 @@ fn completion_kind(kind: SymbolKind) -> CompletionItemKind {
         CompletionItemKind::FIELD
     } else if kind == SymbolKind::VARIABLE {
         CompletionItemKind::VARIABLE
+    } else if kind == SymbolKind::CONSTANT {
+        CompletionItemKind::CONSTANT
     } else {
         CompletionItemKind::TEXT
     }
@@ -2516,6 +3260,84 @@ mod tests {
             index.member_type(&path, "second", second_use),
             Some(Type::Named("User".into()))
         );
+    }
+
+    /// A config module in the shape OsXLand uses: anonymous struct literals,
+    /// bare variants, constants and a closure building a list.
+    fn config_workspace() -> (tempfile::TempDir, PathBuf, String, PathBuf) {
+        let root = tempfile::tempdir().unwrap();
+        let main = root.path().join("main.xen");
+        let library = root.path().join("lib.xen");
+        let library_source = "export enum Direction { Left, Right }\nexport enum Mod { Super, Shift }\nexport enum Action { Focus(Direction), Workspace(i32) }\nexport struct General { gaps_in: i32 = 8, gaps_out: i32 = 8 }\nexport struct Bind { mods: list<Mod>, key: string, action: Action }\nexport struct Config { general: General, binds: list<Bind> }\nexport function emit(config: Config) -> i32 { return 0 }\nexport const GAP: i32 = 4";
+        let main_source = "grab { Config, Bind, Direction, emit, GAP } from \"lib\"\nconst TERMINAL: string = \"Ghostty\"\nfunction main() -> i32 {\n    let sides: list<tuple<string, Direction>> = [(\"h\", Left), (\"l\", Right)]\n    echo(\"{TERMINAL}\")\n    return emit(Config {\n        general: { gaps_in: GAP, gaps_out: 10 },\n        binds: sides.flat_map(fn(side: tuple<string, Direction>) -> list<Bind> => [\n            { mods: [Super], key: side[0], action: Focus(side[1]) },\n        ]),\n    })\n}\n";
+        std::fs::write(&main, main_source).unwrap();
+        std::fs::write(&library, library_source).unwrap();
+        (root, main, main_source.to_owned(), library)
+    }
+
+    #[test]
+    fn anonymous_struct_literals_offer_and_resolve_their_fields() {
+        let (root, main, source, library) = config_workspace();
+        let index = WorkspaceIndex::from_roots(&[root.path().to_path_buf()], &HashMap::new());
+        let after_first = source.find("gaps_out: 10").unwrap();
+        let fields = index.literal_fields(&main, after_first).unwrap();
+        assert_eq!(fields.iter().map(|field| field.0.as_str()).collect::<Vec<_>>(), ["gaps_out"]);
+        let after_key = source.find("action: Focus").unwrap();
+        let fields = index.literal_fields(&main, after_key).unwrap();
+        assert_eq!(fields.iter().map(|field| field.0.as_str()).collect::<Vec<_>>(), ["action"]);
+        let id = index.symbol_at(&main, source.find("gaps_in").unwrap()).unwrap();
+        let (owner, symbol) = index.definition(&id).unwrap();
+        assert_eq!((owner.path.clone(), symbol.detail.as_str()), (canonical_or_original(&library), "gaps_in: i32"));
+    }
+
+    #[test]
+    fn bare_variants_take_their_enum_from_where_they_stand() {
+        let (root, main, source, _) = config_workspace();
+        let index = WorkspaceIndex::from_roots(&[root.path().to_path_buf()], &HashMap::new());
+        let detail = |needle: &str, skip: usize| {
+            let id = index.symbol_at(&main, source.find(needle).unwrap() + skip).unwrap();
+            index.definition(&id).unwrap().1.detail.clone()
+        };
+        assert_eq!(detail("Left)", 0), "Direction::Left");
+        assert_eq!(detail("[Super]", 1), "Mod::Super");
+        assert_eq!(detail("Focus(side", 0), "Action::Focus(Direction)");
+        let variants = |needle: &str| {
+            index
+                .expected_variants(&main, source.find(needle).unwrap() + needle.len())
+                .into_iter()
+                .map(|variant| variant.0)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(variants("{ mods: ["), ["Super", "Shift"]);
+        assert_eq!(variants("action: "), ["Focus", "Workspace"]);
+        assert_eq!(variants("(\"h\", "), ["Left", "Right"]);
+        assert!(index.in_literal_value(&main, source.find("Focus(side").unwrap()));
+    }
+
+    #[test]
+    fn constants_are_symbols_across_modules_and_in_interpolations() {
+        let (root, main, source, library) = config_workspace();
+        let index = WorkspaceIndex::from_roots(&[root.path().to_path_buf()], &HashMap::new());
+        let id = index.symbol_named(&main, "TERMINAL", source.find("{TERMINAL}").unwrap()).unwrap();
+        assert_eq!(index.definition(&id).unwrap().1.detail, "const TERMINAL: string");
+        let id = index.symbol_at(&main, source.find("GAP,").unwrap()).unwrap();
+        let (owner, symbol) = index.definition(&id).unwrap();
+        assert_eq!((owner.path.clone(), symbol.detail.as_str()), (canonical_or_original(&library), "const GAP: i32"));
+        let methods = index.completion_symbols(&main, Some("sides"), source.find("sides.flat_map").unwrap() + 6);
+        assert!(methods.iter().any(|method| method.0 == "flat_map"));
+    }
+
+    #[test]
+    fn an_unfinished_buffer_still_completes_from_its_imports() {
+        let (root, main, _, _) = config_workspace();
+        let mut index = WorkspaceIndex::from_roots(&[root.path().to_path_buf()], &HashMap::new());
+        let source = "grab { Config, Bind, emit } from \"lib\"\nfunction binds() -> list<Bind> {\n    return [{ mods: [Super, ], k\n";
+        index.upsert(main.clone(), source.to_owned());
+        assert!(index.modules[&canonical_or_original(&main)].program.is_none());
+        let variants = index.expected_variants(&main, source.find("Super, ").unwrap() + 7);
+        assert_eq!(variants.into_iter().map(|variant| variant.0).collect::<Vec<_>>(), ["Super", "Shift"]);
+        let fields = index.literal_fields(&main, source.len() - 2).unwrap();
+        assert_eq!(fields.into_iter().map(|field| field.0).collect::<Vec<_>>(), ["key", "action"]);
     }
 
     #[test]

@@ -373,6 +373,67 @@ fn token_at<'a>(
         .filter(|token| analyzer::is_identifier(&token.text))
 }
 
+/// The name under `offset` inside a `{...}` interpolation of a string
+/// literal, as a token of its own, so hover, go-to-definition and completion
+/// work there too. The name may be empty while it is being typed.
+fn interpolated_name(
+    analysis: &analyzer::Analysis,
+    source: &str,
+    offset: usize,
+) -> Option<analyzer::NameToken> {
+    let string = analysis.tokens.iter().find(|token| {
+        token.text.starts_with('"') && token.span.start < offset && offset < token.span.end
+    })?;
+    let inside = &source[string.span.start + 1..offset];
+    let open = inside.rfind('{')?;
+    if inside[open..].contains('}') {
+        return None;
+    }
+    let start = string.span.start + 1 + open + 1;
+    let end = source[start..string.span.end]
+        .find(|character: char| !(character == '_' || character.is_alphanumeric()))
+        .map_or(string.span.end, |length| start + length);
+    let text = &source[start..end];
+    (text.is_empty() || analyzer::is_identifier(text)).then(|| analyzer::NameToken {
+        text: text.to_owned(),
+        span: syntax::Span::new(start, end),
+    })
+}
+
+/// Completion items for `candidates` starting with `prefix`, with
+/// `preferred` ones (the variants the position expects) listed first.
+fn completion_items(
+    candidates: Vec<(String, String, CompletionItemKind)>,
+    prefix: &str,
+    replacement: Range,
+    preferred: &[String],
+) -> Vec<CompletionItem> {
+    candidates
+        .into_iter()
+        .filter(|(label, _, _)| label.starts_with(prefix))
+        .map(|(label, detail, kind)| CompletionItem {
+            sort_text: Some(format!(
+                "{}{label}",
+                if preferred.contains(&label) { 0 } else { 1 }
+            )),
+            preselect: preferred.contains(&label).then_some(true),
+            label: label.clone(),
+            kind: Some(kind),
+            detail: Some(detail.clone()),
+            documentation: Some(Documentation::MarkupContent(MarkupContent {
+                kind: MarkupKind::Markdown,
+                value: format!("```xenith\n{detail}\n```"),
+            })),
+            filter_text: Some(label.clone()),
+            text_edit: Some(CompletionTextEdit::Edit(TextEdit {
+                range: replacement,
+                new_text: label,
+            })),
+            ..Default::default()
+        })
+        .collect()
+}
+
 fn word_detail(
     analysis: &analyzer::Analysis,
     program: Option<&syntax::Program>,
@@ -518,6 +579,8 @@ impl LanguageServer for Backend {
                                     SemanticTokenType::TYPE,
                                     SemanticTokenType::VARIABLE,
                                     SemanticTokenType::PROPERTY,
+                                    SemanticTokenType::ENUM_MEMBER,
+                                    SemanticTokenType::VARIABLE,
                                 ],
                                 token_modifiers: vec![],
                             },
@@ -616,13 +679,18 @@ impl LanguageServer for Backend {
         let current = analysis
             .token_at(offset)
             .filter(|token| analyzer::is_identifier(&token.text));
-        let prefix = current
-            .map(|token| {
-                let end = offset.min(token.span.end);
-                source[token.span.start..source.floor_char_boundary(end)].to_owned()
+        let interpolated = interpolated_name(&analysis, &source, offset);
+        let prefix = interpolated
+            .as_ref()
+            .map(|token| source[token.span.start..offset].to_owned())
+            .or_else(|| {
+                current.map(|token| {
+                    let end = offset.min(token.span.end);
+                    source[token.span.start..source.floor_char_boundary(end)].to_owned()
+                })
             })
             .unwrap_or_default();
-        let replacement = current.map_or(
+        let replacement = interpolated.as_ref().or(current).map_or(
             Range::new(
                 params.text_document_position.position,
                 params.text_document_position.position,
@@ -648,6 +716,12 @@ impl LanguageServer for Backend {
             .last()
             .is_some_and(|token| matches!(token.text.as_str(), ":" | "->"));
         let cursor_token_start = current.map_or(offset, |token| token.span.start);
+        let type_context = type_context
+            && !self
+                .workspace
+                .read()
+                .await
+                .in_literal_value(&path, cursor_token_start);
         let before = analyzer::lex(&source)
             .into_iter()
             .filter(|token| token.span.end <= cursor_token_start)
@@ -657,17 +731,50 @@ impl LanguageServer for Backend {
             .filter(|token| token.text == ".")
             .and_then(|_| before.get(before.len().saturating_sub(2)))
             .map(|token| token.text.as_str());
+        let member_receiver = member_receiver.filter(|_| interpolated.is_none());
+        let cursor_offset = interpolated
+            .as_ref()
+            .map_or(cursor_token_start, |token| token.span.start);
+        if interpolated.is_none() && member_receiver.is_none() {
+            let fields = self
+                .workspace
+                .read()
+                .await
+                .literal_fields(&path, cursor_token_start);
+            if let Some(fields) = fields {
+                return Ok(Some(CompletionResponse::Array(completion_items(
+                    fields,
+                    &prefix,
+                    replacement,
+                    &[],
+                ))));
+            }
+        }
+        let preferred = if interpolated.is_none() && member_receiver.is_none() {
+            self.workspace
+                .read()
+                .await
+                .expected_variants(&path, cursor_token_start)
+        } else {
+            Vec::new()
+        };
         let mut candidates = analyzer::completion_words(&analysis);
-        let scoped = self
-            .workspace
-            .read()
-            .await
-            .completion_symbols(&path, member_receiver, offset);
+        let scoped =
+            self.workspace
+                .read()
+                .await
+                .completion_symbols(&path, member_receiver, cursor_offset);
         if member_receiver.is_some() {
             candidates = scoped;
         } else {
             candidates.extend(scoped);
         }
+        let preferred_labels: Vec<String> = preferred
+            .iter()
+            .map(|(label, _, _)| label.clone())
+            .collect();
+        candidates.retain(|(label, _, _)| !preferred_labels.contains(label));
+        candidates.extend(preferred);
         candidates.sort_by(|left, right| left.0.cmp(&right.0));
         candidates.dedup_by(|left, right| left.0 == right.0);
         let active_function = analysis
@@ -679,6 +786,7 @@ impl LanguageServer for Backend {
                     && offset <= symbol.full_span.end
             })
             .min_by_key(|symbol| symbol.full_span.end - symbol.full_span.start);
+        let type_context = type_context && preferred_labels.is_empty();
         candidates.retain(|(label, _, kind)| {
             if type_context {
                 return *kind == CompletionItemKind::TYPE_PARAMETER
@@ -699,25 +807,7 @@ impl LanguageServer for Backend {
                     && symbol.span.end <= scope.full_span.end
             })
         });
-        let items = candidates
-            .into_iter()
-            .filter(|(label, _, _)| label.starts_with(&prefix))
-            .map(|(label, detail, kind)| CompletionItem {
-                label: label.clone(),
-                kind: Some(kind),
-                detail: Some(detail.clone()),
-                documentation: Some(Documentation::MarkupContent(MarkupContent {
-                    kind: MarkupKind::Markdown,
-                    value: format!("```xenith\n{detail}\n```"),
-                })),
-                filter_text: Some(label.clone()),
-                text_edit: Some(CompletionTextEdit::Edit(TextEdit {
-                    range: replacement,
-                    new_text: label,
-                })),
-                ..Default::default()
-            })
-            .collect();
+        let items = completion_items(candidates, &prefix, replacement, &preferred_labels);
         Ok(Some(CompletionResponse::Array(items)))
     }
 
@@ -732,17 +822,25 @@ impl LanguageServer for Backend {
             .to_file_path()
             .unwrap_or_default();
         let analysis = analyzer::Analysis::new(&path, &source);
-        let Some(token) = token_at(&analysis, &source, position.position) else {
+        let offset = analyzer::position_offset(&source, position.position);
+        let Some(token) = token_at(&analysis, &source, position.position)
+            .cloned()
+            .or_else(|| interpolated_name(&analysis, &source, offset))
+        else {
             return Ok(None);
         };
         self.ensure_workspace().await;
         let contents = {
             let workspace = self.workspace.read().await;
-            workspace.symbol_at(&path, token.span.start).and_then(|id| {
-                workspace
-                    .definition(&id)
-                    .map(|(_, symbol)| format!("```xenith\n{}\n```", symbol.detail))
-            })
+            workspace
+                .symbol_at(&path, token.span.start)
+                .filter(|id| id.name == token.text)
+                .or_else(|| workspace.symbol_named(&path, &token.text, token.span.start))
+                .and_then(|id| {
+                    workspace
+                        .definition(&id)
+                        .map(|(_, symbol)| format!("```xenith\n{}\n```", symbol.detail))
+                })
         }
         .or_else(|| word_detail(&analysis, None, &token.text, token.span.start));
         Ok(contents.map(|value| Hover {
@@ -765,16 +863,22 @@ impl LanguageServer for Backend {
         };
         let path = uri.to_file_path().unwrap_or_default();
         let analysis = analyzer::Analysis::new(&path, &source);
-        let Some(token) = token_at(&analysis, &source, position.position) else {
+        let offset = analyzer::position_offset(&source, position.position);
+        let Some(token) = token_at(&analysis, &source, position.position)
+            .cloned()
+            .or_else(|| interpolated_name(&analysis, &source, offset))
+        else {
             return Ok(None);
         };
         self.ensure_workspace().await;
-        if let Some(id) = self
-            .workspace
-            .read()
-            .await
-            .symbol_at(&path, token.span.start)
-        {
+        let found = {
+            let workspace = self.workspace.read().await;
+            workspace
+                .symbol_at(&path, token.span.start)
+                .filter(|id| id.name == token.text)
+                .or_else(|| workspace.symbol_named(&path, &token.text, token.span.start))
+        };
+        if let Some(id) = found {
             if let Some((module, symbol)) = self.workspace.read().await.definition(&id) {
                 if let Ok(target_uri) = Url::from_file_path(&module.path) {
                     return Ok(Some(GotoDefinitionResponse::Scalar(Location {
@@ -894,40 +998,56 @@ impl LanguageServer for Backend {
         let keywords = [
             "function", "fn", "struct", "enum", "let", "mut", "if", "else", "while", "for", "in",
             "return", "match", "grab", "from", "true", "false", "null", "break", "continue",
+            "const", "export", "try", "catch", "as",
         ];
+        self.ensure_workspace().await;
+        let workspace = self.workspace.read().await;
         let mut tokens = Vec::new();
         for token in &analysis.tokens {
             if !analyzer::is_identifier(&token.text) {
                 continue;
             }
-            let kind = if keywords.contains(&token.text.as_str()) {
-                Some(0)
-            } else if analysis
-                .symbols
-                .iter()
-                .any(|symbol| symbol.span == token.span && symbol.kind == SymbolKind::FUNCTION)
-            {
-                Some(1)
-            } else if analysis.symbols.iter().any(|symbol| {
-                symbol.span == token.span
-                    && matches!(symbol.kind, SymbolKind::STRUCT | SymbolKind::ENUM)
-            }) {
-                Some(2)
-            } else if analysis
-                .symbols
-                .iter()
-                .any(|symbol| symbol.span == token.span && symbol.kind == SymbolKind::FIELD)
-            {
-                Some(4)
-            } else if analysis
-                .symbols
-                .iter()
-                .any(|symbol| symbol.span == token.span && symbol.kind == SymbolKind::VARIABLE)
-            {
-                Some(3)
-            } else {
-                None
-            };
+            let kind =
+                if keywords.contains(&token.text.as_str()) {
+                    Some(0)
+                } else if analysis
+                    .symbols
+                    .iter()
+                    .any(|symbol| symbol.span == token.span && symbol.kind == SymbolKind::FUNCTION)
+                {
+                    Some(1)
+                } else if analysis.symbols.iter().any(|symbol| {
+                    symbol.span == token.span
+                        && matches!(symbol.kind, SymbolKind::STRUCT | SymbolKind::ENUM)
+                }) {
+                    Some(2)
+                } else if analysis
+                    .symbols
+                    .iter()
+                    .any(|symbol| symbol.span == token.span && symbol.kind == SymbolKind::FIELD)
+                {
+                    Some(4)
+                } else if analysis.symbols.iter().any(|symbol| {
+                    symbol.span == token.span
+                        && matches!(symbol.kind, SymbolKind::VARIABLE | SymbolKind::CONSTANT)
+                }) {
+                    Some(3)
+                } else if analysis.symbols.iter().any(|symbol| {
+                    symbol.span == token.span && symbol.kind == SymbolKind::ENUM_MEMBER
+                }) {
+                    Some(5)
+                } else {
+                    // Uses: bare variants and constants resolve through the project.
+                    workspace.symbol_at(&path, token.span.start).and_then(|id| {
+                        if id.kind == format!("{:?}", SymbolKind::ENUM_MEMBER) {
+                            Some(5)
+                        } else if id.kind == format!("{:?}", SymbolKind::CONSTANT) {
+                            Some(6)
+                        } else {
+                            None
+                        }
+                    })
+                };
             let Some(kind) = kind else {
                 continue;
             };
