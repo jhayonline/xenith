@@ -59,10 +59,12 @@ Strings support `\"`, `\\`, `\n`, `\r`, and `\t` escapes. `{...}` inside a
 string interpolates an expression, such as `{name}`, `{bind.key}`, `{i + 1}` or
 `{len(items)}`, whose value is a `string`, `i32`, `i64`, `float` or `bool`.
 Write `{{` and `}}` for literal braces inside a string. A string literal cannot
-appear inside the braces. `+` joins two strings:
+appear inside the braces. `+` joins two strings, or two lists of the same
+type into a new list, leaving both unchanged:
 
 ```xenith
 let combo: string = mods + "+" + key
+let binds: list<Bind> = movement() + workspaces()
 ```
 
 `range(start, end)` is the list of integers from `start` up to, not including,
@@ -95,6 +97,27 @@ struct General { gaps_in: i32 = 8, gaps_out: i32 = 8, focus_follows_mouse: bool 
 
 let general: General = General { gaps_in: 4 }
 ```
+
+Where a struct is expected, such as a field, an argument, a list element or an
+annotated `let`, leave its name out and write only the braces. Fields left out
+take their defaults, and `{}` takes them all. The parts of a list, tuple or map
+literal likewise take the types their place expects, so enum variants need no
+prefix there either:
+
+```xenith
+enum Direction { Left, Down, Up, Right }
+struct Decoration { rounding: i32 = 10, border: string = "#ffffff" }
+struct Config { general: General = {}, decoration: Decoration = {}, keys: list<tuple<string, Direction>> = [] }
+
+let config: Config = {
+    general:    { gaps_in: 6, gaps_out: 10 },
+    decoration: { border: "#00d5ff" },
+    keys:       [("H", Left), ("L", Right)],
+}
+```
+
+Braces are a map wherever a map is expected, and everywhere the context does
+not ask for a struct.
 
 Generic functions and structs are specialized from concrete uses. Generic
 collection helpers can therefore work across element types:
