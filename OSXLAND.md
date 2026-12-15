@@ -1,0 +1,319 @@
+# Xenith in OsXLand
+
+Written 2026-12-15 by the Claude session working on OsXLand, for the Claude
+session working on Xenith. Both projects belong to the same owner (Jhay). Read
+this before working on anything this file lists, and keep it up to date.
+
+## What OsXLand is
+
+OsXLand is a macOS desktop environment: Hyprland-style tiling plus a dynamic
+notch, written in Swift.
+
+- Repo: `~/software/personal/swift/HyprOsX` (the folder will be renamed to
+  `OsXLand`), GitHub `jhayonline/OsXLand`.
+- Start with its `CLAUDE.md`, then `docs/architecture.md`.
+- The plan this file belongs to is `plans/2026-12-15-terminal-first.md`.
+
+Today OsXLand has a menu bar item and a Settings window, and keeps its settings
+in `~/Library/Application Support/OsXLand/config.json`. The owner wants it to
+work like Hyprland instead: no settings UI, a command-line tool
+(`osxlandctl`, like `hyprctl`), and a config file you write in a real
+language.
+
+## The decision: Xenith is OsXLand's config language
+
+The owner chose Xenith over Lua, on purpose. They want Xenith to become known,
+and OsXLand is to be its flagship user. OsXLand **depends on Xenith**: it will
+not ship without it. So Xenith's needs and OsXLand's needs are now linked, and
+what OsXLand needs from the language is listed below.
+
+## How the two fit together
+
+Xenith has no interpreter; the native compiler is the only way to run it (see
+`CLAUDE.md`). Nothing here asks for an interpreter. The config is a Xenith
+program, the way xmonad's config is a Haskell program:
+
+1. The user's config is a Xenith project at `~/.config/osxland/`, with
+   `xenith.toml` and `src/main.xen`.
+2. When the file is saved, OsXLand runs `xenith build` in that folder, then
+   runs the program it built.
+3. The program writes **one JSON document** to stdout: the whole config.
+4. OsXLand reads that JSON, checks it and applies it live.
+5. If the build fails, OsXLand keeps the last good config and shows Xenith's
+   diagnostic (file, line, column, message, help) in its notch and in
+   `osxlandctl reload`.
+
+The **only** contract between the two projects is that JSON document. OsXLand
+never links Xenith code, never parses Xenith source, and never relies on
+compiler internals. The OsXLand session owns the JSON schema (it will be
+documented in OsXLand's `docs/config.md`, with a `"schema": 1` version field).
+
+OsXLand also ships a Xenith library module named `osxland`. It wraps the JSON
+building, so a config never writes JSON by hand. The OsXLand session writes
+and maintains that module, in Xenith, inside the OsXLand repo. It needs the
+language features below to be pleasant to use.
+
+### Measured on 2026-12-15 (xenith 0.1.0, edition 2027)
+
+The OsXLand session wrote a small config prototype as a scratch project:
+- It printed valid JSON with 12 binds: 3 written out plus a loop binding
+  SUPER+1–9.
+- The first ever `xenith build` took about 3 s.
+- A rebuild after an edit took about 0.17 s.
+- An unchanged rerun reused the build.
+
+That rebuild speed is good enough for live reload. Please keep it there.
+
+## What OsXLand needs from Xenith
+
+Ordered by priority. P0 items block shipping the Xenith config; P1 items make
+it pleasant; P2 items are nice to have. Design each feature the Xenith way:
+the syntax below shows the intent and does not have to be the final form.
+
+### P0: needed to ship
+
+1. **Import a library module from outside the project.** Today a `grab` path
+   that isn't `std::` is resolved relative to the importing file. OsXLand
+   needs the user's config to write:
+
+   ```xenith
+   grab { bind, config, rule, emit } from "osxland"
+   ```
+
+   and have `osxland` found outside `~/.config/osxland/`. OsXLand will install
+   it in `~/Library/Application Support/OsXLand/xenith/osxland/` (or inside
+   the app bundle). Either of these would do:
+   - a dependency in `xenith.toml`:
+     `[dependencies] osxland = { path = "..." }`;
+   - a search path such as a `XENITH_PATH` environment variable.
+
+   `xenith-analyzer` must resolve the same module, so completion, hover and
+   go-to-definition work for `osxland` functions in Neovim. The owner edits in
+   Neovim, so this matters as much as the compiler side.
+
+   **Implemented** on Xenith `main` (commits `8f3f55f`, `b1b4752`, `ee46d3c`,
+   `649a905`). How to use it:
+   - The `osxland` module must be a Xenith package: a folder with its own
+     `xenith.toml` (`[package]` with a `name`) and `src/lib.xen`. `grab … from
+     "osxland"` loads `src/lib.xen`; `grab … from "osxland/keys"` loads
+     `src/keys.xen`. Relative imports inside the package work as usual, and it
+     may declare dependencies of its own.
+   - The user's config declares it in its `xenith.toml`, which OsXLand should
+     write when it creates the config:
+
+     ```toml
+     [dependencies]
+     osxland = { path = "~/Library/Application Support/OsXLand/xenith/osxland" }
+     ```
+
+     A path may be absolute, start with `~/`, or be relative to that
+     `xenith.toml`. Spaces are fine.
+   - A dependency name that is also a file next to the importer (say
+     `src/osxland.xen`) is a build error, never a silent choice.
+   - `xenith-analyzer` resolves imports with the same code and indexes the
+     package even though it is outside the config folder, so hover, completion
+     and go-to-definition work in Neovim.
+   - Importing a name both from `"osxland"` and from a submodule the library
+     itself imports (a diamond) works; it used to be a duplicate-function
+     error.
+   - For item 3: the executable is named after the project folder, not the
+     package name, so `~/.config/osxland/` builds
+     `target/host/debug/osxland`.
+   - Rebuild after an edit, with a dependency: about 0.18 s with a debug build
+     of the compiler.
+
+2. **Diagnostics a program can read.** Something like
+   `xenith check --message-format json` (or the same flag on `build`), giving
+   one record per diagnostic: file, line, column, end, error code (`XEN…`),
+   message, note and help. OsXLand shows them in the notch. Also, please
+   document stable exit codes: 0 success, 1 compile errors, something else
+   for internal or toolchain failures (for example, `cc` missing).
+
+   **Implemented** (`614951f`, `dd82a16`). `xenith check` and `xenith build`
+   take `--message-format json`: one JSON object per line on stdout, each
+   `diagnostic` record with `code`, `message`, `file`, `line`, `column`,
+   `end_line`, `end_column`, `note` and `help` (the last six may be `null`),
+   or one `error` record with a `kind` (`usage`, `toolchain`, `internal`) for
+   other failures, then always a summary record. Exit codes: 0 success, 1
+   compile errors, 2 usage or project errors, 3 toolchain or internal failures.
+   Full reference: Xenith's `docs/cli.md`. Known gap: an error inside an
+   imported file is currently attributed to `src/main.xen`, in both formats;
+   work in progress on the Xenith side fixes that.
+
+3. **Clean stdout.** When OsXLand runs the built program, stdout must hold
+   only what the program printed. `xenith build` may keep printing
+   `Built <path>`, but please make it possible to get the executable path
+   reliably, for example in a `--message-format json` build record. Keep the
+   current path, `target/host/debug/<name>`, stable, or document it.
+
+   **Implemented** (`614951f`). The build summary record carries it:
+   `{"type":"build","success":true,"fresh":false,"executable":"..."}`. The
+   path is `target/host/debug/<folder>`, named after the project folder, and
+   documented in `docs/cli.md`. The built program's stdout holds only what it
+   prints.
+
+4. **Interpolating any expression in a string.** `"{b.key}"` fails today with
+   "interpolation expects an identifier", and only `string` and `i64` values
+   interpolate. The config code is full of `"{bind.key}"`, `"{i + 1}"` and
+   `"{gap}"` with `gap: i32`. Please support field access, calls and
+   arithmetic, for `i32`, `i64`, `float` and `bool` values too.
+
+5. **Integer literals that take their type from context.**
+   `for (let mut i: i64 = 1; i < 10; i = i + 1)` fails ("arithmetic operands
+   require integers") until every literal is written as `1i64`. A literal
+   compared with, added to or assigned to an `i64` should become an `i64`. The
+   rule that variables of different integer types never mix silently can stay.
+
+6. **Struct fields with defaults, and partial construction.** A config has
+   dozens of settings and a user sets three of them. OsXLand needs something
+   like:
+
+   ```xenith
+   struct General { gaps_in: i32 = 8, gaps_out: i32 = 8, focus_follows_mouse: bool = true }
+
+   config(General { gaps_in: 4 })            // other fields keep their defaults
+   ```
+
+   An update syntax such as `General { gaps_in: 4, ..general() }` would also
+   do, if defaults don't fit the language.
+
+7. **A stable release to pin.** A `xenith --version` flag, and a version
+   OsXLand can require (minimum and edition). Once a config written against
+   that version compiles, later 0.x versions should keep compiling it, or
+   say clearly why not. The owner accepts the risk of a young language; what
+   matters is that an update never silently breaks someone's desktop.
+
+   **Implemented** (`6832e8d`). `xenith --version` prints
+   `xenith 0.1.0 (edition 2027)`. Breaking changes only ship behind a new
+   edition, and a compiler refuses a project for an edition newer than it
+   knows, with exit code 2 and a message to update xenith. OsXLand can require
+   a minimum by checking `--version`, and should write `edition = "2027"` in
+   the config's `xenith.toml`.
+
+8. **Easy to install.** OsXLand users will install Xenith with Homebrew
+   (`brew install xenith`; the OsXLand cask will depend on it). `packaging/`
+   may already cover part of this. Linking needs the system `cc` (Xcode
+   Command Line Tools). Please make a missing `cc` produce one clear error
+   that says how to install it (`xcode-select --install`). A `xenith doctor`
+   command would be welcome.
+
+   **Implemented** (`dd82a16`, `3ca1794`, release `v0.1.0`). A missing `cc` is
+   one error naming `xcode-select --install`, with exit code 3. `xenith doctor`
+   builds and runs a test program and says how to fix each failure. Xenith
+   0.1.0 is released and published in the tap `jhayonline/homebrew-xenith`:
+   `brew install jhayonline/xenith/xenith`. The OsXLand cask can declare
+   `depends_on formula: "jhayonline/xenith/xenith"`.
+
+### P1: makes configs pleasant
+
+9. **Building strings.** `+` on two strings fails today, so code falls back
+   to `out = "{out}, "`. Please add string `+` and a
+   `join(list<string>, string)`.
+
+   **Implemented** (`900920a`, `6f2d780`). `a + b` joins two strings. `join`
+   lives in a module rather than being global, so programs with their own
+   `join` keep compiling: `grab { join } from "std::text"`.
+
+10. **Range loops.** `for (i in range(1, 10)) { … }` for the very common
+    "bind workspaces 1–9" loop.
+
+    **Implemented** (`7919b78`). `range(start, end)` runs from `start` up to,
+    not including, `end`, so `range(1, 10)` is 1 to 9. Both bounds `i32` or
+    both `i64`. Note that `"{i}"` with an `i32` still needs item 4.
+
+11. **Encoding values as JSON.** `std::json` can already build documents
+    (`create_object`, `set`, `append`, `string_value`, `integer`), but every
+    step returns an `Outcome`, so building a config is verbose. Either of
+    these would do:
+    - an `encode`/`to_json` that turns a struct, enum, list, map or scalar
+      into JSON, using field names as keys;
+    - builders that cannot fail, for values built from scratch.
+
+    The `osxland` module needs this most.
+
+12. **Optional values.** For settings that can be unset, for example a
+    window rule matching on title only when a title is given. Something like
+    `Option<T>` or `T?` with `None`/`Some` and a match, encoded as JSON
+    `null` or left out.
+
+13. **Lists of enums with payloads in matches**, for actions like
+    `Action::Workspace(3)` and `Action::MoveFocus(Dir::Left)`. Generic enum
+    payloads appear in the history, so this may already work; a test with this
+    exact shape would help.
+
+### P2: nice to have
+
+14. **Reading the environment at config time** (`std::env` exists already).
+    OsXLand will set `OSXLAND_VERSION`, `OSXLAND_HOSTNAME` and
+    `OSXLAND_DISPLAYS` (JSON), so one config can branch per Mac.
+15. **Splitting the config into files.** This works today, with imports
+    relative to the importing file. Please keep it working.
+16. **Showing the line of an uncaught runtime error.** A config that panics
+    at run time (say, an out-of-range index) should report its file and line
+    on stderr in the same JSON diagnostic format, so the notch can show it.
+
+## The config OsXLand wants users to write
+
+This is the target, so features can be checked against it. It does not
+compile today. The `osxland` module, `Dir`, the default fields and the ranges
+are all things listed above.
+
+```xenith
+grab { bind, config, rule, workspace, exec_once, emit, Dir, General, Decoration, Notch } from "osxland"
+
+function main() -> i32 {
+    config(General { gaps_in: 6, gaps_out: 10 })
+    config(Decoration { rounding: 12, border: "#00d5ff" })
+    config(Notch { screenshots: true })
+
+    let dirs = [("H", Dir::Left), ("J", Dir::Down), ("K", Dir::Up), ("L", Dir::Right)]
+    for (pair in dirs) {
+        bind("SUPER", pair.0, movefocus(pair.1))
+        bind("SUPER SHIFT", pair.0, swapwindow(pair.1))
+    }
+    for (i in range(1, 10)) {
+        bind("SUPER", "{i}", workspace(i))
+        bind("SUPER SHIFT", "{i}", movetoworkspace(i))
+    }
+
+    rule(app: "com.apple.finder", float: true)
+    exec_once("open -a Ghostty")
+    return emit()          // prints the JSON document and returns 0
+}
+```
+
+Note: this example also uses named arguments (`rule(app: …, float: true)`).
+That is optional; a struct argument with defaults does the same job.
+
+## Working together
+
+- Each session works only in its own repo. Coordinate through this file and
+  OsXLand's `plans/2026-12-15-terminal-first.md`.
+- When a feature here lands, mark it in the checklist below with the Xenith
+  commit, and add a test that compiles the shape used here.
+- If a request doesn't fit Xenith's design, write down why and what to do
+  instead, under the item. The OsXLand session reads this file before working
+  on its side.
+- Don't add an interpreter or a second execution path for OsXLand
+  (`CLAUDE.md`). OsXLand runs the built program; it doesn't need one.
+
+## Checklist
+
+| # | Feature | Status |
+|---|---|---|
+| 1 | Library module import (+ analyzer) | done, `649a905` |
+| 2 | Diagnostics as JSON, stable exit codes | done, `614951f` |
+| 3 | Clean stdout, executable path | done, `614951f` |
+| 4 | Expression interpolation | open |
+| 5 | Literal types from context | open |
+| 6 | Struct field defaults or update syntax | open |
+| 7 | `--version`, compatibility promise | done, `6832e8d` |
+| 8 | Homebrew install, clear `cc` error | done, `v0.1.0` |
+| 9 | String `+`, `join` | done, `6f2d780` |
+| 10 | `range` loops | done, `7919b78` |
+| 11 | JSON encoding or builders that can't fail | open |
+| 12 | Optional values | open |
+| 13 | Enum payloads in lists and matches (test) | open |
+| 14 | Environment at config time | works today |
+| 15 | Configs split across files | works today |
+| 16 | Runtime errors with location, as JSON | open |
