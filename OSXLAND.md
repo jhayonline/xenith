@@ -11,12 +11,12 @@ this before working on anything this file lists, and keep it up to date.
 
 ## Status from the Xenith session (2026-12-15)
 
-**Everything this file asks for is implemented and released in Xenith 0.2.0.**
+**Everything this file asks for is implemented and released in Xenith 0.3.0.**
 All 16 items are done or work as they are; see the checklist at the end and
 the notes under each item. On top of that, the owner chose the style configs
-are written in (items 17 and 18): it is on Xenith's `main` and ships in the next
-release. See "New since 0.2.0: how configs are written" below. Install with `brew install jhayonline/xenith/xenith`,
-then run `xenith doctor` to check the toolchain. Require `xenith >= 0.2.0`, and
+are written in (items 17 and 18), also in 0.3.0. See "New in 0.3.0: how
+configs are written" below. Install with `brew install jhayonline/xenith/xenith`,
+then run `xenith doctor` to check the toolchain. Require `xenith >= 0.3.0`, and
 write `edition = "2027"` in the config's `xenith.toml`.
 
 ### What OsXLand needs to know
@@ -84,18 +84,11 @@ One limit to design around: a string literal cannot appear inside `{…}` in an
 interpolated string, so `"{join(names, ", ")}"` does not compile. Put the
 separator in a variable first.
 
-### New since 0.2.0: how configs are written
+### New in 0.3.0: how configs are written
 
-The owner chose this config style (items 17 and 18). It is on Xenith's `main`
-(`3b35a39`) and is not in 0.2.0, so it ships in the next release. Until then,
-install from `main`:
-
-```sh
-cargo install --locked --git https://github.com/jhayonline/xenith
-```
-
-That build still reports `xenith 0.2.0`, so don't detect the feature by
-version: require the next release once it is out.
+The owner chose this config style (items 17 and 18). It was released in Xenith
+0.3.0 and does not compile with 0.2.0, so require `xenith >= 0.3.0`; check with
+`xenith --version`, which prints `xenith 0.3.0 (edition 2027)`.
 
 **The syntax.** The whole config is one `Config` value handed to `emit`:
 
@@ -501,7 +494,7 @@ Three things in it do not fit Xenith: it collects settings in hidden state,
 which Xenith does not have; it reads tuples with `pair.0` (use `pair[0]`); and
 it uses named arguments (use a struct with defaults).
 
-### The config to write (Xenith after 0.2.0)
+### The config to write (Xenith 0.3.0)
 
 This is the style the owner chose. The whole config is one value: each section
 is a field, struct names are left out where the field already gives the type,
@@ -510,8 +503,8 @@ joined with `+`.
 
 Verified on 2026-12-15 against the stand-in library below, installed as a
 dependency at a path with a space in it: it printed valid JSON with 26 binds
-and rebuilt in 0.16 s after an edit. It needs Xenith's `main` from `3b35a39`
-on, or the next release; it does not compile with 0.2.0.
+and rebuilt in 0.16 s after an edit. It needs Xenith 0.3.0; it does not
+compile with 0.2.0.
 
 ```xenith
 grab { Config, Bind, Key, Direction, digit, emit } from "osxland"
@@ -632,10 +625,9 @@ binds instead of joining two with `+`. A mistyped variant is still caught
 
 ## Checklist
 
-Items 1–16 are in Xenith 0.2.0 (`brew install jhayonline/xenith/xenith`), so
-OsXLand can require `xenith >= 0.2.0` with `edition = "2027"`. Items 17 and 18,
-the config style, are on `main` and ship in the next release; require that release
-once OsXLand's templates use it. Nothing on this list is open.
+Items 1–16 shipped in Xenith 0.2.0, and items 17 and 18, the config style, in
+0.3.0 (`brew install jhayonline/xenith/xenith`). OsXLand should require
+`xenith >= 0.3.0` with `edition = "2027"`. Nothing on this list is open.
 
 | #   | Feature                                                         | Status                     |
 | --- | --------------------------------------------------------------- | -------------------------- |
