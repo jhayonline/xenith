@@ -73,17 +73,49 @@ impl WorkspaceIndex {
                     .cloned()
                     .or_else(|| fs::read_to_string(&path).ok());
                 if let Some(source) = source {
-                    index.upsert(path, source);
+                    index.upsert_module(path, source);
                 }
             }
         }
         for (path, source) in overlays {
-            index.upsert(path.clone(), source.clone());
+            index.upsert_module(path.clone(), source.clone());
         }
+        index.load_imported_modules();
         index
     }
 
     pub fn upsert(&mut self, path: PathBuf, source: String) {
+        self.upsert_module(path, source);
+        self.load_imported_modules();
+    }
+
+    /// Index every module the indexed ones import that is not indexed yet. A
+    /// dependency usually lives outside the workspace folder, so walking the
+    /// roots alone would miss it, and with it hover, completion and
+    /// go-to-definition for everything it exports.
+    fn load_imported_modules(&mut self) {
+        let mut pending: Vec<PathBuf> = self.modules.keys().cloned().collect();
+        while let Some(path) = pending.pop() {
+            let Some(program) = self.modules.get(&path).and_then(|module| module.program.clone())
+            else {
+                continue;
+            };
+            for import in &program.imports {
+                let Some(target) = resolve_import_path(&path, &import.path) else {
+                    continue;
+                };
+                if self.modules.contains_key(&target) {
+                    continue;
+                }
+                if let Ok(source) = fs::read_to_string(&target) {
+                    self.upsert_module(target.clone(), source);
+                    pending.push(target);
+                }
+            }
+        }
+    }
+
+    fn upsert_module(&mut self, path: PathBuf, source: String) {
         let path = canonical_or_original(&path);
         let analysis = Analysis::new(&path, &source);
         let program = syntax::parse(&path, &source).ok();
@@ -1047,11 +1079,13 @@ fn canonical_or_original(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
+/// The same resolution the compiler uses, so editor features follow
+/// `[dependencies]` in `xenith.toml` exactly as a build does.
 fn resolve_import_path(from: &Path, import_path: &str) -> Option<PathBuf> {
     if import_path.starts_with("std::") {
         return None;
     }
-    let path = from.parent()?.join(import_path).with_extension("xen");
+    let path = super::project::resolve_import(from, import_path).ok()?;
     Some(canonical_or_original(&path))
 }
 
@@ -2562,6 +2596,42 @@ mod tests {
             .symbol_at(&path, source.find("alpha").unwrap())
             .unwrap();
         assert!(index.rename_conflict(&function_id, "beta").is_some());
+    }
+
+    #[test]
+    fn dependencies_outside_the_workspace_resolve_like_a_build() {
+        // OsXLand's layout: the editor's workspace is the config folder, and
+        // the osxland library it depends on is installed somewhere else.
+        let directory = tempfile::tempdir().unwrap();
+        let library = directory.path().join("Application Support/osxland");
+        std::fs::create_dir_all(library.join("src")).unwrap();
+        std::fs::write(library.join("xenith.toml"), "[package]\nname = \"osxland\"\n").unwrap();
+        std::fs::write(
+            library.join("src/lib.xen"),
+            "export function gaps(value: i32) -> i32 { return value }\n",
+        )
+        .unwrap();
+        let config = directory.path().join("config");
+        std::fs::create_dir_all(config.join("src")).unwrap();
+        std::fs::write(
+            config.join("xenith.toml"),
+            format!(
+                "[package]\nname = \"config\"\n\n[dependencies]\nosxland = {{ path = \"{}\" }}\n",
+                library.display()
+            ),
+        )
+        .unwrap();
+        let main = config.join("src/main.xen");
+        let source = "grab { gaps } from \"osxland\"\nfunction main() -> i32 { return gaps(4i32) }\n";
+        std::fs::write(&main, source).unwrap();
+
+        let index = WorkspaceIndex::from_roots(&[config.clone()], &HashMap::new());
+        let id = index
+            .symbol_at(&main, source.rfind("gaps").unwrap())
+            .expect("the imported call resolves to a symbol");
+        let (module, symbol) = index.definition(&id).expect("its definition is indexed");
+        assert_eq!(module.path, library.join("src/lib.xen").canonicalize().unwrap());
+        assert_eq!(symbol.name, "gaps");
     }
 
     #[test]
