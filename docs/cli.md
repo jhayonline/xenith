@@ -63,6 +63,17 @@ The summary record comes last, and always:
 {"type":"check","success":true}
 ```
 
+## Runtime errors
+
+A built program that stops on an uncaught error prints it to stderr and exits
+with status 1. With `XENITH_MESSAGE_FORMAT=json` in its environment, it prints
+one JSON object instead, with the fields of a compile diagnostic, plus
+`"phase":"runtime"` and the `function` it happened in:
+
+```json
+{"type":"diagnostic","phase":"runtime","severity":"error","code":"XEN004","message":"index out of bounds","file":"/home/me/app/src/helper.xen","line":2,"column":17,"end_line":null,"end_column":null,"note":null,"help":"check the collection index or map key before accessing it","function":"pick"}
+```
+
 ## Dependencies
 
 A project can import library packages declared in its `xenith.toml`:

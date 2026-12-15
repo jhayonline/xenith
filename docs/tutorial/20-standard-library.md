@@ -42,7 +42,14 @@ match (parsed) {
 
 ## Data and storage
 
-- **`std::json`** validates JSON, pretty-prints arbitrary JSON with `format`,
+- **`std::json`** `encode(value)` turns any value into a JSON string: a struct
+  becomes an object keyed by field name, leaving out `None` fields; lists and
+  tuples become arrays; `map<string, V>` becomes an object; `Some(x)` encodes
+  `x` and `None` is `null`. An enum variant without a value is its name as a
+  string, and one with a value is `{"Name": value}`. Bytes, functions, maps
+  with non-string keys and variants with several values have no JSON form.
+  `json_encode(value)` is the same without the import. Beyond encoding,
+  `std::json` validates JSON, pretty-prints arbitrary JSON with `format`,
   returns a quoted JSON string from `escape`, decodes objects, and converts
   string, integer, floating-point, and boolean scalar values. `parse`, `get`,
   `at`, `set`, `remove`, `append`, `set_at`, `remove_at`, `length`, `keys`,

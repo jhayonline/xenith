@@ -121,6 +121,23 @@ The [`json_db_tool` example](../../examples/json_db_tool/README.md) combines
 JSON traversal and construction with SQLite prepared statements, transactional
 imports, CLI commands, and rollback and resource cleanup after a failed batch.
 
+## Optional values
+
+`Option<T>` holds a value that may be absent: `Some(value)` or `None`. Where
+the expected type is known, such as a field, an argument or a return value,
+write `Some(...)` and `None` without the enum's name, and `match` on them:
+
+```xenith
+struct Rule { app: string, title: Option<string> = None }
+
+function describe(rule: Rule) -> string {
+    return match rule.title {
+        Some(title) => "{rule.app}: {title}"
+        None => rule.app
+    }
+}
+```
+
 ## Error handling
 
 Use `try` and `catch` to recover from runtime errors. The catch binding is an
