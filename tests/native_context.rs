@@ -192,3 +192,19 @@ fn a_misspelled_variant_names_its_enum_and_the_closest_variant() {
     let found = errors(&format!("{base} fn main() -> i32 {{ return first([(missing, Left)]) }}"));
     assert!(found.iter().any(|m| m == "unknown name `missing`"), "{found:?}");
 }
+
+#[test]
+fn a_misspelled_field_suggests_the_closest_field() {
+    let base = "struct General { gaps_in: i32 = 8, gaps_out: i32 = 8 }";
+    let expected = "unknown field `gaps_ot` of `General`: did you mean `gaps_out`?";
+    for body in [
+        "let general: General = { gaps_ot: 3 }",
+        "let general: General = General { gaps_ot: 3 }",
+        "let general: General = {} let gaps: i32 = general.gaps_ot",
+    ] {
+        let found = errors(&format!("{base} fn main() -> i32 {{ {body} return 0 }}"));
+        assert!(found.iter().any(|m| m == expected), "{body}: {found:?}");
+    }
+    let found = errors(&format!("{base} fn main() -> i32 {{ let general: General = {{ banana: 3 }} return 0 }}"));
+    assert!(found.iter().any(|m| m == "unknown field `banana` of `General`"), "{found:?}");
+}
