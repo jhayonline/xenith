@@ -914,7 +914,9 @@ impl Project {
         };
         loop {
             if cursor.join("xenith.toml").is_file() {
-                return Ok(Self::at(cursor));
+                let project = Self::at(cursor);
+                check_edition(&project.manifest_path)?;
+                return Ok(project);
             }
             cursor = cursor.parent().ok_or(NativeError::ProjectNotFound)?;
         }
@@ -928,6 +930,38 @@ impl Project {
         }
     }
 }
+/// This compiler's version, as `xenith --version` prints it.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// The newest language edition this compiler understands. A change that could
+/// stop an existing program from compiling ships behind a new edition, so a
+/// project keeps compiling with every later compiler of its edition.
+pub const EDITION: &str = "2027";
+
+/// Refuse a project written for an edition newer than this compiler, so an
+/// old compiler says so instead of failing on syntax it has never seen.
+fn check_edition(manifest: &Path) -> Result<(), NativeError> {
+    let text = fs::read_to_string(manifest).map_err(NativeError::io)?;
+    let table: toml::Table = text
+        .parse()
+        .map_err(|error| NativeError::usage(format!("{} is not valid TOML: {error}", manifest.display())))?;
+    let Some(edition) = table.get("package").and_then(|package| package.get("edition")) else {
+        return Ok(());
+    };
+    let newest: u32 = EDITION.parse().expect("EDITION is a year");
+    match edition.as_str().and_then(|edition| edition.parse::<u32>().ok()) {
+        Some(year) if year <= newest => Ok(()),
+        Some(year) => Err(NativeError::usage(format!(
+            "{} is for Xenith edition {year}, but xenith {VERSION} supports editions up to {EDITION}\nhelp: update xenith to build this project",
+            manifest.display()
+        ))),
+        None => Err(NativeError::usage(format!(
+            "edition in {} must be a year in quotes, like `edition = \"{EDITION}\"`",
+            manifest.display()
+        ))),
+    }
+}
+
 pub fn create_project(path: &Path, name: &str) -> Result<Project, NativeError> {
     if !valid_name(name) {
         return Err(NativeError::InvalidPackageName(name.into()));
@@ -939,7 +973,7 @@ pub fn create_project(path: &Path, name: &str) -> Result<Project, NativeError> {
     fs::create_dir_all(root.join("src")).map_err(NativeError::io)?;
     fs::write(
         root.join("xenith.toml"),
-        format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2027\"\n"),
+        format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"{EDITION}\"\n"),
     )
     .map_err(NativeError::io)?;
     fs::write(

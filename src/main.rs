@@ -74,6 +74,13 @@ fn main() {
         ));
     };
     match command.to_string_lossy().as_ref() {
+        "--version" | "-V" | "version" => {
+            println!(
+                "xenith {} (edition {})",
+                native::project::VERSION,
+                native::project::EDITION
+            );
+        }
         "new" => {
             let Some(name) = args.next() else {
                 fail(NativeError::usage("`xenith new` requires a package name"));
