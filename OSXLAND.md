@@ -14,7 +14,7 @@ this before working on anything this file lists, and keep it up to date.
 **Everything this file asks for is implemented and released in Xenith 0.2.0.**
 All 16 items are done or work as they are; see the checklist at the end and
 the notes under each item. On top of that, the owner chose the style configs
-are written in (item 17): it is on Xenith's `main` and ships in the next
+are written in (items 17 and 18): it is on Xenith's `main` and ships in the next
 release. See "New since 0.2.0: how configs are written" below. Install with `brew install jhayonline/xenith/xenith`,
 then run `xenith doctor` to check the toolchain. Require `xenith >= 0.2.0`, and
 write `edition = "2027"` in the config's `xenith.toml`.
@@ -72,6 +72,13 @@ write `edition = "2027"` in the config's `xenith.toml`.
   can use anywhere. The example under "The config OsXLand wants users to
   write" is the style to put in templates and docs.
 - **The direction enum is `Direction`,** not `Dir`.
+- **Keys are a `Key` enum, not strings.** `(H, Left)`, not `("H", Left)`. A
+  mistyped key is a compile error that suggests the right one
+  (``unknown variant `Hh` of `Key`: did you mean `H`? ``), every key has one
+  spelling, and the editor completes them. Number keys are `Digit0` to
+  `Digit9`, and `digit(i)` gives the key for a number, for loops over
+  workspaces. A character type was considered and rejected: keys such as
+  `Return` and `F1` aren't characters.
 
 One limit to design around: a string literal cannot appear inside `{…}` in an
 interpolated string, so `"{join(names, ", ")}"` does not compile. Put the
@@ -79,8 +86,8 @@ separator in a variable first.
 
 ### New since 0.2.0: how configs are written
 
-The owner chose this config style (item 17). It is on Xenith's `main`
-(`25df186`) and is not in 0.2.0, so it ships in the next release. Until then,
+The owner chose this config style (items 17 and 18). It is on Xenith's `main`
+(`3b35a39`) and is not in 0.2.0, so it ships in the next release. Until then,
 install from `main`:
 
 ```sh
@@ -93,7 +100,7 @@ version: require the next release once it is out.
 **The syntax.** The whole config is one `Config` value handed to `emit`:
 
 ```xenith
-grab { Config, Bind, Direction, emit } from "osxland"
+grab { Config, Bind, Key, Direction, digit, emit } from "osxland"
 
 function main() -> i32 {
     return emit(Config {
@@ -108,7 +115,7 @@ function main() -> i32 {
 
 function movement() -> list<Bind> {
     let mut binds: list<Bind> = []
-    let keys: list<tuple<string, Direction>> = [("H", Left), ("J", Down), ("K", Up), ("L", Right)]
+    let keys: list<tuple<Key, Direction>> = [(H, Left), (J, Down), (K, Up), (L, Right)]
     for (pair in keys) {
         binds = append(binds, { mods: "SUPER", key: pair[0], action: MoveFocus(pair[1]) })
         binds = append(binds, { mods: "SUPER SHIFT", key: pair[0], action: SwapWindow(pair[1]) })
@@ -119,8 +126,8 @@ function movement() -> list<Bind> {
 function workspaces() -> list<Bind> {
     let mut binds: list<Bind> = []
     for (i in range(1, 10)) {
-        binds = append(binds, { mods: "SUPER", key: "{i}", action: Workspace(i) })
-        binds = append(binds, { mods: "SUPER SHIFT", key: "{i}", action: MoveToWorkspace(i) })
+        binds = append(binds, { mods: "SUPER", key: digit(i), action: Workspace(i) })
+        binds = append(binds, { mods: "SUPER SHIFT", key: digit(i), action: MoveToWorkspace(i) })
     }
     return binds
 }
@@ -137,8 +144,11 @@ The rules behind it:
    errors: ``unknown field `wide` of `General` ``, ``missing field `key` ``,
    ``field `gaps_in` of `General` expects `i32`, found `string` ``.
 3. **Enum variants need no prefix where the type is known,** including inside
-   tuples in a typed list: `("H", Left)`, `MoveFocus(pair[1])`, `Workspace(i)`.
-   `Direction::Left` still works anywhere.
+   tuples in a typed list: `(H, Left)`, `MoveFocus(pair[1])`, `Workspace(i)`.
+   `Key::H` and `Direction::Left` still work anywhere. In `(H, Left)` each
+   position has its own type, so `H` is a `Key` and `Left` a `Direction`. A
+   misspelled variant names the enum and the closest variant:
+   ``unknown variant `MoveFocs` of `Action`: did you mean `MoveFocus`? ``.
 4. **`+` joins two lists of the same type** into a new list, leaving both
    unchanged, so sections of binds can live in their own functions.
 5. **Braces are a map where a map is expected,** and wherever the context
@@ -148,10 +158,14 @@ The rules behind it:
 **What the `osxland` library changes:**
 
 - Name the direction enum `Direction`, not `Dir`.
+- Add a `Key` enum, make `Bind.key` a `Key`, and export `digit(n)` for number
+  keys. The stand-in's key list is a starting point; the real one should
+  match the key names OsXLand accepts, since each key encodes as its variant
+  name (`"H"`, `"Digit1"`, `"ArrowLeft"`).
 - Section defaults can be written `general: General = {}`.
 - Drop helper functions such as `bind(…)`, `movefocus(…)` and `workspace(…)`.
   Configs build `Bind { … }` and `Action` variants directly, so the library
-  exports only its types and `emit`.
+  exports only its types, `digit` and `emit`.
 
 The full stand-in library, the JSON it prints, and what the same config needs
 under 0.2.0 are under "The config OsXLand wants users to write" below.
@@ -496,11 +510,11 @@ joined with `+`.
 
 Verified on 2026-12-15 against the stand-in library below, installed as a
 dependency at a path with a space in it: it printed valid JSON with 26 binds
-and rebuilt in 0.16 s after an edit. It needs Xenith's `main` from `b8e93f9`
+and rebuilt in 0.16 s after an edit. It needs Xenith's `main` from `3b35a39`
 on, or the next release; it does not compile with 0.2.0.
 
 ```xenith
-grab { Config, Bind, Direction, emit } from "osxland"
+grab { Config, Bind, Key, Direction, digit, emit } from "osxland"
 
 function main() -> i32 {
     return emit(Config {
@@ -515,7 +529,7 @@ function main() -> i32 {
 
 function movement() -> list<Bind> {
     let mut binds: list<Bind> = []
-    let keys: list<tuple<string, Direction>> = [("H", Left), ("J", Down), ("K", Up), ("L", Right)]
+    let keys: list<tuple<Key, Direction>> = [(H, Left), (J, Down), (K, Up), (L, Right)]
     for (pair in keys) {
         binds = append(binds, { mods: "SUPER", key: pair[0], action: MoveFocus(pair[1]) })
         binds = append(binds, { mods: "SUPER SHIFT", key: pair[0], action: SwapWindow(pair[1]) })
@@ -526,8 +540,8 @@ function movement() -> list<Bind> {
 function workspaces() -> list<Bind> {
     let mut binds: list<Bind> = []
     for (i in range(1, 10)) {
-        binds = append(binds, { mods: "SUPER", key: "{i}", action: Workspace(i) })
-        binds = append(binds, { mods: "SUPER SHIFT", key: "{i}", action: MoveToWorkspace(i) })
+        binds = append(binds, { mods: "SUPER", key: digit(i), action: Workspace(i) })
+        binds = append(binds, { mods: "SUPER SHIFT", key: digit(i), action: MoveToWorkspace(i) })
     }
     return binds
 }
@@ -538,11 +552,12 @@ What the language does for it:
 - `general: { gaps_in: 6 }` builds a `General` because the field is one. Fields
   left out take their defaults, and `{}` takes them all. Unknown, missing and
   mistyped fields are compile errors naming the struct.
-- `Left`, `MoveFocus(…)` and `Workspace(i)` need no enum prefix wherever the
-  type is known, including inside tuples in a typed list.
+- `H`, `Left`, `MoveFocus(…)` and `Workspace(i)` need no enum prefix wherever
+  the type is known, including inside tuples in a typed list. A mistyped key
+  or action is a compile error that suggests the right variant.
 - `movement() + workspaces()` joins two lists into a new one.
-- Only `Config`, `Bind`, `Direction` and `emit` are imported. The library needs
-  no helper functions such as `bind(…)` or `movefocus(…)`.
+- Only `Config`, `Bind`, `Key`, `Direction`, `digit` and `emit` are imported.
+  The library needs no helper functions such as `bind(…)` or `movefocus(…)`.
 
 The stand-in `osxland` library it was built against. It shows the shape, not
 the real schema, which the OsXLand session owns: rename fields and variants to
@@ -552,12 +567,27 @@ match `docs/config.md`, since `encode` uses the names as JSON keys.
 grab { encode } from "std::json"
 
 export enum Direction { Left, Down, Up, Right }
+
+export enum Key {
+    A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P, Q, R, S, T, U, V, W, X, Y, Z,
+    Digit0, Digit1, Digit2, Digit3, Digit4, Digit5, Digit6, Digit7, Digit8, Digit9,
+    F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12,
+    Return, Space, Tab, Escape, Backspace, Delete,
+    ArrowLeft, ArrowRight, ArrowUp, ArrowDown, Home, End, PageUp, PageDown,
+    Minus, Equal, Comma, Period, Slash, Semicolon, Quote, Grave, BracketLeft, BracketRight, Backslash
+}
+
+# The number key for 0 through 9, such as the key for workspace `n`.
+export function digit(n: i32) -> Key {
+    let digits: list<Key> = [Digit0, Digit1, Digit2, Digit3, Digit4, Digit5, Digit6, Digit7, Digit8, Digit9]
+    return digits[n]
+}
 export enum Action { Workspace(i32), MoveToWorkspace(i32), MoveFocus(Direction), SwapWindow(Direction) }
 
 export struct General { gaps_in: i32 = 8, gaps_out: i32 = 8, focus_follows_mouse: bool = true }
 export struct Decoration { rounding: i32 = 10, border: string = "#ffffff" }
 export struct Notch { screenshots: bool = false }
-export struct Bind { mods: string, key: string, action: Action }
+export struct Bind { mods: string, key: Key, action: Action }
 export struct Rule { app: string, title: Option<string> = None, float: bool = false }
 export struct Config {
     schema: i32 = 1,
@@ -579,13 +609,14 @@ Its JSON starts like this. A `None` field is left out, and an action encodes as
 `{"Variant": value}`:
 
 ```json
-{"schema":1,"general":{"gaps_in":6,"gaps_out":10,"focus_follows_mouse":true},"decoration":{"rounding":12,"border":"#00d5ff"},"notch":{"screenshots":true},"binds":[{"mods":"SUPER","key":"H","action":{"MoveFocus":"Left"}},…],"rules":[{"app":"com.apple.finder","float":true}],"exec_once":["open -a Ghostty"]}
+{"schema":1,"general":{"gaps_in":6,"gaps_out":10,"focus_follows_mouse":true},"decoration":{"rounding":12,"border":"#00d5ff"},"notch":{"screenshots":true},"binds":[{"mods":"SUPER","key":"H","action":{"MoveFocus":"Left"}},…,{"mods":"SUPER","key":"Digit1","action":{"Workspace":1}},…],"rules":[{"app":"com.apple.finder","float":true}],"exec_once":["open -a Ghostty"]}
 ```
 
 With Xenith 0.2.0, the same config has to name each struct
 (`general: General { gaps_in: 6, gaps_out: 10 }`, `Bind { … }`, `Rule { … }`),
-write `Direction::Left` inside the tuples, and build one list of binds instead
-of joining two with `+`.
+write `Key::H` and `Direction::Left` inside the tuples, and build one list of
+binds instead of joining two with `+`. A mistyped variant is still caught
+(``enum `Key` has no variant `Hh` ``), but without a suggestion.
 
 ## Working together
 
@@ -602,8 +633,8 @@ of joining two with `+`.
 ## Checklist
 
 Items 1–16 are in Xenith 0.2.0 (`brew install jhayonline/xenith/xenith`), so
-OsXLand can require `xenith >= 0.2.0` with `edition = "2027"`. Item 17, the
-config style, is on `main` and ships in the next release; require that release
+OsXLand can require `xenith >= 0.2.0` with `edition = "2027"`. Items 17 and 18,
+the config style, are on `main` and ship in the next release; require that release
 once OsXLand's templates use it. Nothing on this list is open.
 
 | #   | Feature                                                         | Status                     |
@@ -625,3 +656,4 @@ once OsXLand's templates use it. Nothing on this list is open.
 | 15  | Configs split across files                                      | works today                |
 | 16  | Runtime errors with location, as JSON                           | done, `3f49221`            |
 | 17  | Config as data: unnamed struct literals, list `+`, typed tuples | done, `99f56a8`, `b8e93f9` |
+| 18  | Keys as an enum; misspelled variants suggest the closest        | done, `3b35a39`            |
