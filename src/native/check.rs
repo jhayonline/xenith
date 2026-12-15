@@ -147,8 +147,14 @@ fn check_with_stats(
                 continue;
             };
             let mut default = default.clone();
-            fill_struct_defaults(&mut default, &raw_defaults, &mut vec![structure.name.clone()]);
-            let message = if !constant_default(&default) {
+            let recursive =
+                fill_struct_defaults(&mut default, &raw_defaults, &mut vec![structure.name.clone()]);
+            let message = if recursive {
+                Some(format!(
+                    "default for field `{}` of `{}` builds a `{}` from its own defaults, which would never end",
+                    field.name, structure.name, structure.name
+                ))
+            } else if !constant_default(&default) {
                 Some(format!(
                     "default for field `{}` of `{}` must be a constant: a literal, an enum variant, or a list, map or struct of constants",
                     field.name, structure.name
@@ -180,10 +186,11 @@ fn check_with_stats(
     }
     if !defaults.is_empty() {
         for function in &mut program.functions {
-            visit_exprs_mut(&mut function.body, &mut |expression| {
-                if matches!(expression, Expr::StructLiteral { .. }) {
-                    fill_struct_defaults(expression, &defaults, &mut Vec::new());
-                }
+            // Started once from each statement's expressions: the fill
+            // recurses on its own, and visiting the fields it adds again
+            // would expand a self-containing default forever.
+            visit_statement_roots_mut(&mut function.body, &mut |root| {
+                let _ = fill_struct_defaults(root, &defaults, &mut Vec::new());
             });
         }
     }
@@ -3914,11 +3921,17 @@ fn operand_types(
 /// Call `visit` on every expression in `statements`, each before its
 /// children, so a visit may add children that are then visited too.
 fn visit_exprs_mut(statements: &mut [Stmt], visit: &mut dyn FnMut(&mut Expr)) {
+    visit_statement_roots_mut(statements, &mut |root| visit_expr_mut(root, visit));
+}
+
+/// Call `visit` on each statement's own expressions, such as a condition or
+/// an assigned value, but not on the expressions inside them.
+fn visit_statement_roots_mut(statements: &mut [Stmt], visit: &mut dyn FnMut(&mut Expr)) {
     for statement in statements {
         match statement {
             Stmt::While { condition, body } => {
-                visit_expr_mut(condition, visit);
-                visit_exprs_mut(body, visit);
+                visit(condition);
+                visit_statement_roots_mut(body, visit);
             }
             Stmt::For {
                 init,
@@ -3926,39 +3939,39 @@ fn visit_exprs_mut(statements: &mut [Stmt], visit: &mut dyn FnMut(&mut Expr)) {
                 step,
                 body,
             } => {
-                visit_exprs_mut(std::slice::from_mut(&mut **init), visit);
-                visit_expr_mut(condition, visit);
-                visit_exprs_mut(std::slice::from_mut(&mut **step), visit);
-                visit_exprs_mut(body, visit);
+                visit_statement_roots_mut(std::slice::from_mut(&mut **init), visit);
+                visit(condition);
+                visit_statement_roots_mut(std::slice::from_mut(&mut **step), visit);
+                visit_statement_roots_mut(body, visit);
             }
             Stmt::ForIn { iterable, body, .. } => {
-                visit_expr_mut(iterable, visit);
-                visit_exprs_mut(body, visit);
+                visit(iterable);
+                visit_statement_roots_mut(body, visit);
             }
             Stmt::If {
                 condition,
                 then_body,
                 else_body,
             } => {
-                visit_expr_mut(condition, visit);
-                visit_exprs_mut(then_body, visit);
-                visit_exprs_mut(else_body, visit);
+                visit(condition);
+                visit_statement_roots_mut(then_body, visit);
+                visit_statement_roots_mut(else_body, visit);
             }
             Stmt::Let { value, .. }
             | Stmt::Assign { value, .. }
             | Stmt::Return(value)
             | Stmt::Expr(value)
-            | Stmt::Panic { value, .. } => visit_expr_mut(value, visit),
+            | Stmt::Panic { value, .. } => visit(value),
             Stmt::IndexAssign { base, index, value } => {
-                visit_expr_mut(base, visit);
-                visit_expr_mut(index, visit);
-                visit_expr_mut(value, visit);
+                visit(base);
+                visit(index);
+                visit(value);
             }
             Stmt::TryCatch {
                 body, catch_body, ..
             } => {
-                visit_exprs_mut(body, visit);
-                visit_exprs_mut(catch_body, visit);
+                visit_statement_roots_mut(body, visit);
+                visit_statement_roots_mut(catch_body, visit);
             }
             Stmt::Stop | Stmt::Skip => {}
         }
@@ -4009,15 +4022,19 @@ fn children_mut(expression: &mut Expr) -> Vec<&mut Expr> {
 /// the field out, including literals inside the defaults it adds. `chain`
 /// holds the structs being filled, so a struct whose default contains itself,
 /// as `struct Node { kids: list<Node> = [Node {}] }` would, stops instead of
-/// expanding forever.
+/// expanding forever. Returns whether that happened.
 fn fill_struct_defaults(
     expression: &mut Expr,
     defaults: &HashMap<String, Vec<(String, Expr)>>,
     chain: &mut Vec<String>,
-) {
+) -> bool {
     if let Expr::StructLiteral { name, fields } = expression {
         if chain.contains(name) {
-            return;
+            return defaults
+                .get(name)
+                .into_iter()
+                .flatten()
+                .any(|(field, _)| !fields.iter().any(|(given, _)| given == field));
         }
         for (field, default) in defaults.get(name).into_iter().flatten() {
             if !fields.iter().any(|(given, _)| given == field) {
@@ -4025,15 +4042,18 @@ fn fill_struct_defaults(
             }
         }
         chain.push(name.clone());
+        let mut recursive = false;
         for (_, value) in fields.iter_mut() {
-            fill_struct_defaults(value, defaults, chain);
+            recursive |= fill_struct_defaults(value, defaults, chain);
         }
         chain.pop();
-        return;
+        return recursive;
     }
+    let mut recursive = false;
     for child in children_mut(expression) {
-        fill_struct_defaults(child, defaults, chain);
+        recursive |= fill_struct_defaults(child, defaults, chain);
     }
+    recursive
 }
 
 /// A field default must be a constant: it is evaluated wherever the struct
