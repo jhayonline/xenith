@@ -1,0 +1,133 @@
+//! `json_encode(value)` and `std::json` `encode`: any value whose type has a
+//! JSON form becomes a JSON document, with field names as keys.
+
+use std::{fs, path::Path, process::Command};
+use xenith::native::{
+    check::check,
+    codegen::{emit_object, link_host},
+    syntax::parse,
+};
+
+fn run(source: &str) -> String {
+    let program = parse(Path::new("main.xen"), source).unwrap();
+    let typed = check(&program).unwrap_or_else(|errors| panic!("{errors:?}"));
+    let directory = tempfile::tempdir().unwrap();
+    let object = directory.path().join("main.o");
+    let executable = directory.path().join("main");
+    emit_object(&typed, &object).unwrap();
+    link_host(&object, &executable).unwrap();
+    let output = Command::new(executable).output().unwrap();
+    assert!(output.status.success());
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn errors(source: &str) -> Vec<String> {
+    let program = parse(Path::new("main.xen"), source).unwrap();
+    check(&program)
+        .err()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|error| error.message)
+        .collect()
+}
+
+#[test]
+fn a_config_encodes_with_field_names_as_keys() {
+    let stdout = run(r##"
+    enum Dir { Left, Right }
+    enum Action { Workspace(i64), MoveFocus(Dir), Close }
+    struct Bind { mods: string, key: string, action: Action }
+    struct Rule { app: string, title: Option<string> = None, float: bool = false }
+    struct General { gaps_in: i32 = 8, opacity: float = 0.9, name: string = "say \"hi\"\n" }
+    struct Config { general: General = General {}, binds: list<Bind> = [], rules: list<Rule> = [], env: map<string, i64> = {}, pair: tuple<i32, string> = (1, "x") }
+    fn main() -> i32 {
+        let config: Config = Config {
+            binds: [Bind { mods: "SUPER", key: "1", action: Action::Workspace(1) }, Bind { mods: "SUPER", key: "H", action: Action::MoveFocus(Dir::Left) }, Bind { mods: "SUPER", key: "Q", action: Action::Close }],
+            rules: [Rule { app: "Finder" }, Rule { app: "Safari", title: Some("Downloads"), float: true }]
+        }
+        echo(json_encode(config))
+        return 0
+    }"##);
+    let value: serde_json::Value = serde_json::from_str(stdout.trim_end()).unwrap();
+    assert_eq!(
+        value,
+        serde_json::json!({
+            "general": {"gaps_in": 8, "opacity": 0.9, "name": "say \"hi\"\n"},
+            "binds": [
+                {"mods": "SUPER", "key": "1", "action": {"Workspace": 1}},
+                {"mods": "SUPER", "key": "H", "action": {"MoveFocus": "Left"}},
+                {"mods": "SUPER", "key": "Q", "action": "Close"}
+            ],
+            "rules": [
+                {"app": "Finder", "float": false},
+                {"app": "Safari", "title": "Downloads", "float": true}
+            ],
+            "env": {},
+            "pair": [1, "x"]
+        })
+    );
+}
+
+#[test]
+fn scalars_lists_maps_and_optional_values_encode() {
+    let stdout = run(r#"
+    struct Node { name: string, kids: list<Node> = [] }
+    fn main() -> i32 {
+        let nothing: Option<i32> = None
+        let something: Option<i32> = Some(4)
+        let scores: map<string, i64> = {"a": 1}
+        let tree: Node = Node { name: "root", kids: [Node { name: "leaf" }] }
+        echo(json_encode(nothing))
+        echo(json_encode(something))
+        echo(json_encode(scores))
+        echo(json_encode(tree))
+        echo(json_encode("tab\there"))
+        echo(json_encode(true))
+        return 0
+    }"#);
+    let lines: Vec<serde_json::Value> = stdout
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap_or_else(|error| panic!("{error}: {line}")))
+        .collect();
+    assert_eq!(lines[0], serde_json::Value::Null);
+    assert_eq!(lines[1], serde_json::json!(4));
+    assert_eq!(lines[2], serde_json::json!({"a": 1}));
+    assert_eq!(lines[3], serde_json::json!({"name": "root", "kids": [{"name": "leaf", "kids": []}]}));
+    assert_eq!(lines[4], serde_json::json!("tab\there"));
+    assert_eq!(lines[5], serde_json::json!(true));
+}
+
+#[test]
+fn types_without_a_json_form_are_reported() {
+    let found = errors(r#"fn main() -> i32 { let data: bytes = bytes("x") echo(json_encode(data)) return 0 }"#);
+    assert!(found.iter().any(|m| m.contains("cannot encode `bytes` as JSON: bytes have no JSON form")), "{found:?}");
+    let found = errors("fn main() -> i32 { let m: map<i32, i32> = {1: 2} echo(json_encode(m)) return 0 }");
+    assert!(found.iter().any(|m| m.contains("JSON object keys are strings")), "{found:?}");
+    let found = errors("enum Shape { Rect(i32, i32) } fn main() -> i32 { echo(json_encode(Shape::Rect(1, 2))) return 0 }");
+    assert!(found.iter().any(|m| m.contains("variant `Rect` holds several values")), "{found:?}");
+}
+
+#[test]
+fn std_json_encode_works_through_grab() {
+    let directory = tempfile::tempdir().unwrap();
+    let main = directory.path().join("main.xen");
+    fs::write(
+        &main,
+        r#"grab { encode } from "std::json"
+struct Gaps { inner: i32 = 4, outer: i32 = 8 }
+function main() -> i32 {
+    echo(encode(Gaps { outer: 10 }))
+    return 0
+}
+"#,
+    )
+    .unwrap();
+    let (program, _) = xenith::native::project::load_program(&main).unwrap();
+    let typed = check(&program).unwrap();
+    let object = directory.path().join("main.o");
+    let executable = directory.path().join("main");
+    emit_object(&typed, &object).unwrap();
+    link_host(&object, &executable).unwrap();
+    let output = Command::new(executable).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "{\"inner\":4,\"outer\":10}\n");
+}
