@@ -53,7 +53,21 @@ pub fn check_project(p: &project::Project) -> Result<check::TypedProgram, Native
 fn attach_name_spans(source: &str, diagnostics: &mut [syntax::Diagnostic]) {
     let mut occurrences = HashMap::new();
     for diagnostic in diagnostics {
-        if diagnostic.span.is_some() {
+        if let Some(span) = diagnostic.span {
+            // The checker reports an unknown name against the whole
+            // expression it sits in. Point at the name itself when it
+            // occurs there, since the name is what is wrong.
+            let unknown = ["unknown name `", "unknown function `"]
+                .iter()
+                .find_map(|prefix| diagnostic.message.strip_prefix(prefix)?.strip_suffix('`'));
+            if let Some(name) = unknown {
+                if let Some(name_span) = identifier_spans(source, name)
+                    .into_iter()
+                    .find(|candidate| candidate.start >= span.start && candidate.end <= span.end)
+                {
+                    diagnostic.span = Some(name_span);
+                }
+            }
             continue;
         }
         if let Some((_, tail)) = diagnostic.message.split_once('`') {
