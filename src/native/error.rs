@@ -283,20 +283,31 @@ pub fn closest<'a>(name: &str, candidates: impl Iterator<Item = &'a str> + Clone
         .map(|(_, candidate)| candidate)
 }
 
+/// Edits between two names, counting a swap of neighbouring letters
+/// (`Shfit` for `Shift`) as one edit.
 fn edit_distance(left: &str, right: &str) -> usize {
-    let mut row: Vec<usize> = (0..=right.chars().count()).collect();
-    for (i, a) in left.chars().enumerate() {
-        let mut diagonal = row[0];
-        row[0] = i + 1;
-        for (j, b) in right.chars().enumerate() {
-            let above = row[j + 1];
-            row[j + 1] = (row[j + 1] + 1)
-                .min(row[j] + 1)
-                .min(diagonal + usize::from(a != b));
-            diagonal = above;
+    let a: Vec<char> = left.chars().collect();
+    let b: Vec<char> = right.chars().collect();
+    let mut table = vec![vec![0usize; b.len() + 1]; a.len() + 1];
+    for (i, row) in table.iter_mut().enumerate() {
+        row[0] = i;
+    }
+    for j in 0..=b.len() {
+        table[0][j] = j;
+    }
+    for i in 1..=a.len() {
+        for j in 1..=b.len() {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            let mut best = (table[i - 1][j] + 1)
+                .min(table[i][j - 1] + 1)
+                .min(table[i - 1][j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                best = best.min(table[i - 2][j - 2] + 1);
+            }
+            table[i][j] = best;
         }
     }
-    *row.last().unwrap_or(&0)
+    table[a.len()][b.len()]
 }
 
 pub fn diagnostic_help(message: &str) -> Option<(&'static str, Option<&'static str>)> {
@@ -580,6 +591,13 @@ mod tests {
         let rendered = error.to_string();
         assert!(rendered.starts_with("error: unknown name `missing`"), "{rendered}");
         assert_eq!(error.diagnostic_records()[0].line, None);
+    }
+
+    #[test]
+    fn a_swap_of_neighbouring_letters_is_one_edit() {
+        assert_eq!(super::closest("Shfit", ["Super", "Shift", "Ctrl"].into_iter()), Some("Shift"));
+        assert_eq!(super::closest("gaps_ot", ["gaps_in", "gaps_out"].into_iter()), Some("gaps_out"));
+        assert_eq!(super::closest("Banana", ["Super", "Shift"].into_iter()), None);
     }
 
     #[test]
