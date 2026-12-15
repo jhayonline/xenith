@@ -258,14 +258,17 @@ fn project_error_diagnostic_sets(
     }
 
     let mut by_file = HashMap::<PathBuf, Vec<syntax::Diagnostic>>::new();
-    for error in errors {
+    for mut error in errors {
         let owner = error
             .file
             .as_deref()
             .map(Path::new)
             .map(normalize_path)
             .filter(|path| sources.contains_key(path));
-        let target = owner.unwrap_or_else(|| normalize_path(main_path));
+        let target = owner.unwrap_or_else(|| {
+            error.diagnostic.span = None;
+            normalize_path(main_path)
+        });
         by_file.entry(target).or_default().push(error.diagnostic);
     }
 
@@ -1116,11 +1119,8 @@ mod tests {
             "grab { bad } from \"helper\"\nfunction main() -> i32 { return bad(1i64) }",
         )
         .unwrap();
-        std::fs::write(
-            &helper,
-            "export function bad(value: i64) -> i32 { return value }",
-        )
-        .unwrap();
+        let helper_source = "export function bad(value: i64) -> i32 { return value }";
+        std::fs::write(&helper, helper_source).unwrap();
 
         let (program, paths) = project::load_program(&main).unwrap();
         let errors = check::check_incremental_with_files(&program, None).unwrap_err();
@@ -1134,9 +1134,12 @@ mod tests {
         let helper_path = helper.canonicalize().unwrap();
         assert!(sets.iter().any(|(path, _, diagnostics)| {
             normalize_path(path) == helper_path
-                && diagnostics
-                    .iter()
-                    .any(|diagnostic| diagnostic.range.start.character > 0)
+                && diagnostics.iter().any(|diagnostic| {
+                    diagnostic.range.start.character as usize
+                        == helper_source.rfind("value").unwrap()
+                        && diagnostic.range.end.character as usize
+                            == helper_source.rfind("value").unwrap() + "value".len()
+                })
         }));
     }
 

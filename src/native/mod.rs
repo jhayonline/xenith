@@ -15,54 +15,39 @@ pub struct BuildArtifact {
 }
 pub fn check_project(p: &project::Project) -> Result<check::TypedProgram, NativeError> {
     let (a, paths) = project::load_program(&p.main_path)?;
-    let s = fs::read_to_string(&p.main_path).map_err(NativeError::io)?;
-    check::check(&a).map_err(|mut errors| {
-        attach_name_spans(&s, &mut errors);
-        let mut entries = vec![(p.main_path.clone(), s.clone(), Vec::new())];
-        let sources: Vec<_> = paths
-            .iter()
-            .filter(|path| *path != &p.main_path)
-            .filter_map(|path| {
-                fs::read_to_string(path)
-                    .ok()
-                    .map(|source| (path.clone(), source))
-            })
-            .collect();
-        for diagnostic in errors.drain(..) {
-            if let Some((path, source)) = imported_origin(&sources, &diagnostic.message) {
-                let mut diagnostic = diagnostic;
-                attach_name_spans(source, std::slice::from_mut(&mut diagnostic));
-                if let Some((_, _, diagnostics)) = entries
-                    .iter_mut()
-                    .find(|(entry_path, _, _)| entry_path == path)
-                {
-                    diagnostics.push(diagnostic);
-                } else {
-                    entries.push((path.clone(), source.clone(), vec![diagnostic]));
-                }
+    let root_source = fs::read_to_string(&p.main_path).map_err(NativeError::io)?;
+    check::check_incremental_with_files(&a, None).map_err(|errors| {
+        let mut entries = vec![(p.main_path.clone(), root_source.clone(), Vec::new())];
+        for located in errors {
+            let mut diagnostic = located.diagnostic;
+            let source_path = located.file.map(PathBuf::from);
+            let is_standard_source = source_path
+                .as_ref()
+                .is_some_and(|path| path.to_string_lossy().starts_with("std::"));
+            let (path, source) = source_path
+                .filter(|path| !is_standard_source && paths.iter().any(|known| known == path))
+                .and_then(|path| fs::read_to_string(&path).ok().map(|source| (path, source)))
+                .unwrap_or_else(|| {
+                    if is_standard_source {
+                        diagnostic.span = None;
+                    }
+                    (p.main_path.clone(), root_source.clone())
+                });
+            if let Some((_, _, diagnostics)) = entries
+                .iter_mut()
+                .find(|(entry_path, _, _)| *entry_path == path)
+            {
+                diagnostics.push(diagnostic);
             } else {
-                entries[0].2.push(diagnostic);
+                entries.push((path, source, vec![diagnostic]));
             }
         }
         entries.retain(|(_, _, diagnostics)| !diagnostics.is_empty());
+        for (_, source, diagnostics) in &mut entries {
+            attach_name_spans(source, diagnostics);
+        }
         NativeError::diagnostics_many(entries)
     })
-}
-
-fn imported_origin<'a>(
-    sources: &'a [(PathBuf, String)],
-    message: &str,
-) -> Option<(&'a PathBuf, &'a String)> {
-    let (_, tail) = message.split_once('`')?;
-    let (name, _) = tail.split_once('`')?;
-    sources
-        .iter()
-        .find(|(_, source)| {
-            source.contains(&format!("fn {name}"))
-                || source.contains(&format!("struct {name}"))
-                || source.contains(&format!("enum {name}"))
-        })
-        .map(|(path, source)| (path, source))
 }
 
 fn attach_name_spans(source: &str, diagnostics: &mut [syntax::Diagnostic]) {
