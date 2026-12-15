@@ -301,7 +301,7 @@ fn checks_if_conditions_and_comparisons() {
         "bool",
     );
     assert_error(
-        "fn main() -> i32 { if 1 < 2i64 { return 1 } else { return 2 } }",
+        "fn main() -> i32 { let small: i32 = 1 if small < 2i64 { return 1 } else { return 2 } }",
         "same type",
     );
     assert_error(
@@ -398,14 +398,11 @@ fn parses_typed_function_and_call() {
 }
 
 #[test]
-fn rejects_out_of_range_unsuffixed_integer_literal() {
-    let errors = parse(
-        Path::new("main.xen"),
-        "fn main() -> i32 { return 2147483648 }",
-    )
-    .expect_err("source should not parse");
-
-    assert!(errors[0].message.contains("out of range"));
+fn rejects_an_unsuffixed_literal_too_big_for_i32_where_i32_is_needed() {
+    // Too big for i32, an unsuffixed literal is an i64, which an i32 context
+    // rejects; an i64 context accepts it.
+    assert_error("fn main() -> i32 { return 2147483648 }", "found `i64`");
+    assert!(check_source("fn main() -> i32 { let big: i64 = 2147483648 return 0 }").is_ok());
 }
 
 #[test]
@@ -666,7 +663,10 @@ fn rejects_missing_or_invalid_main() {
 #[test]
 fn rejects_reassignment_without_mut_and_mixed_numbers() {
     assert_error("fn main() -> i32 { let x = 1 x = 2 return x }", "immutable");
-    assert_error("fn main() -> i32 { return 1 + 2i64 }", "same type");
+    assert_error(
+        "fn main() -> i32 { let a: i32 = 1 let b: i64 = 2 return a + b }",
+        "same type",
+    );
     assert_error("fn main() -> i32 { return 1 / 0 }", "division by zero");
     assert_error(
         "fn main() -> i32 { return 2147483647 + 1 }",

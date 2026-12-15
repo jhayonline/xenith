@@ -232,7 +232,7 @@ fn range_loops_from_start_up_to_end() {
 #[test]
 fn range_needs_two_integers_of_one_type() {
     assert_error(r#"fn main() -> i32 { let r = range("a", 3) return 0 }"#, "range expects two integers");
-    assert_error("fn main() -> i32 { let r = range(1, 3i64) return 0 }", "range expects two integers");
+    assert_error("fn main() -> i32 { let r = range(1i32, 3i64) return 0 }", "range expects two integers");
     assert_error("fn main() -> i32 { let r = range(1) return 0 }", "range expects a start and an end");
 }
 
