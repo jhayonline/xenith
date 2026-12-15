@@ -570,3 +570,131 @@ mod tests {
     }
 }
 impl std::error::Error for NativeError {}
+
+/// One diagnostic as `--message-format json` reports it. Lines and columns
+/// count from 1, columns in characters, matching the human output; `end_*`
+/// is just past the reported span.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DiagnosticRecord {
+    pub file: PathBuf,
+    pub line: Option<usize>,
+    pub column: Option<usize>,
+    pub end_line: Option<usize>,
+    pub end_column: Option<usize>,
+    pub code: &'static str,
+    pub message: String,
+    pub note: Option<String>,
+    pub help: Option<String>,
+}
+
+impl NativeError {
+    /// The diagnostics this error carries, empty for other kinds of error.
+    pub fn diagnostic_records(&self) -> Vec<DiagnosticRecord> {
+        let entries: Vec<(&PathBuf, &String, &Vec<Diagnostic>)> = match self {
+            Self::Diagnostics {
+                path,
+                source,
+                diagnostics,
+            } => vec![(path, source, diagnostics)],
+            Self::DiagnosticsMany { entries } => entries
+                .iter()
+                .map(|(path, source, diagnostics)| (path, source, diagnostics))
+                .collect(),
+            _ => Vec::new(),
+        };
+        let mut records = Vec::new();
+        for (path, source, diagnostics) in entries {
+            for diagnostic in diagnostics {
+                let (note, suggestion) = match diagnostic_help(&diagnostic.message) {
+                    Some((note, suggestion)) => (Some(note.to_string()), suggestion.map(str::to_string)),
+                    None => (None, None),
+                };
+                let typo = typo_suggestion(source, &diagnostic.message).map(|(misspelled, replacement)| {
+                    format!("did you mean `{replacement}` instead of `{misspelled}`?")
+                });
+                let span = diagnostic.span.filter(|span| span.end <= source.len() && span.start <= span.end);
+                let start = span.map(|span| line_column(source, span.start));
+                let end = span.map(|span| line_column(source, span.end));
+                records.push(DiagnosticRecord {
+                    file: path.clone(),
+                    line: start.map(|(line, _)| line),
+                    column: start.map(|(_, column)| column),
+                    end_line: end.map(|(line, _)| line),
+                    end_column: end.map(|(_, column)| column),
+                    code: diagnostic_code(&diagnostic.message),
+                    message: diagnostic.message.clone(),
+                    note,
+                    help: typo.or(suggestion),
+                });
+            }
+        }
+        records
+    }
+
+    /// What kind of failure this is, as `--message-format json` names it.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Diagnostics { .. } | Self::DiagnosticsMany { .. } => "compile",
+            Self::Usage(_) | Self::InvalidPackageName(_) | Self::ProjectNotFound | Self::AlreadyExists(_) => "usage",
+            Self::Toolchain(_) => "toolchain",
+            Self::Io(_) | Self::NotImplemented(_) => "internal",
+        }
+    }
+}
+
+/// The 1-based line and character column of a byte offset.
+fn line_column(source: &str, offset: usize) -> (usize, usize) {
+    let prefix = &source[..offset];
+    let line_start = prefix.rfind('\n').map_or(0, |index| index + 1);
+    let line = prefix.bytes().filter(|byte| *byte == b'\n').count() + 1;
+    (line, prefix[line_start..].chars().count() + 1)
+}
+
+impl DiagnosticRecord {
+    pub fn to_json(&self) -> String {
+        let mut fields = vec![
+            ("type", json_string("diagnostic")),
+            ("severity", json_string("error")),
+            ("code", json_string(self.code)),
+            ("message", json_string(&self.message)),
+            ("file", json_string(&self.file.display().to_string())),
+        ];
+        for (name, value) in [
+            ("line", self.line),
+            ("column", self.column),
+            ("end_line", self.end_line),
+            ("end_column", self.end_column),
+        ] {
+            fields.push((name, value.map_or_else(|| "null".to_string(), |value| value.to_string())));
+        }
+        fields.push(("note", self.note.as_deref().map_or_else(|| "null".to_string(), json_string)));
+        fields.push(("help", self.help.as_deref().map_or_else(|| "null".to_string(), json_string)));
+        json_object(&fields)
+    }
+}
+
+pub fn json_object(fields: &[(&str, String)]) -> String {
+    let body: Vec<String> = fields
+        .iter()
+        .map(|(name, value)| format!("{}:{value}", json_string(name)))
+        .collect();
+    format!("{{{}}}", body.join(","))
+}
+
+pub fn json_string(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for character in text.chars() {
+        match character {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            control if (control as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", control as u32)),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}
