@@ -1331,6 +1331,33 @@ fn assigned_names_in_scope(
                     }
                 }
             }
+            // Assignments in a nested `for … in` or `try` reach the
+            // enclosing loop, so they are carried through it too.
+            Stmt::ForIn { names: bound, body, .. } => {
+                let mut loop_shadowed = shadowed.clone();
+                loop_shadowed.extend(bound.iter().cloned());
+                for name in assigned_names_in_scope(body, values, &loop_shadowed) {
+                    if !names.contains(&name) {
+                        names.push(name);
+                    }
+                }
+            }
+            Stmt::TryCatch {
+                body,
+                binding,
+                catch_body,
+            } => {
+                let mut catch_shadowed = shadowed.clone();
+                catch_shadowed.insert(binding.clone());
+                for name in assigned_names_in_scope(body, values, &shadowed)
+                    .into_iter()
+                    .chain(assigned_names_in_scope(catch_body, values, &catch_shadowed))
+                {
+                    if !names.contains(&name) {
+                        names.push(name);
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -1929,12 +1956,17 @@ fn lower_for_in(
     }
     let (iter_values, iterable_type) = lower(b, iterable, values, ids, m, layouts);
     emit_retain_borrowed_with_layouts(b, iterable, &iter_values, &iterable_type, m, layouts);
+    // Each loop's hidden iterator and index are named by nesting depth, so an
+    // inner loop neither overwrites nor removes its enclosing loop's.
+    let depth = values.keys().filter(|name| name.starts_with("__xenith_iter")).count();
+    let iter_name = format!("__xenith_iter{depth}");
+    let index_name = format!("__xenith_index{depth}");
     let (binding_type, binding_expr) = match iterable_type.clone() {
         Type::List(element) => (
             *element,
             Expr::Index {
-                base: Box::new(Expr::Name("__xenith_iter".into())),
-                index: Box::new(Expr::Name("__xenith_index".into())),
+                base: Box::new(Expr::Name(iter_name.clone())),
+                index: Box::new(Expr::Name(index_name.clone())),
                 span: Span::new(0, 0),
             },
         ),
@@ -1943,16 +1975,14 @@ fn lower_for_in(
             Expr::Call {
                 name: "__xenith_map_key".into(),
                 arguments: vec![
-                    Expr::Name("__xenith_iter".into()),
-                    Expr::Name("__xenith_index".into()),
+                    Expr::Name(iter_name.clone()),
+                    Expr::Name(index_name.clone()),
                 ],
                 span: Span::new(0, 0),
             },
         ),
         _ => return LowerFlow::FallsThrough,
     };
-    let iter_name = "__xenith_iter".to_string();
-    let index_name = "__xenith_index".to_string();
     let binding = names[0].clone();
     let original_names: Vec<String> = values.keys().cloned().collect();
     values.insert(iter_name.clone(), (iter_values, iterable_type));
