@@ -4272,6 +4272,26 @@ fn typed_literal(
         (Some(Type::List(element)), Expr::List(elements, _)) if elements.is_empty() => {
             Some(Type::List(element.clone()))
         }
+        // Keys and values of an annotated map literal are typed against the
+        // map's key and value types, as list elements are.
+        (Some(Type::Map(key, value)), Expr::Map(pairs, _)) if !pairs.is_empty() => {
+            for (pair_key, pair_value) in pairs {
+                for (item, expected) in [(pair_key, &**key), (pair_value, &**value)] {
+                    let actual = expect_type(item, Some(expected), names, signatures, layouts, errors);
+                    if actual.is_some() && actual.as_ref() != Some(expected) {
+                        errors.push(Diagnostic {
+                            message: format!(
+                                "map entry has type `{}`, but the map holds `{}`",
+                                display_optional_type(actual.as_ref()),
+                                super::analyzer::display_type(expected),
+                            ),
+                            span: expression_span(item),
+                        });
+                    }
+                }
+            }
+            Some(Type::Map(key.clone(), value.clone()))
+        }
         (Some(Type::Map(key, value)), Expr::Map(pairs, _)) if pairs.is_empty() => {
             Some(Type::Map(key.clone(), value.clone()))
         }
