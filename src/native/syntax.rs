@@ -180,6 +180,29 @@ pub enum Expr {
     Logical(Box<Expr>, String, Box<Expr>),
     Compare(Box<Expr>, String, Box<Expr>),
     Binary(Box<Expr>, char, Box<Expr>, Span),
+    Located(Box<Expr>, Span),
+}
+
+pub fn unlocated(expression: &Expr) -> &Expr {
+    match expression {
+        Expr::Located(inner, _) => unlocated(inner),
+        expression => expression,
+    }
+}
+
+pub fn expression_span(expression: &Expr) -> Option<Span> {
+    match expression {
+        Expr::Located(_, span)
+        | Expr::Interpolated(_, span)
+        | Expr::Bytes(_, span)
+        | Expr::List(_, span)
+        | Expr::Map(_, span)
+        | Expr::Call { span, .. }
+        | Expr::Index { span, .. }
+        | Expr::Binary(_, _, _, span)
+        | Expr::Closure { span, .. } => Some(*span),
+        _ => None,
+    }
 }
 #[derive(Debug, Clone)]
 pub enum InterpolationPart {
@@ -1002,11 +1025,14 @@ impl Parser {
                 }
                 self.take();
                 let value = self.expr()?;
-                match target {
-                    Expr::Name(name) => Ok(Stmt::Assign { name, value }),
+                match unlocated(&target) {
+                    Expr::Name(name) => Ok(Stmt::Assign {
+                        name: name.clone(),
+                        value,
+                    }),
                     Expr::Index { base, index, .. } => Ok(Stmt::IndexAssign {
-                        base: *base,
-                        index: *index,
+                        base: *base.clone(),
+                        index: *index.clone(),
                         value,
                     }),
                     _ => Err(vec![Diagnostic::at(
@@ -1022,7 +1048,13 @@ impl Parser {
         }
     }
     fn expr(&mut self) -> Result<Expr, Vec<Diagnostic>> {
-        self.logical_or()
+        let start = self.location().start;
+        let expression = self.logical_or()?;
+        let end = self.previous_location().end;
+        Ok(Expr::Located(
+            Box::new(expression),
+            Span::new(start, end.max(start)),
+        ))
     }
     fn condition(&mut self) -> Result<Expr, Vec<Diagnostic>> {
         self.expr()
@@ -1793,6 +1825,7 @@ fn genericize_statements(statements: &mut [Stmt], names: &std::collections::Hash
 
 fn genericize_expr(expression: &mut Expr, names: &std::collections::HashSet<String>) {
     match expression {
+        Expr::Located(inner, _) => genericize_expr(inner, names),
         Expr::Closure {
             params,
             result,

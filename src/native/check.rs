@@ -471,6 +471,7 @@ fn infer_generic_expr(
     signatures: &HashMap<String, FunctionSignature>,
 ) -> Option<Type> {
     match expr {
+        Expr::Located(inner, _) => infer_generic_expr(inner, env, signatures),
         Expr::Int(_, ty) => Some(ty.clone()),
         Expr::Float(_) => Some(Type::Float),
         Expr::Bool(_) => Some(Type::Bool),
@@ -684,6 +685,7 @@ fn specialize_function_value(
 
 fn substitute_expr(expr: &mut Expr, substitutions: &HashMap<String, Type>) {
     match expr {
+        Expr::Located(inner, _) => substitute_expr(inner, substitutions),
         Expr::Closure {
             params,
             result,
@@ -810,7 +812,9 @@ fn specialize_statements(
                 ty,
                 value,
             } => {
-                let value = if let (Expr::Name(generic_name), Some(expected)) = (value, ty) {
+                let value = if let (Expr::Name(generic_name), Some(expected)) =
+                    (unlocated(value), ty)
+                {
                     if generic.contains_key(generic_name) {
                         specialize_function_value(
                             generic_name,
@@ -821,7 +825,7 @@ fn specialize_statements(
                             generated,
                             errors,
                         )
-                        .map(Expr::Name)
+                        .map(|name| replace_name_expression(value, name))
                         .unwrap_or_else(|| {
                             specialize_expr(
                                 value, env, generic, signatures, cache, generated, errors,
@@ -848,7 +852,7 @@ fn specialize_statements(
             }
             Stmt::Assign { name, value } => {
                 let value = if let (Expr::Name(generic_name), Some(expected)) =
-                    (value, env.get(name))
+                    (unlocated(value), env.get(name))
                 {
                     if generic.contains_key(generic_name) {
                         specialize_function_value(
@@ -860,7 +864,7 @@ fn specialize_statements(
                             generated,
                             errors,
                         )
-                        .map(Expr::Name)
+                        .map(|name| replace_name_expression(value, name))
                         .unwrap_or_else(|| {
                             specialize_expr(
                                 value, env, generic, signatures, cache, generated, errors,
@@ -1026,6 +1030,13 @@ fn specialize_statements(
         .collect()
 }
 
+fn replace_name_expression(expression: &Expr, name: String) -> Expr {
+    match expression {
+        Expr::Located(_, span) => Expr::Located(Box::new(Expr::Name(name)), *span),
+        _ => Expr::Name(name),
+    }
+}
+
 fn specialize_expr(
     expr: &Expr,
     env: &HashMap<String, Type>,
@@ -1036,6 +1047,12 @@ fn specialize_expr(
     errors: &mut Vec<Diagnostic>,
 ) -> Expr {
     match expr {
+        Expr::Located(inner, span) => Expr::Located(
+            Box::new(specialize_expr(
+                inner, env, generic, signatures, cache, generated, errors,
+            )),
+            *span,
+        ),
         Expr::Call {
             name,
             arguments,
@@ -1049,14 +1066,19 @@ fn specialize_expr(
                 .enumerate()
                 .map(|(index, expression)| {
                     if let (Expr::Name(value), Some(parameters)) =
-                        (expression, &expected_parameters)
+                        (unlocated(expression), &expected_parameters)
                     {
                         if let Some(expected) = parameters.get(index) {
                             if generic.contains_key(value) {
                                 if let Some(mangled) = specialize_function_value(
                                     value, expected, generic, signatures, cache, generated, errors,
                                 ) {
-                                    return Expr::Name(mangled);
+                                    return match expression {
+                                        Expr::Located(_, span) => {
+                                            Expr::Located(Box::new(Expr::Name(mangled)), *span)
+                                        }
+                                        _ => Expr::Name(mangled),
+                                    };
                                 }
                             }
                         }
@@ -2073,7 +2095,7 @@ fn check_function(
                 if expr(condition, &loop_names, signatures, layouts, errors) != Some(Type::Bool) {
                     errors.push(Diagnostic {
                         message: "for condition must be bool".into(),
-                        span: None,
+                        span: expression_span(condition),
                     });
                 }
                 if !matches!(step.as_ref(), Stmt::Assign { .. }) {
@@ -2097,11 +2119,11 @@ fn check_function(
                 if expr(condition, &names, signatures, layouts, errors) != Some(Type::Bool) {
                     errors.push(Diagnostic {
                         message: "while condition must be bool".into(),
-                        span: None,
+                        span: expression_span(condition),
                     });
                 }
                 let body_flow = check_block(body, &names, function, signatures, layouts, errors, 1);
-                returned |= matches!(condition, Expr::Bool(true))
+                returned |= matches!(unlocated(condition), Expr::Bool(true))
                     && body_flow.returns
                     && !body_flow.breaks_loop;
             }
@@ -2113,7 +2135,7 @@ fn check_function(
                 if expr(condition, &names, signatures, layouts, errors) != Some(Type::Bool) {
                     errors.push(Diagnostic {
                         message: "if condition must be bool".into(),
-                        span: None,
+                        span: expression_span(condition),
                     });
                 }
                 let then_flow =
@@ -2147,7 +2169,7 @@ fn check_function(
                                 super::analyzer::display_type(annotation),
                                 super::analyzer::display_type(&inferred),
                             ),
-                            span: None,
+                            span: expression_span(value),
                         });
                     }
                 }
@@ -2163,7 +2185,7 @@ fn check_function(
                     if !mutable {
                         errors.push(Diagnostic {
                             message: format!("immutable binding `{name}`"),
-                            span: None,
+                            span: expression_span(value),
                         });
                     }
                     if let Some(value_type) = expr(value, &names, signatures, layouts, errors) {
@@ -2174,7 +2196,7 @@ fn check_function(
                                     super::analyzer::display_type(&binding_type),
                                     super::analyzer::display_type(&value_type),
                                 ),
-                                span: None,
+                                span: expression_span(value),
                             });
                         }
                     }
@@ -2202,7 +2224,7 @@ fn check_function(
                         if index_type != Some(Type::I32) {
                             errors.push(Diagnostic {
                                 message: "list index must be i32".into(),
-                                span: None,
+                                span: expression_span(index),
                             });
                         }
                         Some(*element)
@@ -2211,7 +2233,7 @@ fn check_function(
                         if index_type != Some(*key.clone()) {
                             errors.push(Diagnostic {
                                 message: "map key type mismatch".into(),
-                                span: None,
+                                span: expression_span(index),
                             });
                         }
                         Some(*value)
@@ -2220,7 +2242,7 @@ fn check_function(
                         if index_type != Some(Type::I32) {
                             errors.push(Diagnostic {
                                 message: "bytes index must be i32".into(),
-                                span: None,
+                                span: expression_span(index),
                             });
                         }
                         Some(Type::I32)
@@ -2236,7 +2258,7 @@ fn check_function(
                 if expected != value_type {
                     errors.push(Diagnostic {
                         message: "indexed assignment type mismatch".into(),
-                        span: None,
+                        span: expression_span(value),
                     });
                 }
             }
@@ -2251,7 +2273,7 @@ fn check_function(
                             super::analyzer::display_type(&function.result),
                             display_optional_type(actual.as_ref()),
                         ),
-                        span: None,
+                        span: expression_span(value),
                     });
                 }
             }
@@ -2259,7 +2281,7 @@ fn check_function(
                 if expr(value, &names, signatures, layouts, errors) != Some(Type::String) {
                     errors.push(Diagnostic {
                         message: "panic expects one string message".into(),
-                        span: None,
+                        span: expression_span(value),
                     });
                 }
             }
@@ -2391,7 +2413,7 @@ fn check_block(
                 if expr(condition, &loop_names, signatures, layouts, errors) != Some(Type::Bool) {
                     errors.push(Diagnostic {
                         message: "for condition must be bool".into(),
-                        span: None,
+                        span: expression_span(condition),
                     });
                 }
                 if !matches!(step.as_ref(), Stmt::Assign { .. }) {
@@ -2444,7 +2466,7 @@ fn check_block(
                                 super::analyzer::display_type(annotation),
                                 super::analyzer::display_type(&inferred),
                             ),
-                            span: None,
+                            span: expression_span(value),
                         });
                     }
                 }
@@ -2471,7 +2493,7 @@ fn check_block(
                                 super::analyzer::display_type(&ty),
                                 display_optional_type(actual.as_ref()),
                             ),
-                            span: None,
+                            span: expression_span(value),
                         });
                     }
                 }
@@ -2497,7 +2519,7 @@ fn check_block(
                         if index_type != Some(Type::I32) {
                             errors.push(Diagnostic {
                                 message: "list index must be i32".into(),
-                                span: None,
+                                span: expression_span(index),
                             });
                         }
                         Some(*element)
@@ -2506,7 +2528,7 @@ fn check_block(
                         if index_type != Some(*key.clone()) {
                             errors.push(Diagnostic {
                                 message: "map key type mismatch".into(),
-                                span: None,
+                                span: expression_span(index),
                             });
                         }
                         Some(*value)
@@ -2515,7 +2537,7 @@ fn check_block(
                         if index_type != Some(Type::I32) {
                             errors.push(Diagnostic {
                                 message: "bytes index must be i32".into(),
-                                span: None,
+                                span: expression_span(index),
                             });
                         }
                         Some(Type::I32)
@@ -2525,7 +2547,7 @@ fn check_block(
                 if expected != value_type {
                     errors.push(Diagnostic {
                         message: "indexed assignment type mismatch".into(),
-                        span: None,
+                        span: expression_span(value),
                     });
                 }
             }
@@ -2541,7 +2563,7 @@ fn check_block(
                             super::analyzer::display_type(&function.result),
                             display_optional_type(actual.as_ref()),
                         ),
-                        span: None,
+                        span: expression_span(value),
                     });
                 }
             }
@@ -2587,7 +2609,7 @@ fn check_block(
                 if expr(condition, &names, signatures, layouts, errors) != Some(Type::Bool) {
                     errors.push(Diagnostic {
                         message: "if condition must be bool".into(),
-                        span: None,
+                        span: expression_span(condition),
                     });
                 }
                 let then_flow = check_block(
@@ -2604,7 +2626,7 @@ fn check_block(
                 if expr(condition, &names, signatures, layouts, errors) != Some(Type::Bool) {
                     errors.push(Diagnostic {
                         message: "while condition must be bool".into(),
-                        span: None,
+                        span: expression_span(condition),
                     });
                 }
                 let body_flow = check_block(
@@ -2616,11 +2638,11 @@ fn check_block(
                     errors,
                     loop_depth + 1,
                 );
-                flow.returns = matches!(condition, Expr::Bool(true))
+                flow.returns = matches!(unlocated(condition), Expr::Bool(true))
                     && body_flow.returns
                     && !body_flow.breaks_loop;
                 flow.can_fall_through =
-                    !matches!(condition, Expr::Bool(true)) || body_flow.breaks_loop;
+                    !matches!(unlocated(condition), Expr::Bool(true)) || body_flow.breaks_loop;
             }
             Stmt::Stop => {
                 if loop_depth == 0 {
@@ -2656,6 +2678,14 @@ fn expr(
     errors: &mut Vec<Diagnostic>,
 ) -> Option<Type> {
     match expression {
+        Expr::Located(inner, span) => {
+            let first_diagnostic = errors.len();
+            let ty = expr(inner, names, signatures, layouts, errors);
+            for diagnostic in &mut errors[first_diagnostic..] {
+                diagnostic.span.get_or_insert(*span);
+            }
+            ty
+        }
         Expr::Int(_, ty) => Some(ty.clone()),
         Expr::Float(_) => Some(Type::Float),
         Expr::Bool(_) => Some(Type::Bool),
@@ -2936,7 +2966,7 @@ fn expr(
                 });
             }
             let short_circuits = matches!(
-                (operator.as_str(), left.as_ref()),
+                (operator.as_str(), unlocated(left)),
                 ("&&", Expr::Bool(false)) | ("||", Expr::Bool(true))
             );
             let mut right_errors = vec![];
@@ -2994,7 +3024,7 @@ fn expr(
                                 display_optional_type(actual.as_ref()),
                                 super::analyzer::display_type(expected),
                             ),
-                            span: None,
+                            span: expression_span(argument),
                         });
                     }
                 }
@@ -3040,7 +3070,7 @@ fn expr(
                                     display_optional_type(actual.as_ref()),
                                     super::analyzer::display_type(expected),
                                 ),
-                                span: None,
+                                span: expression_span(argument),
                             });
                         }
                     }
@@ -3418,7 +3448,7 @@ fn expr(
                                             display_optional_type(actual.as_ref()),
                                             super::analyzer::display_type(expected),
                                         ),
-                                        span: None,
+                                        span: arguments.get(index).and_then(expression_span),
                                     });
                                 }
                             }
@@ -3458,7 +3488,7 @@ fn expr(
                                 display_optional_type(argument_type.as_ref()),
                                 super::analyzer::display_type(parameter_type),
                             ),
-                            span: None,
+                            span: arguments.get(index).and_then(expression_span),
                         });
                     }
                 }
@@ -3498,7 +3528,7 @@ fn expr(
                             super::analyzer::display_type(ty),
                             display_optional_type(field_types[index].as_ref()),
                         ),
-                        span: None,
+                        span: expression_span(&fields[index].1),
                     }),
                     None => errors.push(Diagnostic {
                         message: format!("missing field `{field}`"),
@@ -3548,7 +3578,7 @@ fn expr(
             (Some(Type::List(element)), Some(Type::I32)) => Some(*element),
             (Some(Type::Map(key, value)), Some(index)) if *key == index => Some(*value),
             (Some(Type::Tuple(elements)), Some(Type::I32)) => {
-                let Expr::Int(index, _) = index.as_ref() else {
+                let Expr::Int(index, _) = unlocated(index) else {
                     errors.push(Diagnostic {
                         message: "tuple index must be a constant integer".into(),
                         span: None,
@@ -3607,7 +3637,7 @@ fn expr(
             }
             Some(Type::Bool)
         }
-        Expr::Binary(left, operator, right, _) => {
+        Expr::Binary(left, operator, right, operator_span) => {
             let left_type = expr(left, names, signatures, layouts, errors);
             let right_type = expr(right, names, signatures, layouts, errors);
             if *operator == '+' && left_type == Some(Type::String) && right_type == Some(Type::String) {
@@ -3616,22 +3646,22 @@ fn expr(
             if left_type != right_type {
                 errors.push(Diagnostic {
                     message: "numeric operands must have same type".into(),
-                    span: None,
+                    span: Some(*operator_span),
                 });
             } else if !matches!(left_type, Some(Type::I32 | Type::I64 | Type::Float)) {
                 errors.push(Diagnostic {
                     message: "arithmetic operands require integers".into(),
-                    span: None,
+                    span: Some(*operator_span),
                 });
-            } else if *operator == '/' && matches!(right.as_ref(), Expr::Int(0, _)) {
+            } else if *operator == '/' && matches!(unlocated(right), Expr::Int(0, _)) {
                 errors.push(Diagnostic {
                     message: "division by zero".into(),
-                    span: None,
+                    span: Some(*operator_span),
                 });
             } else if constant_arithmetic_overflows(left, *operator, right, left_type.as_ref()) {
                 errors.push(Diagnostic {
                     message: "integer overflow".into(),
-                    span: None,
+                    span: Some(*operator_span),
                 });
             }
             left_type
@@ -3647,7 +3677,7 @@ fn typed_literal(
     layouts: &HashMap<String, StructLayout>,
     errors: &mut Vec<Diagnostic>,
 ) -> Option<Type> {
-    match (annotation, value) {
+    match (annotation, unlocated(value)) {
         (Some(Type::List(element)), Expr::List(elements, _)) if elements.is_empty() => {
             Some(Type::List(element.clone()))
         }
@@ -3659,7 +3689,7 @@ fn typed_literal(
 }
 
 fn root_name(expression: &Expr) -> Option<&str> {
-    match expression {
+    match unlocated(expression) {
         Expr::Name(name) => Some(name),
         Expr::Index { base, .. } => root_name(base),
         _ => None,
@@ -3667,7 +3697,7 @@ fn root_name(expression: &Expr) -> Option<&str> {
 }
 
 fn collect_expr_names(expression: &Expr, names: &mut HashSet<String>) {
-    match expression {
+    match unlocated(expression) {
         Expr::Name(name) => {
             names.insert(name.clone());
         }
@@ -3721,7 +3751,7 @@ fn constant_arithmetic_overflows(
     right: &Expr,
     ty: Option<&Type>,
 ) -> bool {
-    let (Expr::Int(left, _), Expr::Int(right, _)) = (left, right) else {
+    let (Expr::Int(left, _), Expr::Int(right, _)) = (unlocated(left), unlocated(right)) else {
         return false;
     };
     match ty {
@@ -3751,7 +3781,7 @@ fn constant_arithmetic_overflows(
 }
 
 fn constant_negation_overflows(value: &Expr, ty: Option<&Type>) -> bool {
-    let Expr::Int(value, _) = value else {
+    let Expr::Int(value, _) = unlocated(value) else {
         return false;
     };
     match ty {
@@ -3765,7 +3795,7 @@ fn constant_negation_overflows(value: &Expr, ty: Option<&Type>) -> bool {
 
 #[cfg(test)]
 mod incremental_tests {
-    use super::{check, check_with_stats};
+    use super::{check, check_incremental_with_files, check_with_stats};
     use crate::native::syntax;
     use std::path::Path;
 
@@ -3781,5 +3811,39 @@ mod incremental_tests {
         let changed_program = syntax::parse(path, changed).unwrap();
         let (_, reused) = check_with_stats(&changed_program, Some(&previous)).unwrap();
         assert_eq!(reused, 1);
+    }
+
+    #[test]
+    fn checker_type_errors_point_to_the_wrong_argument_and_return_value() {
+        let source = concat!(
+            "function add(value: i32) -> i32 { return value }\n",
+            "function main() -> i32 { let result: i32 = add(\"not an integer\") return \"not an integer\" }",
+        );
+        let program = syntax::parse(Path::new("main.xen"), source).unwrap();
+        let errors = check_incremental_with_files(&program, None).unwrap_err();
+        let argument_error = errors
+            .iter()
+            .find(|error| error.diagnostic.message.starts_with("argument 1 to `add`"))
+            .unwrap();
+        let argument_span = argument_error.diagnostic.span.unwrap();
+        assert_eq!(
+            &source[argument_span.start..argument_span.end],
+            "\"not an integer\""
+        );
+
+        let return_error = errors
+            .iter()
+            .find(|error| {
+                error
+                    .diagnostic
+                    .message
+                    .starts_with("return type mismatch in `main`")
+            })
+            .unwrap();
+        let return_span = return_error.diagnostic.span.unwrap();
+        assert_eq!(
+            &source[return_span.start..return_span.end],
+            "\"not an integer\""
+        );
     }
 }

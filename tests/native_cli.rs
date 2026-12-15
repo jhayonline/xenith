@@ -874,8 +874,8 @@ fn check_locates_repeated_condition_diagnostics_in_source_order() {
     let stderr = String::from_utf8_lossy(&output.stderr);
 
     assert!(!output.status.success());
-    assert!(stderr.contains("src/main.xen:2:5: error: if condition must be bool"));
-    assert!(stderr.contains("src/main.xen:3:5: error: if condition must be bool"));
+    assert!(stderr.contains("src/main.xen:2:8: error: if condition must be bool"));
+    assert!(stderr.contains("src/main.xen:3:8: error: if condition must be bool"));
 }
 
 #[test]

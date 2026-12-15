@@ -1,7 +1,7 @@
 use super::{
     check::{StructLayout, TypedProgram},
     error::NativeError,
-    syntax::{Expr, Function, InterpolationPart, MatchArm, Span, Stmt, Type},
+    syntax::{Expr, Function, InterpolationPart, MatchArm, Span, Stmt, Type, unlocated},
 };
 use cranelift_codegen::{
     ir::{
@@ -271,6 +271,7 @@ fn capture_expr_type(
     layouts: &HashMap<String, StructLayout>,
 ) -> Option<Type> {
     match expression {
+        Expr::Located(inner, _) => capture_expr_type(inner, scope, signatures, layouts),
         Expr::Int(_, ty) => Some(ty.clone()),
         Expr::Float(_) => Some(Type::Float),
         Expr::Bool(_) => Some(Type::Bool),
@@ -384,6 +385,7 @@ fn collect_closure_expr(
     scope: &HashMap<String, Type>,
 ) {
     match expression {
+        Expr::Located(inner, _) => collect_closure_expr(inner, out, captures, scope),
         Expr::Closure {
             params,
             result,
@@ -473,7 +475,7 @@ fn collect_closure_expr(
 }
 
 fn collect_names(expression: &Expr, names: &mut HashSet<String>) {
-    match expression {
+    match unlocated(expression) {
         Expr::Name(name) => {
             names.insert(name.clone());
         }
@@ -1115,6 +1117,7 @@ fn emit_retain_borrowed_with_layouts(
     m: &mut ObjectModule,
     layouts: &HashMap<String, StructLayout>,
 ) {
+    let expression = unlocated(expression);
     if matches!(expression, Expr::Name(_) | Expr::Field { .. })
         || matches!(expression, Expr::Index { .. }) && !projection_is_owned(expression)
     {
@@ -1129,6 +1132,7 @@ fn emit_retain_borrowed(
     ty: &Type,
     m: &mut ObjectModule,
 ) {
+    let expression = unlocated(expression);
     if let Some(lane) = managed_lane(ty).filter(|_| {
         matches!(expression, Expr::Name(_) | Expr::Field { .. })
             || matches!(expression, Expr::Index { .. }) && !projection_is_owned(expression)
@@ -1197,6 +1201,7 @@ fn release_owned_temporary_with_layouts(
     m: &mut ObjectModule,
     layouts: &HashMap<String, StructLayout>,
 ) {
+    let expression = unlocated(expression);
     if matches!(expression, Expr::Name(_) | Expr::Field { .. })
         || matches!(expression, Expr::Index { .. }) && !projection_is_owned(expression)
     {
@@ -1206,7 +1211,7 @@ fn release_owned_temporary_with_layouts(
 }
 
 fn projection_is_owned(expression: &Expr) -> bool {
-    match expression {
+    match unlocated(expression) {
         Expr::Index { base, .. } | Expr::Field { base, .. } => projection_is_owned(base),
         Expr::Name(_) => false,
         _ => true,
@@ -1220,6 +1225,7 @@ fn release_owned_temporary(
     ty: &Type,
     m: &mut ObjectModule,
 ) {
+    let expression = unlocated(expression);
     if matches!(expression, Expr::Name(_) | Expr::Field { .. })
         || matches!(expression, Expr::Index { .. }) && !projection_is_owned(expression)
     {
@@ -2068,7 +2074,7 @@ fn lower_while(
     inherited_shadows: &HashSet<String>,
     step: Option<&Stmt>,
 ) -> LowerFlow {
-    let always_true = matches!(condition, Expr::Bool(true));
+    let always_true = matches!(unlocated(condition), Expr::Bool(true));
     // A classic `for` loop's update expression is part of its back edge.  Its
     // assignments must therefore be carried through the loop even when the
     // body only reads the variable (and especially when `skip` bypasses the
@@ -2332,7 +2338,7 @@ fn lower(
     layouts: &HashMap<String, StructLayout>,
 ) -> (Vec<Value>, Type) {
     let lowered = lower_inner(b, expression, values, ids, m, layouts);
-    let may_raise = match expression {
+    let may_raise = match unlocated(expression) {
         Expr::Call { .. }
         | Expr::Index { .. }
         | Expr::Interpolated(_, _)
@@ -2396,6 +2402,7 @@ fn lower_inner(
     l: &HashMap<String, StructLayout>,
 ) -> (Vec<Value>, Type) {
     match x {
+        Expr::Located(inner, _) => lower(b, inner, v, ids, m, l),
         Expr::Int(n, t) => (vec![b.ins().iconst(flat(t, l)[0], *n)], t.clone()),
         Expr::Float(value) => (vec![b.ins().f64const(*value)], Type::Float),
         Expr::Bool(value) => (
@@ -2768,7 +2775,7 @@ fn lower_inner(
                 false
             };
             let mut entries = pairs.clone();
-            entries.sort_by_key(|(key, _)| match key {
+            entries.sort_by_key(|(key, _)| match unlocated(key) {
                 Expr::String(value) => value.clone(),
                 _ => String::new(),
             });
@@ -3066,7 +3073,7 @@ fn lower_inner(
                     (*value, pointer)
                 }
                 Type::Tuple(elements) => {
-                    let Expr::Int(position, _) = index_expr else {
+                    let Expr::Int(position, _) = unlocated(index_expr) else {
                         unreachable!()
                     };
                     let position = usize::try_from(*position).unwrap_or(0);
@@ -6680,6 +6687,7 @@ fn infer_lowered_type(
     layouts: &HashMap<String, StructLayout>,
 ) -> Type {
     match expression {
+        Expr::Located(inner, _) => infer_lowered_type(inner, values, ids, layouts),
         Expr::Int(_, ty) => ty.clone(),
         Expr::Null => Type::Null,
         Expr::Float(_) => Type::Float,
@@ -6997,7 +7005,7 @@ fn lower_binding(
     m: &mut ObjectModule,
     layouts: &HashMap<String, StructLayout>,
 ) -> (Vec<Value>, Type) {
-    match (annotation, value) {
+    match (annotation, unlocated(value)) {
         (Some(Type::Function(_, _)), Expr::Name(name)) if ids.contains_key(name) => {
             let callee = m.declare_func_in_func(ids[name].0, b.func);
             let env = b.ins().iconst(types::I64, 0);
