@@ -16,7 +16,7 @@ syn keyword xenithTodo contained TODO FIXME NOTE HACK XXX
 syn match xenithComment "#.*$" contains=xenithTodo,@Spell
 
 " --- Keywords -------------------------------------------------------------
-syn keyword xenithDeclaration let mut export
+syn keyword xenithDeclaration let mut export const
 syn keyword xenithDeclaration struct skipwhite nextgroup=xenithTypeDef
 syn keyword xenithDeclaration enum skipwhite nextgroup=xenithTypeDef
 syn keyword xenithDeclaration function fn skipwhite nextgroup=xenithFunction
@@ -54,7 +54,7 @@ syn match xenithFloat "\<\d\+\.\d*"
 " --- Built-ins ------------------------------------------------------------
 " --- Functions ------------------------------------------------------------
 syn match xenithFunctionCall "\<\w\+\ze\s*("
-syn match xenithBuiltin "\<\%(echo\|len\|map\|filter\|find\|contains\|append\|remove\|validate\)\>\ze\s*("
+syn match xenithBuiltin "\<\%(echo\|len\|map\|filter\|flat_map\|range\|find\|contains\|append\|remove\|validate\)\>\ze\s*("
 " A field after a dot reads as a member, not a call.
 syn match xenithMember "\.\zs\w\+"
 
