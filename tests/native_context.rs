@@ -1,0 +1,159 @@
+//! Values that take their shape from where they are used: struct literals
+//! without the struct's name, tuples and lists of bare variants, and `+` on
+//! lists. Together they let a configuration read as data.
+
+use std::{path::Path, process::Command};
+use xenith::native::{
+    check::check,
+    codegen::{emit_object, link_host},
+    syntax::parse,
+};
+
+fn run(source: &str) -> std::process::Output {
+    let program = parse(Path::new("main.xen"), source).unwrap();
+    let typed = check(&program).unwrap_or_else(|errors| panic!("{errors:?}"));
+    let directory = tempfile::tempdir().unwrap();
+    let object = directory.path().join("main.o");
+    let executable = directory.path().join("main");
+    emit_object(&typed, &object).unwrap();
+    link_host(&object, &executable).unwrap();
+    Command::new(executable).output().unwrap()
+}
+
+fn errors(source: &str) -> Vec<String> {
+    let program = parse(Path::new("main.xen"), source).unwrap();
+    check(&program)
+        .err()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|error| error.message)
+        .collect()
+}
+
+#[test]
+fn a_configuration_reads_as_data() {
+    // The OsXLand configuration shape, with the library's types inline.
+    let output = run(r##"
+    enum Direction { Left, Down, Up, Right }
+    enum Action { Workspace(i32), MoveToWorkspace(i32), MoveFocus(Direction), SwapWindow(Direction) }
+    struct General { gaps_in: i32 = 8, gaps_out: i32 = 8, focus_follows_mouse: bool = true }
+    struct Decoration { rounding: i32 = 10, border: string = "#ffffff" }
+    struct Notch { screenshots: bool = false }
+    struct Bind { mods: string, key: string, action: Action }
+    struct Rule { app: string, title: Option<string> = None, float: bool = false }
+    struct Config {
+        general: General = {},
+        decoration: Decoration = {},
+        notch: Notch = {},
+        binds: list<Bind> = [],
+        rules: list<Rule> = [],
+        exec_once: list<string> = []
+    }
+
+    fn main() -> i32 {
+        echo(json_encode(Config {
+            general:    { gaps_in: 6, gaps_out: 10 },
+            decoration: { rounding: 12, border: "#00d5ff" },
+            notch:      { screenshots: true },
+            binds:      movement() + workspaces(),
+            rules:      [{ app: "com.apple.finder", float: true }],
+            exec_once:  ["open -a Ghostty"],
+        }))
+        return 0
+    }
+
+    fn movement() -> list<Bind> {
+        let mut binds: list<Bind> = []
+        let keys: list<tuple<string, Direction>> = [("H", Left), ("L", Right)]
+        for (pair in keys) {
+            binds = append(binds, { mods: "SUPER", key: pair[0], action: MoveFocus(pair[1]) })
+        }
+        return binds
+    }
+
+    fn workspaces() -> list<Bind> {
+        let mut binds: list<Bind> = []
+        for (i in range(1, 3)) {
+            binds = append(binds, { mods: "SUPER", key: "{i}", action: Workspace(i) })
+        }
+        return binds
+    }
+    "##);
+    assert!(output.status.success());
+    let value: serde_json::Value =
+        serde_json::from_str(String::from_utf8_lossy(&output.stdout).trim_end()).unwrap();
+    assert_eq!(
+        value,
+        serde_json::json!({
+            "general": {"gaps_in": 6, "gaps_out": 10, "focus_follows_mouse": true},
+            "decoration": {"rounding": 12, "border": "#00d5ff"},
+            "notch": {"screenshots": true},
+            "binds": [
+                {"mods": "SUPER", "key": "H", "action": {"MoveFocus": "Left"}},
+                {"mods": "SUPER", "key": "L", "action": {"MoveFocus": "Right"}},
+                {"mods": "SUPER", "key": "1", "action": {"Workspace": 1}},
+                {"mods": "SUPER", "key": "2", "action": {"Workspace": 2}}
+            ],
+            "rules": [{"app": "com.apple.finder", "float": true}],
+            "exec_once": ["open -a Ghostty"]
+        })
+    );
+}
+
+#[test]
+fn an_unnamed_struct_literal_is_checked_like_a_named_one() {
+    let base = "struct Gaps { inner: i32 = 4, outer: i32 } fn show(gaps: Gaps) -> i32 { return gaps.inner }";
+    let found = errors(&format!("{base} fn main() -> i32 {{ return show({{ outer: 1, wide: 2 }}) }}"));
+    assert!(found.iter().any(|m| m == "unknown field `wide` of `Gaps`"), "{found:?}");
+    let found = errors(&format!("{base} fn main() -> i32 {{ return show({{ inner: 1 }}) }}"));
+    assert!(found.iter().any(|m| m == "missing field `outer`"), "{found:?}");
+    let found = errors(&format!("{base} fn main() -> i32 {{ return show({{ outer: \"wide\" }}) }}"));
+    assert!(found.iter().any(|m| m.contains("field `outer` of `Gaps` expects `i32`, found `string`")), "{found:?}");
+    let output = run(&format!("{base} fn main() -> i32 {{ return show({{ outer: 1 }}) }}"));
+    assert_eq!(output.status.code(), Some(4));
+}
+
+#[test]
+fn braces_are_still_a_map_where_a_map_is_expected() {
+    let output = run(r#"
+    fn main() -> i32 {
+        let key: string = "a"
+        let scores: map<string, i32> = {key: 40, "b": 2}
+        return scores["a"] + scores["b"]
+    }"#);
+    assert_eq!(output.status.code(), Some(42));
+}
+
+#[test]
+fn adding_lists_leaves_both_unchanged() {
+    let output = run(r#"
+    fn main() -> i32 {
+        let first: list<i32> = [1, 2]
+        let second: list<i32> = [3]
+        let both: list<i32> = first + second + [4]
+        echo("{len(first)} {len(second)} {len(both)} {both[3]}")
+        return 0
+    }"#);
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "2 1 4 4\n");
+}
+
+#[test]
+fn unnamed_structs_nest_inside_unnamed_structs() {
+    // Every rewrite runs children first; a parent rewritten first would move
+    // its children before their own rewrites ran.
+    let output = run(r#"
+    enum Side { Left, Right }
+    struct Edge { side: Side = Left, width: i64 = 1 }
+    struct Frame { top: Edge = {}, label: string = "x" }
+    fn main() -> i32 {
+        let frame: Frame = { top: { side: Right, width: 5 } }
+        let plain: Frame = {}
+        echo(json_encode(frame))
+        echo(json_encode(plain))
+        return 0
+    }"#);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "{\"top\":{\"side\":\"Right\",\"width\":5},\"label\":\"x\"}\n{\"top\":{\"side\":\"Left\",\"width\":1},\"label\":\"x\"}\n"
+    );
+}
