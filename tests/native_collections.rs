@@ -199,3 +199,47 @@ fn native_net_module_binds_and_closes_a_tcp_listener() {
     );
     assert_eq!(Command::new(executable).status().unwrap().code(), Some(42));
 }
+
+#[test]
+fn range_loops_from_start_up_to_end() {
+    let (_directory, executable) = build_source(
+        r#"fn main() -> i32 {
+            let mut total: i32 = 0
+            let mut count: i32 = 0
+            for (i in range(1, 10)) {
+                total = total + i
+                count = count + 1
+            }
+            if (total != 45) { return 1 }
+            if (count != 9) { return 2 }
+            let mut wide: i64 = 0i64
+            for (i in range(1i64, 4i64)) { wide = wide + i }
+            if (wide != 6i64) { return 3 }
+            let values: list<i32> = range(0, 3)
+            if (len(values) != 3) { return 4 }
+            if (values[2] != 2) { return 5 }
+            if (len(range(5, 5)) != 0) { return 6 }
+            if (len(range(5, 1)) != 0) { return 7 }
+            let mut negative: i32 = 0
+            for (i in range(-2, 1)) { negative = negative + i }
+            if (negative != -3) { return 8 }
+            return 42
+        }"#,
+    );
+    assert_eq!(Command::new(executable).status().unwrap().code(), Some(42));
+}
+
+#[test]
+fn range_needs_two_integers_of_one_type() {
+    assert_error(r#"fn main() -> i32 { let r = range("a", 3) return 0 }"#, "range expects two integers");
+    assert_error("fn main() -> i32 { let r = range(1, 3i64) return 0 }", "range expects two integers");
+    assert_error("fn main() -> i32 { let r = range(1) return 0 }", "range expects a start and an end");
+}
+
+#[test]
+fn a_program_function_named_range_takes_precedence() {
+    let (_directory, executable) = build_source(
+        "fn range(a: i32, b: i32) -> i32 { return a * b }\nfn main() -> i32 { return range(6, 7) }",
+    );
+    assert_eq!(Command::new(executable).status().unwrap().code(), Some(42));
+}
