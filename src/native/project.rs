@@ -242,17 +242,34 @@ fn load_module(
                 .find(|e| e.name == name.original && e.exported)
                 .cloned();
             match (function, structure, enumeration) {
+                // A diamond, where this file and a module it imports both
+                // import the same declaration, brings it in twice: once here
+                // and once through that module's transitive exports. The same
+                // declaration under the same name is one declaration, not a
+                // duplicate; a different one under that name still is.
                 (Some(mut f), None, None) => {
                     f.name = name.local.clone();
-                    functions.push(f)
+                    if !functions.iter().any(|existing| {
+                        existing.name == f.name
+                            && existing.file == f.file
+                            && existing.span.start == f.span.start
+                    }) {
+                        functions.push(f)
+                    }
                 }
                 (None, Some(mut s), None) => {
                     s.name = name.local.clone();
-                    structs.push(s)
+                    let declaration = format!("{s:?}");
+                    if !structs.iter().any(|existing| format!("{existing:?}") == declaration) {
+                        structs.push(s)
+                    }
                 }
                 (None, None, Some(mut e)) => {
                     e.name = name.local.clone();
-                    enums.push(e)
+                    let declaration = format!("{e:?}");
+                    if !enums.iter().any(|existing| format!("{existing:?}") == declaration) {
+                        enums.push(e)
+                    }
                 }
                 _ => {
                     return Err(NativeError::diagnostics(
