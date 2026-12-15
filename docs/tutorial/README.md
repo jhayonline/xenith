@@ -119,6 +119,24 @@ let config: Config = {
 Braces are a map wherever a map is expected, and everywhere the context does
 not ask for a struct.
 
+A misspelled field or variant is a compile error that names the closest one:
+``unknown field `gaps_ot` of `General`: did you mean `gaps_out`? ``.
+
+`const` gives a value a name at the top of a file. The type is required, and
+the value must be a constant: a literal, an enum variant, an earlier constant,
+or a list, map or struct of those. `export const` makes it importable like a
+function, and a local `let` of the same name hides it inside that function.
+
+```xenith
+const TERMINAL: string = "Ghostty"
+const SIZES: list<i32> = [4, 8, 16]
+
+function main() -> i32 {
+    echo("open -a {TERMINAL}")
+    return SIZES[0]
+}
+```
+
 Generic functions and structs are specialized from concrete uses. Generic
 collection helpers can therefore work across element types:
 
@@ -135,6 +153,27 @@ managed values with reference counting. It detects closure reference cycles and
 raises a catchable error; it does not collect cycles. External resources such
 as database handles and prepared statements still need explicit `close` and
 `finalize` calls.
+
+`map`, `filter` and `flat_map` take a list and a callback: a closure, or the
+name of a function. `flat_map` joins the lists the callback returns for each
+item, so one item can become several. Built-in operations can also be called
+as methods, with the value before the dot: `numbers.map(double)` is
+`map(numbers, double)`, and `items.len()` is `len(items)`.
+
+```xenith
+function double(n: i32) -> i32 {
+    return n * 2
+}
+
+function main() -> i32 {
+    let numbers: list<i32> = [1, 2, 3]
+    let doubled: list<i32> = numbers.map(double)
+    let large: list<i32> = numbers.filter(fn(n: i32) -> bool => n > 1)
+    let repeated: list<i32> = numbers.flat_map(fn(n: i32) -> list<i32> => [n, n])
+    echo("{doubled[2]} {large.len()} {len(repeated)}")
+    return 0
+}
+```
 
 The [`data_summary` example](../../examples/data_summary/README.md) combines a
 generic function, captured threshold, `filter`/`map`, and explicit SQLite

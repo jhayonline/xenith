@@ -120,9 +120,13 @@ match (parsed) {
 ## Built-ins
 
 The compiler also provides a small set of global built-ins, including `echo`,
-`len` and `range`. Their accepted argument types are checked by the compiler.
+`len`, `append`, `contains`, `range`, `map`, `filter` and `flat_map`. Their
+accepted argument types are checked by the compiler.
 `range(start, end)` takes two `i32` or two `i64` values and returns the list of
 integers from `start` up to, not including, `end`.
+`flat_map(items, callback)` calls `callback` on each item and joins the lists
+it returns, in order. Any built-in can be called as a method on a value, so
+`range(1, 4).flat_map(f)` is `flat_map(range(1, 4), f)`.
 
 ## Text
 
