@@ -4175,12 +4175,19 @@ fn fill_struct_defaults(
                 fields.push((field.clone(), default.clone()));
             }
         }
-        chain.push(name.clone());
+        // Only an inserted default can expand forever, so only defaults join
+        // the chain; a nested literal the program wrote, such as a Node in a
+        // Node's kids, is filled like any other.
         let mut recursive = false;
-        for (_, value) in fields.iter_mut() {
-            recursive |= fill_struct_defaults(value, defaults, chain);
+        for (index, (_, value)) in fields.iter_mut().enumerate() {
+            if index < given {
+                recursive |= fill_struct_defaults(value, defaults, chain);
+            } else {
+                chain.push(name.clone());
+                recursive |= fill_struct_defaults(value, defaults, chain);
+                chain.pop();
+            }
         }
-        chain.pop();
         return recursive;
     }
     let mut recursive = false;
