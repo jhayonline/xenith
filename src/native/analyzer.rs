@@ -918,6 +918,7 @@ fn standard_items(path: &str) -> Vec<(String, String, CompletionItemKind)> {
             ("close", CompletionItemKind::FUNCTION),
         ],
         "std::outcome" => &[("Outcome", CompletionItemKind::ENUM)],
+        "std::text" => &[("join", CompletionItemKind::FUNCTION)],
         _ => &[],
     };
     names

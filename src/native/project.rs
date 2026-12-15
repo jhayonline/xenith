@@ -891,6 +891,9 @@ fn standard_native_source(name: &str) -> Option<&'static str> {
              export function byte_array(length: i64) -> bytes { return random_bytes(length) }",
         ),
         "outcome" => Some("export enum Outcome<T, E> { Pass(T), Fail(E) }"),
+        "text" => Some(
+            "export function join(parts: list<string>, separator: string) -> string { let mut out: string = \"\" let mut first: bool = true for (part in parts) { if (first) { first = false } else { out = out + separator } out = out + part } return out }",
+        ),
         "net" => Some(
             "export function bind(address: string, backlog: i64) -> i64 { return tcp_bind(address, backlog) }\n\
              export function accept(listener: i64) -> i64 { return tcp_accept(listener) }\n\
