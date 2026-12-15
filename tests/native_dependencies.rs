@@ -290,3 +290,22 @@ fn two_different_functions_under_one_name_are_still_duplicates() {
     let error = build_error(&config);
     assert!(error.contains("duplicate function `value`"), "{error}");
 }
+
+#[test]
+fn a_namespaced_call_inside_an_interpolation_is_resolved() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = package(
+        &directory.path().join("config"),
+        "config",
+        &[],
+        &[
+            ("keys.xen", "export function label() -> string { return \"Cmd\" }\n"),
+            (
+                "main.xen",
+                "grab * as keys from \"keys\"\nfunction main() -> i32 {\n    echo(\"{keys.label()}+Q\")\n    return 0\n}\n",
+            ),
+        ],
+    );
+    let output = build_and_run(&config, "config");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "Cmd+Q\n");
+}
