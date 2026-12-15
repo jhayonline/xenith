@@ -267,3 +267,31 @@ fn nested_loops_carry_assignments_outward() {
     }"#);
     assert_eq!(String::from_utf8_lossy(&output.stdout), "4 20 2033\n");
 }
+
+#[test]
+fn a_named_function_can_be_passed_where_a_callback_is_expected() {
+    // Lowering a function named as a value dropped its parameter types, so
+    // `map(items, describe)` crashed the compiler instead of compiling.
+    let output = run(r#"
+    enum Mod { Super, Shift }
+    fn mod_name(modifier: Mod) -> string {
+        return match modifier {
+            Mod::Super => "SUPER"
+            Mod::Shift => "SHIFT"
+        }
+    }
+    fn double(n: i32) -> i32 { return n * 2 }
+    fn is_big(n: i32) -> bool { return n > 2 }
+    fn twice(n: i32) -> list<i32> { return [n, n] }
+    fn main() -> i32 {
+        let mods: list<Mod> = [Super, Shift]
+        let names: list<string> = mods.map(mod_name)
+        let numbers: list<i32> = [1, 2, 3]
+        let doubled: list<i32> = map(numbers, double)
+        let big: list<i32> = numbers.filter(is_big)
+        let pairs: list<i32> = numbers.flat_map(twice)
+        echo("{names[0]} {names[1]} {doubled[2]} {len(big)} {len(pairs)}")
+        return 0
+    }"#);
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "SUPER SHIFT 6 1 6\n");
+}
