@@ -8,6 +8,8 @@ pub enum NativeError {
     AlreadyExists(String),
     Io(io::Error),
     NotImplemented(String),
+    /// The host toolchain is missing or failed: no `cc`, or a link error.
+    Toolchain(String),
     Diagnostics {
         path: PathBuf,
         source: String,
@@ -26,6 +28,22 @@ impl NativeError {
     }
     pub fn not_implemented(m: impl Into<String>) -> Self {
         Self::NotImplemented(m.into())
+    }
+    pub fn toolchain(m: impl Into<String>) -> Self {
+        Self::Toolchain(m.into())
+    }
+    /// The process exit status for this error, documented in the README:
+    /// 1 for compile errors in the program, 2 for usage and project errors,
+    /// 3 for toolchain and internal failures. 0 is success.
+    pub fn exit_code(&self) -> i32 {
+        match self {
+            Self::Diagnostics { .. } | Self::DiagnosticsMany { .. } => 1,
+            Self::Usage(_)
+            | Self::InvalidPackageName(_)
+            | Self::ProjectNotFound
+            | Self::AlreadyExists(_) => 2,
+            Self::Io(_) | Self::NotImplemented(_) | Self::Toolchain(_) => 3,
+        }
     }
     pub fn diagnostics(path: PathBuf, source: String, diagnostics: Vec<Diagnostic>) -> Self {
         Self::Diagnostics {
@@ -54,6 +72,7 @@ impl fmt::Display for NativeError {
             Self::NotImplemented(m) => {
                 write!(f, "native compiler support is not implemented yet: {m}")
             }
+            Self::Toolchain(m) => write!(f, "{m}"),
             Self::Diagnostics {
                 path,
                 source,

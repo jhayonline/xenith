@@ -7039,12 +7039,29 @@ pub fn link_host(object: &Path, executable: &Path) -> Result<(), NativeError> {
         .arg("-o")
         .arg(executable)
         .output()
-        .map_err(NativeError::io)?;
+        .map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                NativeError::toolchain(missing_c_compiler())
+            } else {
+                NativeError::toolchain(format!("could not run the C compiler `cc`: {error}"))
+            }
+        })?;
     if out.status.success() {
         Ok(())
     } else {
-        Err(NativeError::not_implemented(
-            String::from_utf8_lossy(&out.stderr).to_string(),
-        ))
+        Err(NativeError::toolchain(format!(
+            "the C compiler could not link the program\n{}",
+            String::from_utf8_lossy(&out.stderr).trim_end()
+        )))
     }
+}
+
+/// Xenith links programs with the host's `cc`; say how to get one.
+pub fn missing_c_compiler() -> String {
+    let install = if cfg!(target_os = "macos") {
+        "install the Xcode Command Line Tools with `xcode-select --install`"
+    } else {
+        "install a C compiler, for example with `sudo apt install build-essential`"
+    };
+    format!("no C compiler found: Xenith links programs with `cc`\nhelp: {install}, then run `xenith doctor`")
 }

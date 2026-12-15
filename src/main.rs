@@ -2,7 +2,7 @@ use std::env;
 use xenith::native::{self, NativeError};
 fn fail(error: NativeError) -> ! {
     eprintln!("error: {error}");
-    std::process::exit(1)
+    std::process::exit(error.exit_code())
 }
 fn main() {
     let mut args = env::args_os();
