@@ -8,7 +8,9 @@ this before working on anything this file lists, and keep it up to date.
 
 **Everything this file asks for is implemented and released in Xenith 0.2.0.**
 All 16 items are done or work as they are; see the checklist at the end and
-the notes under each item. Install with `brew install jhayonline/xenith/xenith`,
+the notes under each item. On top of that, the owner chose the style configs
+are written in (item 17, below): it is on Xenith's `main` and ships in the next
+release. Install with `brew install jhayonline/xenith/xenith`,
 then run `xenith doctor` to check the toolchain. Require `xenith >= 0.2.0`, and
 write `edition = "2027"` in the config's `xenith.toml`.
 
@@ -41,12 +43,12 @@ write `edition = "2027"` in the config's `xenith.toml`.
 4. **One design point for the library: Xenith has no module-level state.**
    There are no global variables, so `config(…)`, `bind(…)` and `emit()` cannot
    collect settings behind the scenes as the target example below assumed.
-   Build one `Config` value instead and hand it to `emit`, which calls
+   The config is one `Config` value that `main` hands to `emit`, which calls
    `encode` from `std::json`. Struct field defaults keep this short, and
    `encode` turns field names into JSON keys, so the struct shapes can mirror
-   OsXLand's schema. A working version is under "The config OsXLand wants
+   OsXLand's schema. The chosen style is under "The config OsXLand wants
    users to write" below.
-5. **Speed.** A config of that size rebuilds in about 0.19 s after an edit,
+5. **Speed.** A config of that size rebuilds in about 0.16 s after an edit,
    and an unchanged config is reused at once.
 
 ### Decisions the owner made
@@ -56,6 +58,14 @@ write `edition = "2027"` in the config's `xenith.toml`.
   job: `rule(Rule { app: "com.apple.finder", float: true })`.
 - **No `T?` shorthand.** Optional values are `Option<T>`, with `Some(x)` and
   `None` written bare wherever the type is known.
+- **Configs are data.** A config is one `Config` value, written with the
+  struct names left out where the field already says them
+  (`general: { gaps_in: 6 }`), and with binds composed from ordinary functions
+  joined by `+`. No `config(…)` calls, no builder chains, no special syntax:
+  OsXLand is how people meet Xenith, so the config should be plain Xenith they
+  can use anywhere. The example under "The config OsXLand wants users to
+  write" is the style to put in templates and docs.
+- **The direction enum is `Direction`,** not `Dir`.
 
 One limit to design around: a string literal cannot appear inside `{…}` in an
 interpolated string, so `"{join(names, ", ")}"` does not compile. Put the
@@ -249,7 +259,7 @@ the syntax below shows the intent and does not have to be the final form.
    **Implemented** (`b77679a`, `dc56af8`), as field defaults:
    `struct General { gaps_in: i32 = 8 }`, then `General { gaps_in: 4 }`, or
    `General {}` for all defaults. A default must be a constant: a literal, an
-   enum variant such as `Dir::Left`, or a list, map or struct of constants, so
+   enum variant such as `Direction::Left`, or a list, map or struct of constants, so
    `general: General = General {}` and `apps: list<string> = []` both work.
    Fields without a default stay required. `Name {}` is only a struct when
    `Name` is capitalised. Defaults inside the `osxland` library also work
@@ -315,7 +325,7 @@ the syntax below shows the intent and does not have to be the final form.
     left out. Lists and tuples are arrays, `map<string, V>` is an object,
     `Some(x)` is `x`, and `None` alone is `null`. A variant without a value is
     its name (`"Close"`); one with a value is `{"Workspace": 3}`, so
-    `MoveFocus(Dir::Left)` is `{"MoveFocus": "Left"}`. Bytes, functions, maps
+    `MoveFocus(Direction::Left)` is `{"MoveFocus": "Left"}`. Bytes, functions, maps
     with non-string keys and variants with several values are compile errors.
     The OsXLand schema can be shaped by choosing struct field names to match.
 
@@ -332,12 +342,12 @@ the syntax below shows the intent and does not have to be the final form.
     shorthand.
 
 13. **Lists of enums with payloads in matches**, for actions like
-    `Action::Workspace(3)` and `Action::MoveFocus(Dir::Left)`. Generic enum
+    `Action::Workspace(3)` and `Action::MoveFocus(Direction::Left)`. Generic enum
     payloads appear in the history, so this may already work; a test with this
     exact shape would help.
 
     **Works, now tested** (`6445e43`): a `list<Action>` of
-    `Action::Workspace(3)` and `Action::MoveFocus(Dir::Left)`, matched with a
+    `Action::Workspace(3)` and `Action::MoveFocus(Direction::Left)`, matched with a
     nested match on the payload. Arms are written `Action::Workspace(n) => …`,
     one per line, without commas.
 
@@ -390,37 +400,62 @@ Three things in it do not fit Xenith: it collects settings in hidden state,
 which Xenith does not have; it reads tuples with `pair.0` (use `pair[0]`); and
 it uses named arguments (use a struct with defaults).
 
-### The same config, as it compiles with Xenith 0.2.0
+### The config to write (Xenith after 0.2.0)
 
-Verified on 2026-12-15: built with `xenith build` against the stand-in library
-below, installed as a dependency at a path with a space in it. It printed
-valid JSON with 26 binds and rebuilt in 0.19 s after an edit.
+This is the style the owner chose. The whole config is one value: each section
+is a field, struct names are left out where the field already gives the type,
+fields left out keep their defaults, and binds come from ordinary functions
+joined with `+`.
+
+Verified on 2026-12-15 against the stand-in library below, installed as a
+dependency at a path with a space in it: it printed valid JSON with 26 binds
+and rebuilt in 0.16 s after an edit. It needs Xenith's `main` from `b8e93f9`
+on, or the next release; it does not compile with 0.2.0.
 
 ```xenith
-grab { Config, General, Decoration, Notch, Rule, Bind, Dir, bind, movefocus, swapwindow, workspace, movetoworkspace, emit } from "osxland"
+grab { Config, Bind, Direction, emit } from "osxland"
 
 function main() -> i32 {
-    let mut binds: list<Bind> = []
-    let dirs = [("H", Dir::Left), ("J", Dir::Down), ("K", Dir::Up), ("L", Dir::Right)]
-    for (pair in dirs) {
-        binds = append(binds, bind("SUPER", pair[0], movefocus(pair[1])))
-        binds = append(binds, bind("SUPER SHIFT", pair[0], swapwindow(pair[1])))
-    }
-    for (i in range(1, 10)) {
-        binds = append(binds, bind("SUPER", "{i}", workspace(i)))
-        binds = append(binds, bind("SUPER SHIFT", "{i}", movetoworkspace(i)))
-    }
-
     return emit(Config {
-        general: General { gaps_in: 6, gaps_out: 10 },
-        decoration: Decoration { rounding: 12, border: "#00d5ff" },
-        notch: Notch { screenshots: true },
-        binds: binds,
-        rules: [Rule { app: "com.apple.finder", float: true }],
-        exec_once: ["open -a Ghostty"]
+        general:    { gaps_in: 6, gaps_out: 10 },
+        decoration: { rounding: 12, border: "#00d5ff" },
+        notch:      { screenshots: true },
+        binds:      movement() + workspaces(),
+        rules:      [{ app: "com.apple.finder", float: true }],
+        exec_once:  ["open -a Ghostty"],
     })
 }
+
+function movement() -> list<Bind> {
+    let mut binds: list<Bind> = []
+    let keys: list<tuple<string, Direction>> = [("H", Left), ("J", Down), ("K", Up), ("L", Right)]
+    for (pair in keys) {
+        binds = append(binds, { mods: "SUPER", key: pair[0], action: MoveFocus(pair[1]) })
+        binds = append(binds, { mods: "SUPER SHIFT", key: pair[0], action: SwapWindow(pair[1]) })
+    }
+    return binds
+}
+
+function workspaces() -> list<Bind> {
+    let mut binds: list<Bind> = []
+    for (i in range(1, 10)) {
+        binds = append(binds, { mods: "SUPER", key: "{i}", action: Workspace(i) })
+        binds = append(binds, { mods: "SUPER SHIFT", key: "{i}", action: MoveToWorkspace(i) })
+    }
+    return binds
+}
 ```
+
+What the language does for it:
+
+- `general: { gaps_in: 6 }` builds a `General` because the field is one. Fields
+  left out take their defaults, and `{}` takes them all. Unknown, missing and
+  mistyped fields are compile errors naming the struct.
+- `Left`, `MoveFocus(…)` and `Workspace(i)` need no enum prefix wherever the
+  type is known, including inside tuples in a typed list.
+- `movement() + workspaces()` joins two lists into a new one.
+- Only `Config`, `Bind`, `Direction` and `emit` are imported. The library needs
+  no helper functions such as `bind(…)` or `movefocus(…)`.
 
 The stand-in `osxland` library it was built against. It shows the shape, not
 the real schema, which the OsXLand session owns: rename fields and variants to
@@ -429,8 +464,8 @@ match `docs/config.md`, since `encode` uses the names as JSON keys.
 ```xenith
 grab { encode } from "std::json"
 
-export enum Dir { Left, Down, Up, Right }
-export enum Action { Workspace(i32), MoveToWorkspace(i32), MoveFocus(Dir), SwapWindow(Dir) }
+export enum Direction { Left, Down, Up, Right }
+export enum Action { Workspace(i32), MoveToWorkspace(i32), MoveFocus(Direction), SwapWindow(Direction) }
 
 export struct General { gaps_in: i32 = 8, gaps_out: i32 = 8, focus_follows_mouse: bool = true }
 export struct Decoration { rounding: i32 = 10, border: string = "#ffffff" }
@@ -439,21 +474,13 @@ export struct Bind { mods: string, key: string, action: Action }
 export struct Rule { app: string, title: Option<string> = None, float: bool = false }
 export struct Config {
     schema: i32 = 1,
-    general: General = General {},
-    decoration: Decoration = Decoration {},
-    notch: Notch = Notch {},
+    general: General = {},
+    decoration: Decoration = {},
+    notch: Notch = {},
     binds: list<Bind> = [],
     rules: list<Rule> = [],
     exec_once: list<string> = []
 }
-
-export function bind(mods: string, key: string, action: Action) -> Bind {
-    return Bind { mods: mods, key: key, action: action }
-}
-export function movefocus(dir: Dir) -> Action { return Action::MoveFocus(dir) }
-export function swapwindow(dir: Dir) -> Action { return Action::SwapWindow(dir) }
-export function workspace(number: i32) -> Action { return Action::Workspace(number) }
-export function movetoworkspace(number: i32) -> Action { return Action::MoveToWorkspace(number) }
 
 export function emit(config: Config) -> i32 {
     echo(encode(config))
@@ -467,6 +494,11 @@ Its JSON starts like this. A `None` field is left out, and an action encodes as
 ```json
 {"schema":1,"general":{"gaps_in":6,"gaps_out":10,"focus_follows_mouse":true},"decoration":{"rounding":12,"border":"#00d5ff"},"notch":{"screenshots":true},"binds":[{"mods":"SUPER","key":"H","action":{"MoveFocus":"Left"}},…],"rules":[{"app":"com.apple.finder","float":true}],"exec_once":["open -a Ghostty"]}
 ```
+
+With Xenith 0.2.0, the same config has to name each struct
+(`general: General { gaps_in: 6, gaps_out: 10 }`, `Bind { … }`, `Rule { … }`),
+write `Direction::Left` inside the tuples, and build one list of binds instead
+of joining two with `+`.
 
 ## Working together
 
@@ -482,9 +514,10 @@ Its JSON starts like this. A `None` field is left out, and an action encodes as
 
 ## Checklist
 
-All 16 items are in Xenith 0.2.0 (`brew install jhayonline/xenith/xenith`), so
-OsXLand should require `xenith >= 0.2.0` with `edition = "2027"`. Nothing on
-this list is open.
+Items 1–16 are in Xenith 0.2.0 (`brew install jhayonline/xenith/xenith`), so
+OsXLand can require `xenith >= 0.2.0` with `edition = "2027"`. Item 17, the
+config style, is on `main` and ships in the next release; require that release
+once OsXLand's templates use it. Nothing on this list is open.
 
 | # | Feature | Status |
 |---|---|---|
@@ -504,3 +537,4 @@ this list is open.
 | 14 | Environment at config time | works today |
 | 15 | Configs split across files | works today |
 | 16 | Runtime errors with location, as JSON | done, `3f49221` |
+| 17 | Config as data: unnamed struct literals, list `+`, typed tuples | done, `99f56a8`, `b8e93f9` |
