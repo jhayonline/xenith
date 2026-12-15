@@ -77,6 +77,122 @@ fn load_program_inner(
     Ok((program, paths))
 }
 
+/// Find the module an import names, as seen from the file that imports it.
+///
+/// An import whose first segment is declared under `[dependencies]` in the
+/// importing file's own `xenith.toml` comes from that package: `"name"` is its
+/// `src/lib.xen` and `"name/part"` its `src/part.xen`. Any other import is a
+/// file next to the importer, as before. Each file resolves against the
+/// manifest of the package it lives in, so a library's own dependencies and
+/// relative imports keep working wherever it is installed.
+///
+/// The compiler and xenith-analyzer both resolve imports here, so editor
+/// features always see the modules a build would load. `std::` imports are the
+/// caller's to handle.
+pub fn resolve_import(from: &Path, import_path: &str) -> Result<PathBuf, String> {
+    let directory = from.parent().unwrap_or(Path::new("."));
+    let local = directory.join(import_path).with_extension("xen");
+    let manifest = find_manifest(directory);
+    let head = import_path.split('/').next().unwrap_or(import_path);
+    if let Some(manifest) = &manifest {
+        let dependencies = manifest_dependencies(manifest)?;
+        if let Some(package) = dependencies.get(head) {
+            if !package.join("xenith.toml").is_file() {
+                return Err(format!(
+                    "dependency `{head}` points to {}, which is not a Xenith package (it has no xenith.toml)",
+                    package.display()
+                ));
+            }
+            let rest = &import_path[head.len()..].trim_start_matches('/');
+            let module = if rest.is_empty() {
+                package.join("src/lib.xen")
+            } else {
+                package.join("src").join(rest).with_extension("xen")
+            };
+            if !module.is_file() {
+                return Err(format!(
+                    "dependency `{head}` has no module `{import_path}` (expected {})",
+                    module.display()
+                ));
+            }
+            if local.is_file() {
+                return Err(format!(
+                    "`{import_path}` names both the dependency `{head}` in {} and the file {}; rename the file or the dependency",
+                    manifest.display(),
+                    local.display()
+                ));
+            }
+            return Ok(module);
+        }
+    }
+    if local.is_file() {
+        return Ok(local);
+    }
+    Err(match manifest {
+        Some(manifest) if !import_path.starts_with('.') => format!(
+            "cannot find imported module `{import_path}`: there is no {} and no dependency `{head}` in {}",
+            local.display(),
+            manifest.display()
+        ),
+        _ => format!("cannot find imported module `{import_path}`"),
+    })
+}
+
+/// The nearest `xenith.toml` at or above `directory`.
+fn find_manifest(directory: &Path) -> Option<PathBuf> {
+    let mut cursor = Some(directory);
+    while let Some(current) = cursor {
+        let manifest = current.join("xenith.toml");
+        if manifest.is_file() {
+            return Some(manifest);
+        }
+        cursor = current.parent();
+    }
+    None
+}
+
+/// The `[dependencies]` of a manifest, each resolved to its package directory.
+/// Only path dependencies exist: `name = { path = "..." }`.
+fn manifest_dependencies(manifest: &Path) -> Result<HashMap<String, PathBuf>, String> {
+    let text = fs::read_to_string(manifest)
+        .map_err(|error| format!("cannot read {}: {error}", manifest.display()))?;
+    let table: toml::Table = text
+        .parse()
+        .map_err(|error| format!("{} is not valid TOML: {error}", manifest.display()))?;
+    let Some(dependencies) = table.get("dependencies") else {
+        return Ok(HashMap::new());
+    };
+    let Some(dependencies) = dependencies.as_table() else {
+        return Err(format!("[dependencies] in {} must be a table", manifest.display()));
+    };
+    let base = manifest.parent().unwrap_or(Path::new("."));
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let mut resolved = HashMap::new();
+    for (name, entry) in dependencies {
+        let path = entry
+            .as_table()
+            .and_then(|entry| entry.get("path"))
+            .and_then(|path| path.as_str())
+            .ok_or_else(|| {
+                format!(
+                    "dependency `{name}` in {} needs a path, like `{name} = {{ path = \"../{name}\" }}`",
+                    manifest.display()
+                )
+            })?;
+        resolved.insert(name.clone(), dependency_directory(path, base, home.as_deref()));
+    }
+    Ok(resolved)
+}
+
+/// A dependency path: absolute, under the home directory with `~/`, or
+/// relative to the manifest that declares it.
+fn dependency_directory(path: &str, manifest_directory: &Path, home: Option<&Path>) -> PathBuf {
+    match (path.strip_prefix("~/").or_else(|| (path == "~").then_some("")), home) {
+        (Some(rest), Some(home)) => home.join(rest),
+        _ => manifest_directory.join(path),
+    }
+}
+
 fn load_module(
     path: &Path,
     root: bool,
@@ -136,21 +252,17 @@ fn load_module(
         let imported_path = if import.path.starts_with("std::") {
             PathBuf::from(&import.path)
         } else {
-            path.parent()
-                .unwrap()
-                .join(&import.path)
-                .with_extension("xen")
+            resolve_import(&path, &import.path).map_err(|message| {
+                NativeError::diagnostics(
+                    path.clone(),
+                    source.clone(),
+                    vec![Diagnostic {
+                        message,
+                        span: None,
+                    }],
+                )
+            })?
         };
-        if !import.path.starts_with("std::") && !imported_path.is_file() {
-            return Err(NativeError::diagnostics(
-                path.clone(),
-                source.clone(),
-                vec![Diagnostic {
-                    message: format!("cannot find imported module `{}`", import.path),
-                    span: None,
-                }],
-            ));
-        }
         let dependency = load_module(
             &imported_path,
             false,
@@ -841,4 +953,23 @@ fn valid_name(name: &str) -> bool {
     let mut chars = name.chars();
     matches!(chars.next(), Some(first) if first.is_ascii_lowercase())
         && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+}
+
+#[cfg(test)]
+mod dependency_path_tests {
+    use super::dependency_directory;
+    use std::path::Path;
+
+    #[test]
+    fn dependency_paths_expand_home_and_resolve_relative_to_the_manifest() {
+        let manifest = Path::new("/work/config");
+        let home = Some(Path::new("/Users/jhay"));
+        assert_eq!(
+            dependency_directory("~/Library/Application Support/OsXLand/xenith/osxland", manifest, home),
+            Path::new("/Users/jhay/Library/Application Support/OsXLand/xenith/osxland")
+        );
+        assert_eq!(dependency_directory("../lib", manifest, home), Path::new("/work/config/../lib"));
+        assert_eq!(dependency_directory("/opt/osxland", manifest, home), Path::new("/opt/osxland"));
+        assert_eq!(dependency_directory("~user/lib", manifest, home), Path::new("/work/config/~user/lib"));
+    }
 }

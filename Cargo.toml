@@ -14,6 +14,9 @@ cranelift-module = "0.116"
 cranelift-object = "0.116"
 cranelift-native = "0.116"
 
+# xenith.toml manifests
+toml = "0.8"
+
 [dev-dependencies]
 tempfile = "3.15"
 
