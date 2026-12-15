@@ -986,6 +986,8 @@ fn managed_lanes(ty: &Type, layouts: &HashMap<String, StructLayout>) -> Vec<usiz
         offset: &mut usize,
         out: &mut Vec<usize>,
     ) {
+        // Each lane is counted once: a tuple, struct or enum advances the
+        // offset through its parts, and every other type by its own width.
         match ty {
             Type::List(_) | Type::Map(_, _) | Type::Bytes => out.push(*offset),
             Type::Function(_, _) => out.push(*offset + 1),
