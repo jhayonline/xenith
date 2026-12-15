@@ -132,3 +132,41 @@ fn other_failures_come_out_as_one_error_record() {
     let records = json_lines(&xenith(outside.path(), &["check", "--message-format", "json"]));
     assert_eq!(records[0]["kind"], "usage");
 }
+
+#[test]
+fn version_names_the_compiler_and_its_edition() {
+    let directory = tempfile::tempdir().unwrap();
+    for flag in ["--version", "-V"] {
+        let output = xenith(directory.path(), &[flag]);
+        assert!(output.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            format!("xenith {} (edition 2027)\n", env!("CARGO_PKG_VERSION"))
+        );
+    }
+}
+
+#[test]
+fn a_project_for_a_newer_edition_is_refused_clearly() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = project(directory.path(), "function main() -> i32 { return 0 }\n");
+    fs::write(
+        root.join("xenith.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2031\"\n",
+    )
+    .unwrap();
+    let output = xenith(&root, &["build"]);
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("edition 2031") && stderr.contains("supports editions up to 2027"), "{stderr}");
+
+    fs::write(root.join("xenith.toml"), "[package]\nname = \"app\"\nedition = \"latest\"\n").unwrap();
+    let stderr = String::from_utf8_lossy(&xenith(&root, &["check"]).stderr).into_owned();
+    assert!(stderr.contains("must be a year"), "{stderr}");
+
+    // No edition, and an older one, are both fine.
+    fs::write(root.join("xenith.toml"), "[package]\nname = \"app\"\n").unwrap();
+    assert!(xenith(&root, &["check"]).status.success());
+    fs::write(root.join("xenith.toml"), "[package]\nname = \"app\"\nedition = \"2024\"\n").unwrap();
+    assert!(xenith(&root, &["check"]).status.success());
+}
