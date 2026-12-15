@@ -208,3 +208,62 @@ fn a_misspelled_field_suggests_the_closest_field() {
     let found = errors(&format!("{base} fn main() -> i32 {{ let general: General = {{ banana: 3 }} return 0 }}"));
     assert!(found.iter().any(|m| m == "unknown field `banana` of `General`"), "{found:?}");
 }
+
+#[test]
+fn flat_map_builds_a_list_from_each_item() {
+    let output = run(r#"
+    enum Direction { Left, Right }
+    struct Bind { key: string, action: Direction }
+    fn main() -> i32 {
+        let keys: list<tuple<string, Direction>> = [("H", Left), ("L", Right)]
+        let binds: list<Bind> = keys.flat_map(fn(pair: tuple<string, Direction>) -> list<Bind> => [
+            { key: pair[0], action: pair[1] },
+            { key: "S-{pair[0]}", action: pair[1] },
+        ])
+        let numbers: list<i32> = range(1, 4).flat_map(fn(i: i32) -> list<i32> => [i, i * 10])
+        echo("{len(binds)} {binds[1].key} {binds[3].key} {len(numbers)} {numbers[5]}")
+        return 0
+    }"#);
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "4 S-H S-L 6 30\n");
+}
+
+#[test]
+fn built_in_operations_can_be_called_as_methods() {
+    let output = run(r#"
+    fn main() -> i32 {
+        let items: list<i32> = [1, 2, 3]
+        let more: list<i32> = items.map(fn(n: i32) -> i32 => n + 1)
+        let big: list<i32> = items.filter(fn(n: i32) -> bool => n > 1)
+        let longer: list<i32> = items.append(4)
+        echo("{more[0]} {len(big)} {len(longer)} {items.len()}")
+        return 0
+    }"#);
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "2 2 4 3\n");
+}
+
+#[test]
+fn nested_loops_carry_assignments_outward() {
+    // Nested `for … in` loops shared hidden iterator names, which crashed the
+    // compiler, and assignments in an inner loop or `try` were not carried
+    // through the outer loop.
+    let output = run(r#"
+    fn main() -> i32 {
+        let mut out: list<i32> = []
+        let mut count: i32 = 0
+        for (item in [1, 2]) {
+            for (part in [item, item * 10]) {
+                out = append(out, part)
+                for (deep in [part]) {
+                    count = count + deep
+                }
+            }
+            try {
+                count = count + 1000
+            } catch (error) {
+            }
+        }
+        echo("{len(out)} {out[3]} {count}")
+        return 0
+    }"#);
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "4 20 2033\n");
+}
