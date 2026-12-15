@@ -1,5 +1,6 @@
-//! Module imports built with the real `xenith` binary, the way OsXLand builds
-//! a user's config.
+//! Library packages imported through `[dependencies]` in `xenith.toml`, built
+//! with the real `xenith` binary, the way OsXLand builds a user's config: the
+//! config project lives in one place and the library it imports in another.
 
 use std::{
     fs,
@@ -48,10 +49,204 @@ fn build_and_run(project: &Path, name: &str) -> Output {
         .unwrap()
 }
 
+const OSXLAND_LIB: &str = r#"
+grab { modifier_label } from "keys"
+
+export struct Bind { mods: string, key: string, action: string }
+
+export function bind(mods: string, key: string, action: string) -> Bind {
+    return Bind { mods: modifier_label(mods), key: key, action: action }
+}
+
+export function describe(entry: Bind) -> string {
+    let mods: string = entry.mods
+    let key: string = entry.key
+    let action: string = entry.action
+    return "{mods}+{key} -> {action}"
+}
+"#;
+
+const OSXLAND_KEYS: &str = r#"
+export function modifier_label(mods: string) -> string {
+    if (mods == "SUPER") { return "Cmd" }
+    return mods
+}
+"#;
+
+#[test]
+fn a_config_imports_a_library_installed_outside_the_project() {
+    let directory = tempfile::tempdir().unwrap();
+    // Where OsXLand installs its module: the path has a space in it.
+    let library = package(
+        &directory.path().join("Application Support/OsXLand/xenith/osxland"),
+        "osxland",
+        &[],
+        &[("lib.xen", OSXLAND_LIB), ("keys.xen", OSXLAND_KEYS)],
+    );
+    let config = package(
+        &directory.path().join("config/osxland"),
+        "config",
+        &[("osxland", library.to_str().unwrap())],
+        &[(
+            "main.xen",
+            r#"
+grab { bind, describe, Bind } from "osxland"
+grab { modifier_label } from "osxland/keys"
+
+function main() -> i32 {
+    let entry: Bind = bind("SUPER", "Q", "close")
+    let line: string = describe(entry)
+    echo(line)
+    let label: string = modifier_label("SUPER")
+    echo(label)
+    return 0
+}
+"#,
+        )],
+    );
+    // The executable is named after the project folder, not the package.
+    let output = build_and_run(&config, "osxland");
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "Cmd+Q -> close\nCmd\n");
+}
+
+#[test]
+fn dependency_paths_are_relative_to_the_manifest_that_declares_them() {
+    let directory = tempfile::tempdir().unwrap();
+    package(&directory.path().join("osxland"), "osxland", &[], &[("lib.xen", OSXLAND_LIB), ("keys.xen", OSXLAND_KEYS)]);
+    let config = package(
+        &directory.path().join("config"),
+        "config",
+        &[("osxland", "../osxland")],
+        &[(
+            "main.xen",
+            "grab { bind, describe } from \"osxland\"\nfunction main() -> i32 {\n    let line: string = describe(bind(\"ALT\", \"1\", \"workspace\"))\n    echo(line)\n    return 0\n}\n",
+        )],
+    );
+    let output = build_and_run(&config, "config");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "ALT+1 -> workspace\n");
+}
+
+#[test]
+fn a_library_resolves_its_own_dependencies() {
+    let directory = tempfile::tempdir().unwrap();
+    package(
+        &directory.path().join("base"),
+        "base",
+        &[],
+        &[("lib.xen", "export function base_value() -> i32 { return 40 }\n")],
+    );
+    // middle names `base` in its own manifest; the config never mentions it.
+    package(
+        &directory.path().join("middle"),
+        "middle",
+        &[("base", "../base")],
+        &[(
+            "lib.xen",
+            "grab { base_value } from \"base\"\nexport function answer() -> i32 { return base_value() + 2 }\n",
+        )],
+    );
+    let config = package(
+        &directory.path().join("config"),
+        "config",
+        &[("middle", "../middle")],
+        &[(
+            "main.xen",
+            "grab { answer } from \"middle\"\nfunction main() -> i32 { return answer() }\n",
+        )],
+    );
+    assert_eq!(build_and_run(&config, "config").status.code(), Some(42));
+}
+
+#[test]
+fn editing_a_dependency_rebuilds_the_config() {
+    let directory = tempfile::tempdir().unwrap();
+    let library = package(
+        &directory.path().join("osxland"),
+        "osxland",
+        &[],
+        &[("lib.xen", "export function gaps() -> i32 { return 4 }\n")],
+    );
+    let config = package(
+        &directory.path().join("config"),
+        "config",
+        &[("osxland", "../osxland")],
+        &[("main.xen", "grab { gaps } from \"osxland\"\nfunction main() -> i32 { return gaps() }\n")],
+    );
+    assert_eq!(build_and_run(&config, "config").status.code(), Some(4));
+    fs::write(library.join("src/lib.xen"), "export function gaps() -> i32 { return 8 }\n").unwrap();
+    assert_eq!(build_and_run(&config, "config").status.code(), Some(8));
+}
+
 fn build_error(config: &Path) -> String {
     let output = xenith(config, &["build"]);
     assert!(!output.status.success());
     String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+#[test]
+fn an_undeclared_library_import_says_where_it_looked() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = package(
+        &directory.path().join("config"),
+        "config",
+        &[],
+        &[("main.xen", "grab { gaps } from \"osxland\"\nfunction main() -> i32 { return gaps() }\n")],
+    );
+    let error = build_error(&config);
+    assert!(error.contains("cannot find imported module `osxland`"), "{error}");
+    assert!(error.contains("no dependency `osxland`"), "{error}");
+}
+
+#[test]
+fn a_dependency_that_is_not_a_package_is_reported() {
+    let directory = tempfile::tempdir().unwrap();
+    fs::create_dir_all(directory.path().join("empty")).unwrap();
+    let config = package(
+        &directory.path().join("config"),
+        "config",
+        &[("osxland", "../empty")],
+        &[("main.xen", "grab { gaps } from \"osxland\"\nfunction main() -> i32 { return gaps() }\n")],
+    );
+    let error = build_error(&config);
+    assert!(error.contains("is not a Xenith package"), "{error}");
+}
+
+#[test]
+fn a_dependency_shadowed_by_a_local_file_is_an_error() {
+    let directory = tempfile::tempdir().unwrap();
+    package(
+        &directory.path().join("osxland"),
+        "osxland",
+        &[],
+        &[("lib.xen", "export function gaps() -> i32 { return 4 }\n")],
+    );
+    let config = package(
+        &directory.path().join("config"),
+        "config",
+        &[("osxland", "../osxland")],
+        &[
+            ("main.xen", "grab { gaps } from \"osxland\"\nfunction main() -> i32 { return gaps() }\n"),
+            ("osxland.xen", "export function gaps() -> i32 { return 1 }\n"),
+        ],
+    );
+    let error = build_error(&config);
+    assert!(error.contains("names both the dependency `osxland`"), "{error}");
+}
+
+#[test]
+fn relative_imports_inside_a_project_still_work() {
+    let directory = tempfile::tempdir().unwrap();
+    let config = package(
+        &directory.path().join("config"),
+        "config",
+        &[],
+        &[
+            ("main.xen", "grab { gaps } from \"settings/general\"\nfunction main() -> i32 { return gaps() }\n"),
+            ("settings/general.xen", "export function gaps() -> i32 { return 6 }\n"),
+        ],
+    );
+    assert_eq!(build_and_run(&config, "config").status.code(), Some(6));
 }
 
 #[test]
