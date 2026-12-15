@@ -194,3 +194,18 @@ fn doctor_says_how_to_install_a_missing_c_compiler() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("FAIL cc") && stdout.contains("no C compiler found"), "{stdout}");
 }
+
+#[test]
+fn an_unknown_name_inside_an_expression_is_reported_at_the_name() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = project(
+        directory.path(),
+        "function main() -> i32 {\n    let count: i32 = 1\n    let total: i32 = count + missing\n    return total\n}\n",
+    );
+    let records = json_lines(&xenith(&root, &["check", "--message-format", "json"]));
+    let diagnostic = &records[0];
+    assert_eq!(diagnostic["message"], "unknown name `missing`");
+    // `missing` starts at column 30 of line 3 and is 7 characters long.
+    assert_eq!((diagnostic["line"].as_u64(), diagnostic["column"].as_u64()), (Some(3), Some(30)));
+    assert_eq!(diagnostic["end_column"].as_u64(), Some(37));
+}
