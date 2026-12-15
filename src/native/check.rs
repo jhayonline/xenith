@@ -3871,11 +3871,11 @@ fn expr(
                     }),
                 }
             }
-            for (field, _) in fields {
+            for (field, value) in fields {
                 if !layout.fields.iter().any(|(known, _)| known == field) {
                     errors.push(Diagnostic {
-                        message: format!("unknown field `{field}`"),
-                        span: None,
+                        message: unknown_field(field, name, layout),
+                        span: expression_span(value),
                     });
                 }
             }
@@ -3893,7 +3893,10 @@ fn expr(
                 })
                 .or_else(|| {
                     errors.push(Diagnostic {
-                        message: format!("unknown field `{name}`"),
+                        message: layouts.get(&structure).map_or_else(
+                            || format!("unknown field `{name}`"),
+                            |layout| unknown_field(name, &structure, layout),
+                        ),
                         span: None,
                     });
                     None
@@ -4136,6 +4139,16 @@ thread_local! {
         std::cell::RefCell::new(HashMap::new());
 }
 
+/// `unknown field `gaps_ot` of `General`: did you mean `gaps_out`?`
+fn unknown_field(field: &str, struct_name: &str, layout: &StructLayout) -> String {
+    let shown = super::analyzer::display_type(&Type::Named(struct_name.to_owned()));
+    let suggestion = super::error::closest(field, layout.fields.iter().map(|(name, _)| name.as_str()));
+    format!(
+        "unknown field `{field}` of `{shown}`{}",
+        suggestion.map_or(String::new(), |name| format!(": did you mean `{name}`?")),
+    )
+}
+
 /// The field names of `{ name: value, ... }`, if every key is a bare name.
 fn struct_literal_keys(pairs: &[(Expr, Expr)]) -> Option<Vec<String>> {
     pairs
@@ -4172,11 +4185,11 @@ fn contextual_struct(
     let keys = struct_literal_keys(pairs)?;
     let shown = super::analyzer::display_type(&Type::Named(struct_name.clone()));
     let mut given = HashSet::new();
-    for (key, (_, value)) in keys.iter().zip(pairs) {
+    for (key, (key_expression, value)) in keys.iter().zip(pairs) {
         if !given.insert(key.clone()) {
             errors.push(Diagnostic {
                 message: format!("duplicate field `{key}`"),
-                span: expression_span(value),
+                span: expression_span(key_expression).or(expression_span(value)),
             });
         }
         match layout.fields.iter().find(|(name, _)| name == key) {
@@ -4194,8 +4207,8 @@ fn contextual_struct(
                 }
             }
             None => errors.push(Diagnostic {
-                message: format!("unknown field `{key}` of `{shown}`"),
-                span: expression_span(value),
+                message: unknown_field(key, struct_name, layout),
+                span: expression_span(key_expression).or(expression_span(value)),
             }),
         }
     }

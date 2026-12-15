@@ -208,6 +208,7 @@ pub fn diagnostic_code(message: &str) -> &'static str {
     if message.starts_with("unknown name")
         || message.starts_with("unknown function")
         || message.starts_with("unknown variant")
+        || message.starts_with("unknown field")
     {
         "XEN1001"
     } else if message.starts_with("unknown type")
