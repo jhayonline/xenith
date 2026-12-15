@@ -58,3 +58,77 @@ fn a_missing_c_compiler_is_one_clear_error() {
     assert!(stderr.contains(install), "{stderr}");
     assert!(!stderr.contains("not implemented"), "{stderr}");
 }
+
+/// Every stdout line of a `--message-format json` command, parsed.
+fn json_lines(output: &Output) -> Vec<serde_json::Value> {
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap_or_else(|error| panic!("{error}: {line}")))
+        .collect()
+}
+
+#[test]
+fn diagnostics_come_out_as_json_records() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = project(
+        directory.path(),
+        "function main() -> i32 {\n    let value: i32 = lenght(\"abc\")\n    return value\n}\n",
+    );
+    for command in ["check", "build"] {
+        let output = xenith(&root, &[command, "--message-format", "json"]);
+        assert_eq!(output.status.code(), Some(1));
+        let records = json_lines(&output);
+        let diagnostic = &records[0];
+        assert_eq!(diagnostic["type"], "diagnostic");
+        assert_eq!(diagnostic["severity"], "error");
+        assert_eq!(diagnostic["code"], "XEN1001");
+        assert_eq!(diagnostic["message"], "unknown function `lenght`");
+        assert!(diagnostic["file"].as_str().unwrap().ends_with("src/main.xen"));
+        assert_eq!((diagnostic["line"].as_u64(), diagnostic["column"].as_u64()), (Some(2), Some(22)));
+        assert_eq!((diagnostic["end_line"].as_u64(), diagnostic["end_column"].as_u64()), (Some(2), Some(28)));
+        assert!(diagnostic["note"].is_string() && diagnostic["help"].is_string());
+        assert_eq!(records.last().unwrap()["type"], command);
+        assert_eq!(records.last().unwrap()["success"], false);
+    }
+}
+
+#[test]
+fn a_successful_build_reports_its_executable() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = project(directory.path(), "function main() -> i32 {\n    echo(\"only this\")\n    return 0\n}\n");
+    let first = json_lines(&xenith(&root, &["build", "--message-format", "json"]));
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0]["type"], "build");
+    assert_eq!(first[0]["success"], true);
+    assert_eq!(first[0]["fresh"], false);
+    let executable = PathBuf::from(first[0]["executable"].as_str().unwrap());
+    assert_eq!(executable, root.join("target/host/debug/app").canonicalize().unwrap_or(root.join("target/host/debug/app")));
+    let run = Command::new(&executable).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&run.stdout), "only this\n", "the program's stdout is its own");
+
+    let again = json_lines(&xenith(&root, &["build", "--message-format", "json"]));
+    assert_eq!(again[0]["fresh"], true);
+}
+
+#[test]
+fn other_failures_come_out_as_one_error_record() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = project(directory.path(), "function main() -> i32 { return 0 }\n");
+    let empty = tempfile::tempdir().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_xenith"))
+        .args(["build", "--message-format", "json"])
+        .current_dir(&root)
+        .env("PATH", empty.path())
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3));
+    let records = json_lines(&output);
+    assert_eq!(records[0]["type"], "error");
+    assert_eq!(records[0]["kind"], "toolchain");
+    assert!(records[0]["message"].as_str().unwrap().contains("no C compiler found"));
+    assert_eq!(records[1], serde_json::json!({"type": "build", "success": false}));
+
+    let outside = tempfile::tempdir().unwrap();
+    let records = json_lines(&xenith(outside.path(), &["check", "--message-format", "json"]));
+    assert_eq!(records[0]["kind"], "usage");
+}
