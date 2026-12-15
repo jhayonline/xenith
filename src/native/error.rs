@@ -222,6 +222,7 @@ pub fn diagnostic_code(message: &str) -> &'static str {
         || message.starts_with("function value `") && message.contains("type mismatch")
         || message.starts_with("field type mismatch")
         || message.starts_with("field `") && message.contains("expects")
+        || message.starts_with("constant `") && message.contains("is declared")
     {
         "XEN2001"
     } else if message.contains("duplicate") {

@@ -241,11 +241,15 @@ fn load_module(
     } else {
         fs::read_to_string(&path).map_err(NativeError::io)?
     };
-    let parsed = syntax::parse(&path, &source)
+    let mut parsed = syntax::parse(&path, &source)
         .map_err(|e| NativeError::diagnostics(path.clone(), source.clone(), e))?;
+    if !root {
+        keep_private_declarations(&mut parsed, &path);
+    }
     let mut structs = Vec::new();
     let mut enums = Vec::new();
     let mut functions = Vec::new();
+    let mut constants: Vec<syntax::Constant> = Vec::new();
     let mut imported_names = HashSet::new();
     let mut imported_namespaces = HashSet::new();
     for import in &parsed.imports {
@@ -290,6 +294,12 @@ fn load_module(
                 .filter(|item| item.exported)
                 .map(|item| item.name.clone())
                 .collect();
+            let exported_constants: HashSet<String> = dependency
+                .constants
+                .iter()
+                .filter(|item| item.exported)
+                .map(|item| item.name.clone())
+                .collect();
             let exported_types: HashSet<String> = dependency
                 .structs
                 .iter()
@@ -304,12 +314,14 @@ fn load_module(
                 )
                 .collect();
             for function in dependency.functions.iter().filter(|item| item.exported) {
-                functions.push(namespace_function(
+                let mut function = namespace_function(
                     function.clone(),
                     namespace,
                     &exported_functions,
                     &exported_types,
-                ));
+                );
+                rename_constants(&mut function, namespace, &exported_constants);
+                functions.push(function);
             }
             for structure in dependency.structs.iter().filter(|item| item.exported) {
                 structs.push(namespace_struct(
@@ -324,6 +336,14 @@ fn load_module(
                     namespace,
                     &exported_types,
                 ));
+            }
+            for constant in dependency.constants.iter().filter(|item| item.exported) {
+                let mut constant = constant.clone();
+                constant.name = qualified_name(namespace, &constant.name);
+                namespace_type(&mut constant.ty, namespace, &exported_types);
+                namespace_expr(&mut constant.value, namespace, &HashSet::new(), &exported_types);
+                rename_constants_in_value(&mut constant.value, namespace, &exported_constants);
+                constants.push(constant);
             }
             continue;
         }
@@ -353,6 +373,22 @@ fn load_module(
                 .iter()
                 .find(|e| e.name == name.original && e.exported)
                 .cloned();
+            if let Some(mut constant) = dependency
+                .constants
+                .iter()
+                .find(|c| c.name == name.original && c.exported)
+                .cloned()
+            {
+                constant.name = name.local.clone();
+                if !constants.iter().any(|existing| {
+                    existing.name == constant.name
+                        && existing.file == constant.file
+                        && existing.span.start == constant.span.start
+                }) {
+                    constants.push(constant);
+                }
+                continue;
+            }
             match (function, structure, enumeration) {
                 // A diamond, where this file and a module it imports both
                 // import the same declaration, brings it in twice: once here
@@ -419,16 +455,23 @@ fn load_module(
                     enums.push(enumeration.clone());
                 }
             }
+            for constant in dependency.constants.iter().filter(|item| item.exported) {
+                if !constants.iter().any(|item| item.name == constant.name) {
+                    constants.push(constant.clone());
+                }
+            }
         }
     }
     if root {
         structs.extend(parsed.structs);
         enums.extend(parsed.enums);
         functions.extend(parsed.functions);
+        constants.extend(parsed.constants);
     } else {
         structs.extend(parsed.structs.into_iter().filter(|item| item.exported));
         enums.extend(parsed.enums.into_iter().filter(|item| item.exported));
         functions.extend(parsed.functions.into_iter().filter(|item| item.exported));
+        constants.extend(parsed.constants.into_iter().filter(|item| item.exported));
     }
     visiting.remove(&path);
     stack.pop();
@@ -442,6 +485,7 @@ fn load_module(
         structs,
         enums,
         functions,
+        constants,
     };
     cache.insert(path, program.clone());
     Ok(program)
@@ -729,6 +773,152 @@ fn namespace_expr(
         | Expr::String(_)
         | Expr::Name(_)
         | Expr::Bytes(_, _) => {}
+    }
+}
+
+/// Rename uses of `constants` in a function to `namespace__NAME`, except
+/// where a parameter or local of the same name hides the constant.
+fn rename_constants(function: &mut Function, namespace: &str, constants: &HashSet<String>) {
+    let mut locals: HashSet<String> = function.params.iter().map(|param| param.name.clone()).collect();
+    bound_names(&mut function.body, &mut locals);
+    let visible: HashSet<&String> = constants.iter().filter(|name| !locals.contains(*name)).collect();
+    if visible.is_empty() {
+        return;
+    }
+    super::check::visit_statement_roots_mut(&mut function.body, &mut |root| {
+        super::check::visit_expr_post_mut(root, &mut |expression| {
+            if let Expr::Name(name) = expression
+                && visible.contains(name)
+            {
+                *name = qualified_name(namespace, name);
+            }
+        });
+    });
+}
+
+fn rename_constants_in_value(value: &mut Expr, namespace: &str, constants: &HashSet<String>) {
+    super::check::visit_expr_post_mut(value, &mut |expression| {
+        if let Expr::Name(name) = expression
+            && constants.contains(name)
+        {
+            *name = qualified_name(namespace, name);
+        }
+    });
+}
+
+/// Every name a function body binds: locals, loop variables, catch
+/// bindings, closure parameters and match bindings.
+fn bound_names(statements: &mut [Stmt], names: &mut HashSet<String>) {
+    for statement in statements.iter_mut() {
+        match statement {
+            Stmt::Let { name, .. } => {
+                names.insert(name.clone());
+            }
+            Stmt::ForIn { names: bound, body, .. } => {
+                names.extend(bound.iter().cloned());
+                bound_names(body, names);
+            }
+            Stmt::While { body, .. } => bound_names(body, names),
+            Stmt::For { init, step, body, .. } => {
+                bound_names(std::slice::from_mut(init.as_mut()), names);
+                bound_names(std::slice::from_mut(step.as_mut()), names);
+                bound_names(body, names);
+            }
+            Stmt::If { then_body, else_body, .. } => {
+                bound_names(then_body, names);
+                bound_names(else_body, names);
+            }
+            Stmt::TryCatch { body, binding, catch_body } => {
+                names.insert(binding.clone());
+                bound_names(body, names);
+                bound_names(catch_body, names);
+            }
+            _ => {}
+        }
+    }
+    super::check::visit_statement_roots_mut(statements, &mut |root| {
+        super::check::visit_expr_post_mut(root, &mut |expression| match expression {
+            Expr::Closure { params, .. } => names.extend(params.iter().map(|param| param.name.clone())),
+            Expr::Match { arms, .. } => names.extend(arms.iter().filter_map(|arm| arm.binding.clone())),
+            _ => {}
+        });
+    });
+}
+
+/// A library module's private declarations are kept, under names no other
+/// module can write or collide with, and are exported so they travel with
+/// the exported declarations that use them. References inside the module
+/// are renamed to match.
+fn keep_private_declarations(program: &mut Program, path: &Path) {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    path.hash(&mut hasher);
+    let namespace = format!("__private_{:x}", hasher.finish());
+    let values: HashSet<String> = program
+        .functions
+        .iter()
+        .filter(|item| !item.exported)
+        .map(|item| item.name.clone())
+        .collect();
+    let private_constants: HashSet<String> = program
+        .constants
+        .iter()
+        .filter(|item| !item.exported)
+        .map(|item| item.name.clone())
+        .collect();
+    let types: HashSet<String> = program
+        .structs
+        .iter()
+        .filter(|item| !item.exported)
+        .map(|item| item.name.clone())
+        .chain(program.enums.iter().filter(|item| !item.exported).map(|item| item.name.clone()))
+        .collect();
+    if values.is_empty() && types.is_empty() && private_constants.is_empty() {
+        return;
+    }
+    for function in &mut program.functions {
+        if !function.exported {
+            function.name = qualified_name(&namespace, &function.name);
+            function.exported = true;
+        }
+        for parameter in &mut function.params {
+            namespace_type(&mut parameter.ty, &namespace, &types);
+        }
+        namespace_type(&mut function.result, &namespace, &types);
+        namespace_statements(&mut function.body, &namespace, &values, &types);
+        rename_constants(function, &namespace, &private_constants);
+    }
+    for structure in &mut program.structs {
+        if !structure.exported {
+            structure.name = qualified_name(&namespace, &structure.name);
+            structure.exported = true;
+        }
+        for field in &mut structure.fields {
+            namespace_type(&mut field.ty, &namespace, &types);
+            if let Some(default) = &mut field.default {
+                namespace_expr(default, &namespace, &values, &types);
+            }
+        }
+    }
+    for enumeration in &mut program.enums {
+        if !enumeration.exported {
+            enumeration.name = qualified_name(&namespace, &enumeration.name);
+            enumeration.exported = true;
+        }
+        for variant in &mut enumeration.variants {
+            for payload in &mut variant.payload {
+                namespace_type(payload, &namespace, &types);
+            }
+        }
+    }
+    for constant in &mut program.constants {
+        if !constant.exported {
+            constant.name = qualified_name(&namespace, &constant.name);
+            constant.exported = true;
+        }
+        namespace_type(&mut constant.ty, &namespace, &types);
+        namespace_expr(&mut constant.value, &namespace, &values, &types);
+        rename_constants_in_value(&mut constant.value, &namespace, &private_constants);
     }
 }
 

@@ -25,6 +25,18 @@ pub struct Program {
     pub structs: Vec<Struct>,
     pub enums: Vec<Enum>,
     pub functions: Vec<Function>,
+    pub constants: Vec<Constant>,
+}
+/// `const NAME: type = value` at the top level of a module.
+#[derive(Debug, Clone)]
+pub struct Constant {
+    pub name: String,
+    pub exported: bool,
+    pub ty: Type,
+    pub value: Expr,
+    /// The span of the constant's name.
+    pub span: Span,
+    pub file: String,
 }
 #[derive(Debug, Clone)]
 pub struct Enum {
@@ -618,6 +630,7 @@ impl Parser {
         let mut functions = vec![];
         let mut structs = vec![];
         let mut enums = vec![];
+        let mut constants = vec![];
         let mut imports = vec![];
         let mut errors = vec![];
         while self.i < self.tokens.len() {
@@ -738,6 +751,26 @@ impl Parser {
                     exported,
                     type_params,
                     fields,
+                    file: self.file.clone(),
+                });
+                continue;
+            }
+            // `const` is a keyword only here, where no declaration could
+            // start with it before; elsewhere it is still an ordinary name.
+            if self.tokens.get(self.i).map(String::as_str) == Some("const") {
+                self.take();
+                let span = self.location();
+                let name = self.identifier("constant name")?;
+                self.need(":")?;
+                let ty = self.ty()?;
+                self.need("=")?;
+                let value = self.expr()?;
+                constants.push(Constant {
+                    name,
+                    exported,
+                    ty,
+                    value,
+                    span,
                     file: self.file.clone(),
                 });
                 continue;
@@ -884,6 +917,7 @@ impl Parser {
                 structs,
                 enums,
                 functions,
+                constants,
             })
         } else {
             Err(errors)
@@ -909,7 +943,9 @@ impl Parser {
         }
     }
     fn synchronize_top_level(&mut self) {
-        while !matches!(self.peek(), Some("fn" | "function" | "struct")) && self.peek().is_some() {
+        while !matches!(self.peek(), Some("fn" | "function" | "struct" | "enum" | "const" | "export"))
+            && self.peek().is_some()
+        {
             self.take();
         }
     }

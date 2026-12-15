@@ -88,6 +88,8 @@ fn check_with_stats(
     ANONYMOUS_STRUCTS.with(|structs| structs.borrow_mut().clear());
     LIST_CONCATS.with(|concats| concats.borrow_mut().clear());
     DEFAULTED_FIELDS.with(|fields| fields.borrow_mut().clear());
+    CONSTANTS.with(|constants| constants.borrow_mut().clear());
+    CONSTANT_USES.with(|uses| uses.borrow_mut().clear());
     CONTEXTUAL_VARIANTS.with(|variants| variants.borrow_mut().clear());
     let with_option;
     let program = if declares_type(program, "Option") {
@@ -238,6 +240,50 @@ fn check_with_stats(
             .map(|(name, fields)| (name.clone(), fields.iter().map(|(field, _)| field.clone()).collect()))
             .collect();
     });
+    // Each constant is checked once, in order, and its typed value replaces
+    // every use. A constant may use the constants declared before it.
+    let mut constant_names: HashSet<String> = HashSet::new();
+    for constant in &program.constants {
+        let mut value = constant.value.clone();
+        name_anonymous_structs(&mut value, &constant.ty, &layouts);
+        let _ = fill_struct_defaults(&mut value, &defaults, &mut Vec::new());
+        let message = if constant_names.contains(&constant.name) || signatures.contains_key(&constant.name) {
+            Some(format!("duplicate name `{}`", constant.name))
+        } else if !constant_value(&value, &variant_names, &constant_names) {
+            Some(format!(
+                "value of constant `{}` must be a constant: a literal, an enum variant, an earlier constant, or a list, map or struct of those",
+                constant.name
+            ))
+        } else {
+            match field_value_type(&value, Some(&constant.ty), &HashMap::new(), &signatures, &layouts, &mut errors) {
+                Some(ty) if ty == constant.ty => None,
+                found => Some(format!(
+                    "constant `{}` has type `{}`, but is declared `{}`",
+                    constant.name,
+                    display_optional_type(found.as_ref()),
+                    super::analyzer::display_type(&constant.ty),
+                )),
+            }
+        };
+        match message {
+            Some(message) => errors.push(Diagnostic {
+                message,
+                span: expression_span(&value).or(Some(constant.span)),
+            }),
+            None => {
+                let rewrites = Rewrites::take();
+                visit_expr_post_mut(&mut value, &mut |node| apply_rewrite(node, &rewrites, &defaults));
+                CONSTANTS.with(|constants| {
+                    constants
+                        .borrow_mut()
+                        .insert(constant.name.clone(), (constant.ty.clone(), value))
+                });
+            }
+        }
+        constant_names.insert(constant.name.clone());
+        error_files.resize(errors.len(), Some(constant.file.clone()));
+    }
+    let _ = Rewrites::take();
     if !defaults.is_empty() {
         for function in &mut program.functions {
             // Started once from each statement's expressions: the fill
@@ -3268,6 +3314,7 @@ fn expr(
                     )
                 })
             })
+            .or_else(|| constant_use(expression, name))
             .or_else(|| {
                 errors.push(Diagnostic {
                     message: format!("unknown name `{name}`"),
@@ -3881,6 +3928,18 @@ fn expr(
             }
             Some(Type::Named(name.clone()))
         }
+        // `settings.TERMINAL`, a constant from a namespace import.
+        Expr::Field { base, name }
+            if matches!(unlocated(base), Expr::Name(namespace) if !names.contains_key(namespace))
+                && constant_use(expression, &format!("{}__{name}", root_name(base).unwrap_or_default())).is_some() =>
+        {
+            CONSTANTS.with(|constants| {
+                constants
+                    .borrow()
+                    .get(&format!("{}__{name}", root_name(base).unwrap_or_default()))
+                    .map(|(ty, _)| ty.clone())
+            })
+        }
         Expr::Field { base, name } => match expr(base, names, signatures, layouts, errors) {
             Some(Type::Named(structure)) => layouts
                 .get(&structure)
@@ -4137,6 +4196,45 @@ thread_local! {
     /// `list + list` operations, by node address, with the element type.
     static LIST_CONCATS: std::cell::RefCell<HashMap<usize, Type>> =
         std::cell::RefCell::new(HashMap::new());
+}
+
+thread_local! {
+    /// Checked constants: each one's type and typed value.
+    static CONSTANTS: std::cell::RefCell<HashMap<String, (Type, Expr)>> =
+        std::cell::RefCell::new(HashMap::new());
+    /// Uses of constants, by node address, with the constant's name.
+    static CONSTANT_USES: std::cell::RefCell<HashMap<usize, String>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+/// The type of constant `name`, recording `expression` as a use of it.
+fn constant_use(expression: &Expr, name: &str) -> Option<Type> {
+    let ty = CONSTANTS.with(|constants| constants.borrow().get(name).map(|(ty, _)| ty.clone()))?;
+    CONSTANT_USES.with(|uses| {
+        uses.borrow_mut()
+            .insert(expression as *const Expr as usize, name.to_owned())
+    });
+    Some(ty)
+}
+
+/// A constant's value: what a field default may be, or an earlier constant.
+fn constant_value(expression: &Expr, variants: &HashSet<String>, constants: &HashSet<String>) -> bool {
+    let constant = |expression: &Expr| constant_value(expression, variants, constants);
+    match unlocated(expression) {
+        Expr::Name(name) if constants.contains(name) => true,
+        Expr::Field { base, name } => {
+            root_name(base).is_some_and(|namespace| constants.contains(&format!("{namespace}__{name}")))
+        }
+        Expr::Call { name, arguments, .. } => variants.contains(name) && arguments.iter().all(constant),
+        Expr::Neg(inner) => constant(inner),
+        Expr::Binary(left, _, right, _) => constant(left) && constant(right),
+        Expr::EnumVariant { arguments, .. } | Expr::List(arguments, _) | Expr::Tuple(arguments) => {
+            arguments.iter().all(constant)
+        }
+        Expr::Map(pairs, _) => pairs.iter().all(|(key, value)| constant(key) && constant(value)),
+        Expr::StructLiteral { fields, .. } => fields.iter().all(|(_, value)| constant(value)),
+        _ => constant_default(expression, variants),
+    }
 }
 
 /// `unknown field `gaps_ot` of `General`: did you mean `gaps_out`?`
@@ -4413,7 +4511,7 @@ fn operand_types(
 
 /// Call `visit` on each statement's own expressions, such as a condition or
 /// an assigned value, but not on the expressions inside them.
-fn visit_statement_roots_mut(statements: &mut [Stmt], visit: &mut dyn FnMut(&mut Expr)) {
+pub(crate) fn visit_statement_roots_mut(statements: &mut [Stmt], visit: &mut dyn FnMut(&mut Expr)) {
     for statement in statements {
         match statement {
             Stmt::While { condition, body } => {
@@ -4473,7 +4571,7 @@ fn visit_exprs_post_mut(statements: &mut [Stmt], visit: &mut dyn FnMut(&mut Expr
     visit_statement_roots_mut(statements, &mut |root| visit_expr_post_mut(root, visit));
 }
 
-fn visit_expr_post_mut(expression: &mut Expr, visit: &mut dyn FnMut(&mut Expr)) {
+pub(crate) fn visit_expr_post_mut(expression: &mut Expr, visit: &mut dyn FnMut(&mut Expr)) {
     for child in children_mut(expression) {
         visit_expr_post_mut(child, visit);
     }
@@ -4829,6 +4927,7 @@ struct Rewrites {
     widened: HashSet<usize>,
     variants: HashMap<usize, String>,
     anonymous: HashMap<usize, String>,
+    constants: HashMap<usize, String>,
 }
 
 impl Rewrites {
@@ -4837,6 +4936,7 @@ impl Rewrites {
             widened: WIDENED_LITERALS.with(|widened| std::mem::take(&mut *widened.borrow_mut())),
             variants: CONTEXTUAL_VARIANTS.with(|variants| std::mem::take(&mut *variants.borrow_mut())),
             anonymous: ANONYMOUS_STRUCTS.with(|structs| std::mem::take(&mut *structs.borrow_mut())),
+            constants: CONSTANT_USES.with(|uses| std::mem::take(&mut *uses.borrow_mut())),
         }
     }
 }
@@ -4845,6 +4945,12 @@ impl Rewrites {
 /// its struct's name and, from `defaults`, the fields it left out.
 fn apply_rewrite(expression: &mut Expr, rewrites: &Rewrites, defaults: &HashMap<String, Vec<(String, Expr)>>) {
     let address = expression as *const Expr as usize;
+    if let Some(name) = rewrites.constants.get(&address)
+        && let Some(value) = CONSTANTS.with(|constants| constants.borrow().get(name).map(|(_, value)| value.clone()))
+    {
+        *expression = value;
+        return;
+    }
     if let Expr::Int(_, ty, _) = expression
         && rewrites.widened.contains(&address)
     {
