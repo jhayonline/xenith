@@ -253,10 +253,27 @@ the syntax below shows the intent and does not have to be the final form.
 
     The `osxland` module needs this most.
 
+    **Implemented** (`22de039`). `grab { encode } from "std::json"`, then
+    `encode(value)` returns a JSON string; `json_encode(value)` needs no
+    import. Structs are objects keyed by field name, and a `None` field is
+    left out. Lists and tuples are arrays, `map<string, V>` is an object,
+    `Some(x)` is `x`, and `None` alone is `null`. A variant without a value is
+    its name (`"Close"`); one with a value is `{"Workspace": 3}`, so
+    `MoveFocus(Dir::Left)` is `{"MoveFocus": "Left"}`. Bytes, functions, maps
+    with non-string keys and variants with several values are compile errors.
+    The OsXLand schema can be shaped by choosing struct field names to match.
+
 12. **Optional values.** For settings that can be unset, for example a
     window rule matching on title only when a title is given. Something like
     `Option<T>` or `T?` with `None`/`Some` and a match, encoded as JSON
     `null` or left out.
+
+    **Implemented** (`550226c`). `Option<T>` is built in, with no import.
+    Where the type is known, write `Some(x)` and `None` bare:
+    `title: Option<string> = None`, `Rule { app: "Safari", title:
+    Some("Downloads") }`, `return None`. Match with `Some(t) => …` and
+    `None => …` arms. Encoded, a `None` field is left out. There is no `T?`
+    shorthand.
 
 13. **Lists of enums with payloads in matches**, for actions like
     `Action::Workspace(3)` and `Action::MoveFocus(Dir::Left)`. Generic enum
@@ -278,6 +295,12 @@ the syntax below shows the intent and does not have to be the final form.
 16. **Showing the line of an uncaught runtime error.** A config that panics
     at run time (say, an out-of-range index) should report its file and line
     on stderr in the same JSON diagnostic format, so the notch can show it.
+
+    **Implemented** (`3f49221`). Run the built program with
+    `XENITH_MESSAGE_FORMAT=json` in its environment: an uncaught error is then
+    one JSON object on stderr with the compile diagnostic's fields, plus
+    `"phase":"runtime"` and `"function"`. The file is the one the error
+    happened in, including an imported module. The exit status is 1.
 
 ## The config OsXLand wants users to write
 
@@ -344,9 +367,9 @@ was 0.10 s for a config of this size.
 | 8 | Homebrew install, clear `cc` error | done, `v0.1.0` |
 | 9 | String `+`, `join` | done, `6f2d780` |
 | 10 | `range` loops | done, `7919b78` |
-| 11 | JSON encoding or builders that can't fail | open |
-| 12 | Optional values | open |
+| 11 | JSON encoding or builders that can't fail | done, `22de039` |
+| 12 | Optional values | done, `550226c` |
 | 13 | Enum payloads in lists and matches (test) | works, tested in `6445e43` |
 | 14 | Environment at config time | works today |
 | 15 | Configs split across files | works today |
-| 16 | Runtime errors with location, as JSON | open |
+| 16 | Runtime errors with location, as JSON | done, `3f49221` |
