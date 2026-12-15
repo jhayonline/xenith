@@ -85,6 +85,9 @@ fn check_with_stats(
     let mut errors = vec![];
     WIDENED_LITERALS.with(|widened| widened.borrow_mut().clear());
     JSON_ENCODE_CALLS.with(|calls| calls.borrow_mut().clear());
+    ANONYMOUS_STRUCTS.with(|structs| structs.borrow_mut().clear());
+    LIST_CONCATS.with(|concats| concats.borrow_mut().clear());
+    DEFAULTED_FIELDS.with(|fields| fields.borrow_mut().clear());
     CONTEXTUAL_VARIANTS.with(|variants| variants.borrow_mut().clear());
     let with_option;
     let program = if declares_type(program, "Option") {
@@ -161,7 +164,11 @@ fn check_with_stats(
             let fields = structure
                 .fields
                 .iter()
-                .filter_map(|field| Some((field.name.clone(), field.default.clone()?)))
+                .filter_map(|field| {
+                    let mut default = field.default.clone()?;
+                    name_anonymous_structs(&mut default, &field.ty, &layouts);
+                    Some((field.name.clone(), default))
+                })
                 .collect();
             (structure.name.clone(), fields)
         })
@@ -180,6 +187,7 @@ fn check_with_stats(
                 continue;
             };
             let mut default = default.clone();
+            name_anonymous_structs(&mut default, &field.ty, &layouts);
             let recursive =
                 fill_struct_defaults(&mut default, &raw_defaults, &mut vec![structure.name.clone()]);
             let message = if recursive {
@@ -209,14 +217,27 @@ fn check_with_stats(
                     message,
                     span: expression_span(&default),
                 }),
-                None => defaults
-                    .entry(structure.name.clone())
-                    .or_default()
-                    .push((field.name.clone(), default)),
+                None => {
+                    // Typed now, so a copy can go into an unnamed struct
+                    // literal after its function has been checked.
+                    let rewrites = Rewrites::take();
+                    visit_expr_post_mut(&mut default, &mut |node| apply_rewrite(node, &rewrites, &HashMap::new()));
+                    defaults
+                        .entry(structure.name.clone())
+                        .or_default()
+                        .push((field.name.clone(), default));
+                }
             }
             error_files.resize(errors.len(), Some(structure.file.clone()));
         }
     }
+    let _ = Rewrites::take();
+    DEFAULTED_FIELDS.with(|fields| {
+        *fields.borrow_mut() = defaults
+            .iter()
+            .map(|(name, fields)| (name.clone(), fields.iter().map(|(field, _)| field.clone()).collect()))
+            .collect();
+    });
     if !defaults.is_empty() {
         for function in &mut program.functions {
             // Started once from each statement's expressions: the fill
@@ -245,16 +266,26 @@ fn check_with_stats(
         }
         error_files.resize(errors.len(), Some(function.file.clone()));
     }
-    // Generate the JSON encoders the program's json_encode calls need, check
-    // them like any other function, and point the calls at them.
+    // Generate the helpers checked code asked for, as Xenith source: a JSON
+    // encoder for each type json_encode is given, and a concatenation for
+    // each element type `+` joins lists of. They are checked like any other
+    // function, then the calls and operators are pointed at them.
     let encode_calls = JSON_ENCODE_CALLS.with(|calls| std::mem::take(&mut *calls.borrow_mut()));
-    if errors.is_empty() && !encode_calls.is_empty() {
+    let concats = LIST_CONCATS.with(|concats| std::mem::take(&mut *concats.borrow_mut()));
+    if errors.is_empty() && (!encode_calls.is_empty() || !concats.is_empty()) {
         let mut types = Vec::new();
         for ty in encode_calls.values() {
             encoder_types(ty, &layouts, &mut types);
         }
-        let source: String = types.iter().map(|ty| encoder_source(ty, &layouts)).collect();
-        match parse(std::path::Path::new("std::json_encode"), &source) {
+        let mut source: String = types.iter().map(|ty| encoder_source(ty, &layouts)).collect();
+        let mut elements: Vec<&Type> = Vec::new();
+        for element in concats.values() {
+            if !elements.contains(&element) {
+                elements.push(element);
+                source.push_str(&concat_source(element));
+            }
+        }
+        match parse(std::path::Path::new("std::generated"), &source) {
             Ok(generated) => {
                 for function in &generated.functions {
                     signatures.insert(
@@ -268,20 +299,31 @@ fn check_with_stats(
                 for function in &generated.functions {
                     check_function(function, &signatures, &layouts, &mut errors);
                 }
-                error_files.resize(errors.len(), Some("std::json_encode".into()));
+                error_files.resize(errors.len(), Some("std::generated".into()));
                 program.functions.extend(generated.functions);
                 for function in &mut program.functions {
-                    visit_exprs_mut(&mut function.body, &mut |expression| {
+                    visit_exprs_post_mut(&mut function.body, &mut |expression| {
                         let address = expression as *const Expr as usize;
-                        if let (Some(ty), Expr::Call { name, .. }) = (encode_calls.get(&address), expression) {
+                        if let (Some(ty), Expr::Call { name, .. }) = (encode_calls.get(&address), &mut *expression) {
                             *name = encoder_name(ty);
+                        }
+                        if let Some(element) = concats.get(&address)
+                            && let Expr::Binary(left, _, right, span) = expression
+                        {
+                            let left = std::mem::replace(&mut **left, Expr::Null);
+                            let right = std::mem::replace(&mut **right, Expr::Null);
+                            *expression = Expr::Call {
+                                name: concat_name(element),
+                                arguments: vec![left, right],
+                                span: *span,
+                            };
                         }
                     });
                 }
             }
             Err(parse_errors) => {
                 errors.extend(parse_errors.into_iter().map(|diagnostic| Diagnostic {
-                    message: format!("internal error generating JSON encoders: {}", diagnostic.message),
+                    message: format!("internal error generating helpers: {}", diagnostic.message),
                     span: None,
                 }));
                 error_files.resize(errors.len(), None);
@@ -289,35 +331,13 @@ fn check_with_stats(
         }
     }
     // Functions reused from `previous` were not checked again, so their
-    // literals are not in WIDENED_LITERALS. Only xenith-analyzer passes a
-    // previous result, and it never generates code from it.
-    let widened = WIDENED_LITERALS.with(|widened| std::mem::take(&mut *widened.borrow_mut()));
-    let variants = CONTEXTUAL_VARIANTS.with(|variants| std::mem::take(&mut *variants.borrow_mut()));
+    // rewrites are not recorded. Only xenith-analyzer passes a previous
+    // result, and it never generates code from it.
+    let rewrites = Rewrites::take();
     if errors.is_empty() {
         for function in &mut program.functions {
-            visit_exprs_mut(&mut function.body, &mut |expression| {
-                let address = expression as *const Expr as usize;
-                if let Expr::Int(_, ty, _) = expression
-                    && widened.contains(&address)
-                {
-                    *ty = Type::I64;
-                }
-                if let Some(enum_name) = variants.get(&address) {
-                    let rewritten = match expression {
-                        Expr::Call { name, arguments, .. } => Expr::EnumVariant {
-                            enum_name: enum_name.clone(),
-                            variant: std::mem::take(name),
-                            arguments: std::mem::take(arguments),
-                        },
-                        Expr::Name(name) => Expr::EnumVariant {
-                            enum_name: enum_name.clone(),
-                            variant: std::mem::take(name),
-                            arguments: Vec::new(),
-                        },
-                        _ => return,
-                    };
-                    *expression = rewritten;
-                }
+            visit_exprs_post_mut(&mut function.body, &mut |expression| {
+                apply_rewrite(expression, &rewrites, &defaults)
             });
         }
         Ok((
@@ -3607,7 +3627,12 @@ fn expr(
                     return None;
                 }
                 let list_type = expr(&arguments[0], names, signatures, layouts, errors);
-                let value_type = expr(&arguments[1], names, signatures, layouts, errors);
+                let element_type = match &list_type {
+                    Some(Type::List(element)) => Some(&**element),
+                    _ => None,
+                };
+                let value_type =
+                    expect_type(&arguments[1], element_type, names, signatures, layouts, errors);
                 match list_type {
                     Some(Type::List(element)) if Some(*element.clone()) == value_type => {
                         Some(Type::List(element))
@@ -3952,6 +3977,17 @@ fn expr(
             if *operator == '+' && left_type == Some(Type::String) && right_type == Some(Type::String) {
                 return Some(Type::String);
             }
+            if *operator == '+'
+                && let Some(Type::List(element)) = &left_type
+                && left_type == right_type
+            {
+                LIST_CONCATS.with(|concats| {
+                    concats
+                        .borrow_mut()
+                        .insert(expression as *const Expr as usize, (**element).clone())
+                });
+                return left_type;
+            }
             if left_type != right_type {
                 errors.push(Diagnostic {
                     message: "numeric operands must have same type".into(),
@@ -4034,7 +4070,227 @@ fn expect_type(
     if let Some(ty) = contextual_variant(expression, expected, names, signatures, layouts, errors) {
         return Some(ty);
     }
-    expr(expression, names, signatures, layouts, errors)
+    if let Some(ty) = contextual_struct(expression, expected, names, signatures, layouts, errors) {
+        return Some(ty);
+    }
+    // The parts of a literal take the types its context expects, so a typed
+    // list can hold `Some(1)`, `("H", Left)` or `{ app: "Finder" }`.
+    match (expected, unlocated(expression)) {
+        (Some(Type::Tuple(types)), Expr::Tuple(items)) if types.len() == items.len() => {
+            for (item, ty) in items.iter().zip(types) {
+                expect_part(item, ty, "tuple element", names, signatures, layouts, errors);
+            }
+            expected.cloned()
+        }
+        (Some(Type::List(element)), Expr::List(items, _)) if !items.is_empty() => {
+            for item in items {
+                expect_part(item, element, "list element", names, signatures, layouts, errors);
+            }
+            expected.cloned()
+        }
+        (Some(Type::Map(key, value)), Expr::Map(pairs, _)) if !pairs.is_empty() => {
+            for (pair_key, pair_value) in pairs {
+                expect_part(pair_key, key, "map key", names, signatures, layouts, errors);
+                expect_part(pair_value, value, "map value", names, signatures, layouts, errors);
+            }
+            expected.cloned()
+        }
+        _ => expr(expression, names, signatures, layouts, errors),
+    }
+}
+
+/// Type one part of a literal against the type its place requires.
+fn expect_part(
+    part: &Expr,
+    expected: &Type,
+    what: &str,
+    names: &HashMap<String, (Type, bool)>,
+    signatures: &HashMap<String, FunctionSignature>,
+    layouts: &HashMap<String, StructLayout>,
+    errors: &mut Vec<Diagnostic>,
+) {
+    let actual = expect_type(part, Some(expected), names, signatures, layouts, errors);
+    if actual.is_some() && actual.as_ref() != Some(expected) {
+        errors.push(Diagnostic {
+            message: format!(
+                "{what} has type `{}`, but `{}` is expected",
+                display_optional_type(actual.as_ref()),
+                super::analyzer::display_type(expected),
+            ),
+            span: expression_span(part),
+        });
+    }
+}
+
+thread_local! {
+    /// `{ field: value }` literals the checker read as a struct because one
+    /// was expected, by node address, with the struct's name.
+    static ANONYMOUS_STRUCTS: std::cell::RefCell<HashMap<usize, String>> =
+        std::cell::RefCell::new(HashMap::new());
+    /// The fields of each struct that have a default, so an unnamed struct
+    /// literal may leave them out.
+    static DEFAULTED_FIELDS: std::cell::RefCell<HashMap<String, HashSet<String>>> =
+        std::cell::RefCell::new(HashMap::new());
+    /// `list + list` operations, by node address, with the element type.
+    static LIST_CONCATS: std::cell::RefCell<HashMap<usize, Type>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+/// The field names of `{ name: value, ... }`, if every key is a bare name.
+fn struct_literal_keys(pairs: &[(Expr, Expr)]) -> Option<Vec<String>> {
+    pairs
+        .iter()
+        .map(|(key, _)| match unlocated(key) {
+            Expr::Name(name) => Some(name.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Where a struct is expected, `{ field: value }` builds one without naming
+/// it, and `{}` takes every default: `general: { gaps_in: 6 }`. Fields left
+/// out take their defaults.
+fn contextual_struct(
+    expression: &Expr,
+    expected: Option<&Type>,
+    names: &HashMap<String, (Type, bool)>,
+    signatures: &HashMap<String, FunctionSignature>,
+    layouts: &HashMap<String, StructLayout>,
+    errors: &mut Vec<Diagnostic>,
+) -> Option<Type> {
+    let Some(Type::Named(struct_name)) = expected else {
+        return None;
+    };
+    let layout = layouts.get(struct_name)?;
+    if layout.variants.is_some() {
+        return None;
+    }
+    let node = unlocated(expression);
+    let Expr::Map(pairs, _) = node else {
+        return None;
+    };
+    let keys = struct_literal_keys(pairs)?;
+    let shown = super::analyzer::display_type(&Type::Named(struct_name.clone()));
+    let mut given = HashSet::new();
+    for (key, (_, value)) in keys.iter().zip(pairs) {
+        if !given.insert(key.clone()) {
+            errors.push(Diagnostic {
+                message: format!("duplicate field `{key}`"),
+                span: expression_span(value),
+            });
+        }
+        match layout.fields.iter().find(|(name, _)| name == key) {
+            Some((_, field_type)) => {
+                let actual = field_value_type(value, Some(field_type), names, signatures, layouts, errors);
+                if actual.is_some() && actual.as_ref() != Some(field_type) {
+                    errors.push(Diagnostic {
+                        message: format!(
+                            "field `{key}` of `{shown}` expects `{}`, found `{}`",
+                            super::analyzer::display_type(field_type),
+                            display_optional_type(actual.as_ref()),
+                        ),
+                        span: expression_span(value),
+                    });
+                }
+            }
+            None => errors.push(Diagnostic {
+                message: format!("unknown field `{key}` of `{shown}`"),
+                span: expression_span(value),
+            }),
+        }
+    }
+    let defaulted = DEFAULTED_FIELDS.with(|fields| fields.borrow().get(struct_name).cloned().unwrap_or_default());
+    for (field, _) in &layout.fields {
+        if !given.contains(field) && !defaulted.contains(field) {
+            errors.push(Diagnostic {
+                message: format!("missing field `{field}`"),
+                span: expression_span(expression),
+            });
+        }
+    }
+    ANONYMOUS_STRUCTS.with(|structs| {
+        structs
+            .borrow_mut()
+            .insert(node as *const Expr as usize, struct_name.clone())
+    });
+    Some(Type::Named(struct_name.clone()))
+}
+
+fn unlocated_mut(expression: &mut Expr) -> &mut Expr {
+    match expression {
+        Expr::Located(inner, _) => unlocated_mut(inner),
+        other => other,
+    }
+}
+
+/// Name the unnamed struct literals in a field default from the field's
+/// declared type, so defaults go through the same steps as named ones.
+fn name_anonymous_structs(expression: &mut Expr, ty: &Type, layouts: &HashMap<String, StructLayout>) {
+    let node = unlocated_mut(expression);
+    match ty {
+        Type::Named(type_name) => {
+            let Some(layout) = layouts.get(type_name) else {
+                return;
+            };
+            match &layout.variants {
+                None => {
+                    if let Expr::Map(pairs, _) = node
+                        && let Some(keys) = struct_literal_keys(pairs)
+                    {
+                        let fields = keys
+                            .into_iter()
+                            .zip(std::mem::take(pairs).into_iter().map(|(_, value)| value))
+                            .collect();
+                        *node = Expr::StructLiteral {
+                            name: type_name.clone(),
+                            fields,
+                        };
+                    }
+                    if let Expr::StructLiteral { name, fields } = node
+                        && name == type_name
+                    {
+                        for (field, value) in fields {
+                            if let Some((_, field_type)) = layout.fields.iter().find(|(name, _)| name == field) {
+                                name_anonymous_structs(value, field_type, layouts);
+                            }
+                        }
+                    }
+                }
+                Some(variants) => {
+                    let (variant, arguments) = match node {
+                        Expr::Call { name, arguments, .. } => (name.clone(), arguments),
+                        Expr::EnumVariant { variant, arguments, .. } => (variant.clone(), arguments),
+                        _ => return,
+                    };
+                    if let Some((_, payload)) = variants.iter().find(|(name, _)| *name == variant) {
+                        for (argument, payload_type) in arguments.iter_mut().zip(payload) {
+                            name_anonymous_structs(argument, payload_type, layouts);
+                        }
+                    }
+                }
+            }
+        }
+        Type::List(element) => {
+            if let Expr::List(items, _) = node {
+                items.iter_mut().for_each(|item| name_anonymous_structs(item, element, layouts));
+            }
+        }
+        Type::Tuple(types) => {
+            if let Expr::Tuple(items) = node {
+                for (item, item_type) in items.iter_mut().zip(types) {
+                    name_anonymous_structs(item, item_type, layouts);
+                }
+            }
+        }
+        Type::Map(_, value) => {
+            if let Expr::Map(pairs, _) = node {
+                for (_, pair_value) in pairs {
+                    name_anonymous_structs(pair_value, value, layouts);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 thread_local! {
@@ -4125,12 +4381,6 @@ fn operand_types(
     }
 }
 
-/// Call `visit` on every expression in `statements`, each before its
-/// children, so a visit may add children that are then visited too.
-fn visit_exprs_mut(statements: &mut [Stmt], visit: &mut dyn FnMut(&mut Expr)) {
-    visit_statement_roots_mut(statements, &mut |root| visit_expr_mut(root, visit));
-}
-
 /// Call `visit` on each statement's own expressions, such as a condition or
 /// an assigned value, but not on the expressions inside them.
 fn visit_statement_roots_mut(statements: &mut [Stmt], visit: &mut dyn FnMut(&mut Expr)) {
@@ -4185,11 +4435,19 @@ fn visit_statement_roots_mut(statements: &mut [Stmt], visit: &mut dyn FnMut(&mut
     }
 }
 
-fn visit_expr_mut(expression: &mut Expr, visit: &mut dyn FnMut(&mut Expr)) {
-    visit(expression);
+/// Call `visit` on every expression in `statements`, each after its
+/// children. Rewrites that move a node out of its place, such as turning `+`
+/// into a call, must run this way, so every node they move has already been
+/// rewritten at its own address.
+fn visit_exprs_post_mut(statements: &mut [Stmt], visit: &mut dyn FnMut(&mut Expr)) {
+    visit_statement_roots_mut(statements, &mut |root| visit_expr_post_mut(root, visit));
+}
+
+fn visit_expr_post_mut(expression: &mut Expr, visit: &mut dyn FnMut(&mut Expr)) {
     for child in children_mut(expression) {
-        visit_expr_mut(child, visit);
+        visit_expr_post_mut(child, visit);
     }
+    visit(expression);
 }
 
 /// The expressions directly inside `expression`.
@@ -4535,6 +4793,79 @@ fn encoder_types(ty: &Type, layouts: &HashMap<String, StructLayout>, out: &mut V
     }
 }
 
+/// What checking decided about individual nodes, by address: literals that
+/// became i64, bare enum variants, and unnamed struct literals.
+struct Rewrites {
+    widened: HashSet<usize>,
+    variants: HashMap<usize, String>,
+    anonymous: HashMap<usize, String>,
+}
+
+impl Rewrites {
+    fn take() -> Self {
+        Self {
+            widened: WIDENED_LITERALS.with(|widened| std::mem::take(&mut *widened.borrow_mut())),
+            variants: CONTEXTUAL_VARIANTS.with(|variants| std::mem::take(&mut *variants.borrow_mut())),
+            anonymous: ANONYMOUS_STRUCTS.with(|structs| std::mem::take(&mut *structs.borrow_mut())),
+        }
+    }
+}
+
+/// Write one checked decision into its node. An unnamed struct literal gets
+/// its struct's name and, from `defaults`, the fields it left out.
+fn apply_rewrite(expression: &mut Expr, rewrites: &Rewrites, defaults: &HashMap<String, Vec<(String, Expr)>>) {
+    let address = expression as *const Expr as usize;
+    if let Expr::Int(_, ty, _) = expression
+        && rewrites.widened.contains(&address)
+    {
+        *ty = Type::I64;
+    }
+    if let Some(enum_name) = rewrites.variants.get(&address) {
+        let rewritten = match expression {
+            Expr::Call { name, arguments, .. } => Expr::EnumVariant {
+                enum_name: enum_name.clone(),
+                variant: std::mem::take(name),
+                arguments: std::mem::take(arguments),
+            },
+            Expr::Name(name) => Expr::EnumVariant {
+                enum_name: enum_name.clone(),
+                variant: std::mem::take(name),
+                arguments: Vec::new(),
+            },
+            _ => return,
+        };
+        *expression = rewritten;
+    }
+    if let Some(struct_name) = rewrites.anonymous.get(&address)
+        && let Expr::Map(pairs, _) = expression
+        && let Some(keys) = struct_literal_keys(pairs)
+    {
+        let fields = keys
+            .into_iter()
+            .zip(std::mem::take(pairs).into_iter().map(|(_, value)| value))
+            .collect();
+        *expression = Expr::StructLiteral {
+            name: struct_name.clone(),
+            fields,
+        };
+        let _ = fill_struct_defaults(expression, defaults, &mut Vec::new());
+    }
+}
+
+fn concat_name(element: &Type) -> String {
+    format!("__list_concat_{}", type_key(element))
+}
+
+/// `left + right` for lists, in Xenith. append copies, so neither operand
+/// changes.
+fn concat_source(element: &Type) -> String {
+    let list = format!("list<{}>", type_source(element));
+    format!(
+        "function {}(__left: {list}, __right: {list}) -> {list} {{\n    let mut __out: {list} = __left\n    for (__item in __right) {{\n        __out = append(__out, __item)\n    }}\n    return __out\n}}\n",
+        concat_name(element)
+    )
+}
+
 fn typed_literal(
     value: &Expr,
     annotation: &Option<Type>,
@@ -4548,47 +4879,8 @@ fn typed_literal(
             widen_literals(value);
             Some(Type::I64)
         }
-        // Each element of an annotated list literal is typed against the
-        // element type, so `[1, 2]` can be a list<i64> and `[Some(1), None]`
-        // a list<Option<i64>>.
-        (Some(Type::List(element)), Expr::List(elements, _)) if !elements.is_empty() => {
-            for item in elements {
-                let actual = expect_type(item, Some(element), names, signatures, layouts, errors);
-                if actual.is_some() && actual.as_ref() != Some(&**element) {
-                    errors.push(Diagnostic {
-                        message: format!(
-                            "list element has type `{}`, but the list holds `{}`",
-                            display_optional_type(actual.as_ref()),
-                            super::analyzer::display_type(element),
-                        ),
-                        span: expression_span(item),
-                    });
-                }
-            }
-            Some(Type::List(element.clone()))
-        }
         (Some(Type::List(element)), Expr::List(elements, _)) if elements.is_empty() => {
             Some(Type::List(element.clone()))
-        }
-        // Keys and values of an annotated map literal are typed against the
-        // map's key and value types, as list elements are.
-        (Some(Type::Map(key, value)), Expr::Map(pairs, _)) if !pairs.is_empty() => {
-            for (pair_key, pair_value) in pairs {
-                for (item, expected) in [(pair_key, &**key), (pair_value, &**value)] {
-                    let actual = expect_type(item, Some(expected), names, signatures, layouts, errors);
-                    if actual.is_some() && actual.as_ref() != Some(expected) {
-                        errors.push(Diagnostic {
-                            message: format!(
-                                "map entry has type `{}`, but the map holds `{}`",
-                                display_optional_type(actual.as_ref()),
-                                super::analyzer::display_type(expected),
-                            ),
-                            span: expression_span(item),
-                        });
-                    }
-                }
-            }
-            Some(Type::Map(key.clone(), value.clone()))
         }
         (Some(Type::Map(key, value)), Expr::Map(pairs, _)) if pairs.is_empty() => {
             Some(Type::Map(key.clone(), value.clone()))
