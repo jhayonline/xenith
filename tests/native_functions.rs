@@ -287,3 +287,36 @@ fn compiles_deeply_nested_expressions_on_a_small_caller_stack() {
     link_host(&object, &executable).unwrap();
     assert_eq!(Command::new(executable).status().unwrap().code(), Some(42));
 }
+
+#[test]
+fn program_functions_named_like_std_config_exports_are_called() {
+    // Codegen used to compile these names as the std::config shortcuts
+    // whatever the program defined, so a user's load_config silently opened a
+    // configuration file and close_config failed in the Cranelift verifier.
+    let source = r#"
+    fn load_config(path: string) -> string { return path }
+    fn close_config(code: i32) -> i32 { return code + 1 }
+    fn required_config(a: i32, b: i32) -> i32 { return a * b }
+    fn config_string(text: string) -> i32 { return len(text) }
+    fn config_i32(x: i32) -> i32 { return x + 2 }
+    fn config_i64(x: i64) -> i64 { return x + 3i64 }
+    fn config_bool(x: bool) -> bool { return !x }
+    fn main() -> i32 {
+        if (load_config("abc") == "abc") { } else { return 1 }
+        if (close_config(1) != 2) { return 2 }
+        if (required_config(6, 7) != 42) { return 3 }
+        if (config_string("four") != 4) { return 4 }
+        if (config_i32(1) != 3) { return 5 }
+        if (config_i64(1i64) != 4i64) { return 6 }
+        if (config_bool(true)) { return 7 }
+        return 42
+    }"#;
+    let program = parse(Path::new("main.xen"), source).unwrap();
+    let typed = check(&program).unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let object = directory.path().join("main.o");
+    let executable = directory.path().join("main");
+    emit_object(&typed, &object).unwrap();
+    link_host(&object, &executable).unwrap();
+    assert_eq!(Command::new(executable).status().unwrap().code(), Some(42));
+}
