@@ -504,6 +504,11 @@ fn namespace_struct(
     structure.name = qualified_name(namespace, &structure.name);
     for field in &mut structure.fields {
         namespace_type(&mut field.ty, namespace, exported_types);
+        // A default is a constant, so it names types and enum variants but
+        // never functions.
+        if let Some(default) = &mut field.default {
+            namespace_expr(default, namespace, &HashSet::new(), exported_types);
+        }
     }
     structure
 }

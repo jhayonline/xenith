@@ -55,11 +55,16 @@ pub struct Struct {
     pub exported: bool,
     pub type_params: Vec<String>,
     pub fields: Vec<Field>,
+    /// The file that declares the struct, for diagnostics about its fields.
+    pub file: String,
 }
 #[derive(Debug, Clone)]
 pub struct Field {
     pub name: String,
     pub ty: Type,
+    /// `name: type = default`. A struct literal that leaves the field out
+    /// gets this value; it must be a constant.
+    pub default: Option<Expr>,
 }
 #[derive(Debug, Clone)]
 pub struct Function {
@@ -703,7 +708,24 @@ impl Parser {
                         .cloned()
                         .collect::<std::collections::HashSet<_>>();
                     genericize_type(&mut ty, &generic_names);
-                    fields.push(Field { name: field, ty });
+                    let default = if self.tokens.get(self.i).map(String::as_str) == Some("=") {
+                        self.take();
+                        match self.expr() {
+                            Ok(default) => Some(default),
+                            Err(mut field_errors) => {
+                                errors.append(&mut field_errors);
+                                self.synchronize_struct_field();
+                                continue;
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    fields.push(Field {
+                        name: field,
+                        ty,
+                        default,
+                    });
                     if self.tokens.get(self.i).map(String::as_str) == Some(",") {
                         self.take();
                     }
@@ -716,6 +738,7 @@ impl Parser {
                     exported,
                     type_params,
                     fields,
+                    file: self.file.clone(),
                 });
                 continue;
             }
@@ -1691,7 +1714,12 @@ impl Parser {
                 Ok(Expr::Name(specialized))
             }
         } else if self.tokens.get(self.i).map(String::as_str) == Some("{")
-            && self.tokens.get(self.i + 2).map(String::as_str) == Some(":")
+            && (self.tokens.get(self.i + 2).map(String::as_str) == Some(":")
+                // `Name {}` builds a struct from its defaults. Only a
+                // capitalised name counts, since a condition such as
+                // `if ready {}` is followed by an empty block.
+                || self.tokens.get(self.i + 1).map(String::as_str) == Some("}")
+                    && s.starts_with(|first: char| first.is_ascii_uppercase()))
         {
             self.take();
             let mut fields = vec![];

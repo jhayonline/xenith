@@ -995,12 +995,14 @@ fn managed_lanes(ty: &Type, layouts: &HashMap<String, StructLayout>) -> Vec<usiz
                 for element in elements {
                     collect(element, layouts, offset, out);
                 }
+                return;
             }
             Type::Named(name) => {
                 if let Some(layout) = layouts.get(name) {
                     for (_, field) in &layout.fields {
                         collect(field, layouts, offset, out);
                     }
+                    return;
                 }
             }
             _ => {}
@@ -3022,11 +3024,14 @@ fn lower_inner(
         }
         Expr::StructLiteral { name, fields } => {
             let mut out = vec![];
-            for (field, _) in &l[name].fields {
+            for (field, field_type) in &l[name].fields {
+                // Lowered against the field's type, so an empty list or map
+                // gets the field's element type.
                 out.extend(
-                    lower(
+                    lower_binding(
                         b,
                         &fields.iter().find(|(n, _)| n == field).unwrap().1,
+                        Some(field_type),
                         v,
                         ids,
                         m,

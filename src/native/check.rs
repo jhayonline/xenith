@@ -122,6 +122,71 @@ fn check_with_stats(
         }
     }
     let mut error_files = vec![None; errors.len()];
+    // Field defaults: fill struct literals inside the defaults themselves,
+    // check each default once at its declaration, then write the valid ones
+    // into every struct literal in a function body that leaves the field out.
+    // Filling in happens before the bodies are checked, so the filled values
+    // are checked, and their literals typed, like anything written there.
+    let raw_defaults: HashMap<String, Vec<(String, Expr)>> = program
+        .structs
+        .iter()
+        .filter(|structure| structure.type_params.is_empty())
+        .map(|structure| {
+            let fields = structure
+                .fields
+                .iter()
+                .filter_map(|field| Some((field.name.clone(), field.default.clone()?)))
+                .collect();
+            (structure.name.clone(), fields)
+        })
+        .collect();
+    let mut defaults: HashMap<String, Vec<(String, Expr)>> = HashMap::new();
+    for structure in program.structs.iter().filter(|structure| structure.type_params.is_empty()) {
+        for field in &structure.fields {
+            let Some(default) = &field.default else {
+                continue;
+            };
+            let mut default = default.clone();
+            fill_struct_defaults(&mut default, &raw_defaults, &mut vec![structure.name.clone()]);
+            let message = if !constant_default(&default) {
+                Some(format!(
+                    "default for field `{}` of `{}` must be a constant: a literal, an enum variant, or a list, map or struct of constants",
+                    field.name, structure.name
+                ))
+            } else {
+                match field_value_type(&default, Some(&field.ty), &HashMap::new(), &signatures, &layouts, &mut errors) {
+                    Some(ty) if ty == field.ty => None,
+                    found => Some(format!(
+                        "default for field `{}` of `{}` has type `{}`, but the field is `{}`",
+                        field.name,
+                        structure.name,
+                        display_optional_type(found.as_ref()),
+                        super::analyzer::display_type(&field.ty),
+                    )),
+                }
+            };
+            match message {
+                Some(message) => errors.push(Diagnostic {
+                    message,
+                    span: expression_span(&default),
+                }),
+                None => defaults
+                    .entry(structure.name.clone())
+                    .or_default()
+                    .push((field.name.clone(), default)),
+            }
+            error_files.resize(errors.len(), Some(structure.file.clone()));
+        }
+    }
+    if !defaults.is_empty() {
+        for function in &mut program.functions {
+            visit_exprs_mut(&mut function.body, &mut |expression| {
+                if matches!(expression, Expr::StructLiteral { .. }) {
+                    fill_struct_defaults(expression, &defaults, &mut Vec::new());
+                }
+            });
+        }
+    }
     let mut reused_functions = 0;
     for function in &program.functions {
         for parameter in &function.params {
@@ -146,7 +211,14 @@ fn check_with_stats(
     let widened = WIDENED_LITERALS.with(|widened| std::mem::take(&mut *widened.borrow_mut()));
     if errors.is_empty() {
         for function in &mut program.functions {
-            apply_widened_literals(&mut function.body, &widened);
+            visit_exprs_mut(&mut function.body, &mut |expression| {
+                let address = expression as *const Expr as usize;
+                if let Expr::Int(_, ty, _) = expression
+                    && widened.contains(&address)
+                {
+                    *ty = Type::I64;
+                }
+            });
         }
         Ok((
             TypedProgram(program.clone(), signatures, layouts),
@@ -3610,7 +3682,7 @@ fn expr(
                         .iter()
                         .find(|(name, _)| name == field)
                         .map(|(_, ty)| ty);
-                    expect_type(value, expected, names, signatures, layouts, errors)
+                    field_value_type(value, expected, names, signatures, layouts, errors)
                 })
                 .collect();
             for (field, ty) in &layout.fields {
@@ -3839,13 +3911,14 @@ fn operand_types(
     }
 }
 
-/// Write `i64` into the literals the checker widened.
-fn apply_widened_literals(statements: &mut [Stmt], widened: &HashSet<usize>) {
+/// Call `visit` on every expression in `statements`, each before its
+/// children, so a visit may add children that are then visited too.
+fn visit_exprs_mut(statements: &mut [Stmt], visit: &mut dyn FnMut(&mut Expr)) {
     for statement in statements {
         match statement {
             Stmt::While { condition, body } => {
-                apply_widened_expr(condition, widened);
-                apply_widened_literals(body, widened);
+                visit_expr_mut(condition, visit);
+                visit_exprs_mut(body, visit);
             }
             Stmt::For {
                 init,
@@ -3853,97 +3926,148 @@ fn apply_widened_literals(statements: &mut [Stmt], widened: &HashSet<usize>) {
                 step,
                 body,
             } => {
-                apply_widened_literals(std::slice::from_mut(&mut **init), widened);
-                apply_widened_expr(condition, widened);
-                apply_widened_literals(std::slice::from_mut(&mut **step), widened);
-                apply_widened_literals(body, widened);
+                visit_exprs_mut(std::slice::from_mut(&mut **init), visit);
+                visit_expr_mut(condition, visit);
+                visit_exprs_mut(std::slice::from_mut(&mut **step), visit);
+                visit_exprs_mut(body, visit);
             }
             Stmt::ForIn { iterable, body, .. } => {
-                apply_widened_expr(iterable, widened);
-                apply_widened_literals(body, widened);
+                visit_expr_mut(iterable, visit);
+                visit_exprs_mut(body, visit);
             }
             Stmt::If {
                 condition,
                 then_body,
                 else_body,
             } => {
-                apply_widened_expr(condition, widened);
-                apply_widened_literals(then_body, widened);
-                apply_widened_literals(else_body, widened);
+                visit_expr_mut(condition, visit);
+                visit_exprs_mut(then_body, visit);
+                visit_exprs_mut(else_body, visit);
             }
             Stmt::Let { value, .. }
             | Stmt::Assign { value, .. }
             | Stmt::Return(value)
             | Stmt::Expr(value)
-            | Stmt::Panic { value, .. } => apply_widened_expr(value, widened),
+            | Stmt::Panic { value, .. } => visit_expr_mut(value, visit),
             Stmt::IndexAssign { base, index, value } => {
-                apply_widened_expr(base, widened);
-                apply_widened_expr(index, widened);
-                apply_widened_expr(value, widened);
+                visit_expr_mut(base, visit);
+                visit_expr_mut(index, visit);
+                visit_expr_mut(value, visit);
             }
             Stmt::TryCatch {
                 body, catch_body, ..
             } => {
-                apply_widened_literals(body, widened);
-                apply_widened_literals(catch_body, widened);
+                visit_exprs_mut(body, visit);
+                visit_exprs_mut(catch_body, visit);
             }
             Stmt::Stop | Stmt::Skip => {}
         }
     }
 }
 
-fn apply_widened_expr(expression: &mut Expr, widened: &HashSet<usize>) {
-    let address = expression as *const Expr as usize;
+fn visit_expr_mut(expression: &mut Expr, visit: &mut dyn FnMut(&mut Expr)) {
+    visit(expression);
+    for child in children_mut(expression) {
+        visit_expr_mut(child, visit);
+    }
+}
+
+/// The expressions directly inside `expression`.
+fn children_mut(expression: &mut Expr) -> Vec<&mut Expr> {
     match expression {
-        Expr::Int(_, ty, _) if widened.contains(&address) => *ty = Type::I64,
-        Expr::Located(inner, _) | Expr::Neg(inner) | Expr::Not(inner) => {
-            apply_widened_expr(inner, widened)
-        }
-        Expr::Field { base, .. } => apply_widened_expr(base, widened),
-        Expr::Interpolated(parts, _) => {
-            for part in parts {
-                if let InterpolationPart::Expr(inner) = part {
-                    apply_widened_expr(inner, widened);
-                }
-            }
-        }
-        Expr::Closure { body, .. } => apply_widened_expr(body, widened),
+        Expr::Located(inner, _) | Expr::Neg(inner) | Expr::Not(inner) => vec![&mut **inner],
+        Expr::Field { base, .. } => vec![&mut **base],
+        Expr::Closure { body, .. } => vec![&mut **body],
+        Expr::Interpolated(parts, _) => parts
+            .iter_mut()
+            .filter_map(|part| match part {
+                InterpolationPart::Expr(inner) => Some(inner),
+                InterpolationPart::Text(_) => None,
+            })
+            .collect(),
         Expr::Call { arguments, .. }
         | Expr::Tuple(arguments)
         | Expr::List(arguments, _)
-        | Expr::EnumVariant { arguments, .. } => {
-            for argument in arguments {
-                apply_widened_expr(argument, widened);
-            }
-        }
-        Expr::Map(items, _) => {
-            for (key, value) in items {
-                apply_widened_expr(key, widened);
-                apply_widened_expr(value, widened);
-            }
-        }
-        Expr::Match { subject, arms } => {
-            apply_widened_expr(subject, widened);
-            for arm in arms {
-                apply_widened_expr(&mut arm.body, widened);
-            }
-        }
-        Expr::StructLiteral { fields, .. } => {
-            for (_, value) in fields {
-                apply_widened_expr(value, widened);
-            }
-        }
-        Expr::Index { base, index, .. } => {
-            apply_widened_expr(base, widened);
-            apply_widened_expr(index, widened);
-        }
+        | Expr::EnumVariant { arguments, .. } => arguments.iter_mut().collect(),
+        Expr::Map(items, _) => items
+            .iter_mut()
+            .flat_map(|(key, value)| [key, value])
+            .collect(),
+        Expr::Match { subject, arms } => std::iter::once(&mut **subject)
+            .chain(arms.iter_mut().map(|arm| &mut *arm.body))
+            .collect(),
+        Expr::StructLiteral { fields, .. } => fields.iter_mut().map(|(_, value)| value).collect(),
+        Expr::Index { base, index, .. } => vec![&mut **base, &mut **index],
         Expr::Logical(left, _, right)
         | Expr::Compare(left, _, right)
-        | Expr::Binary(left, _, right, _) => {
-            apply_widened_expr(left, widened);
-            apply_widened_expr(right, widened);
+        | Expr::Binary(left, _, right, _) => vec![&mut **left, &mut **right],
+        _ => Vec::new(),
+    }
+}
+
+/// Add each field default to the struct literals in `expression` that leave
+/// the field out, including literals inside the defaults it adds. `chain`
+/// holds the structs being filled, so a struct whose default contains itself,
+/// as `struct Node { kids: list<Node> = [Node {}] }` would, stops instead of
+/// expanding forever.
+fn fill_struct_defaults(
+    expression: &mut Expr,
+    defaults: &HashMap<String, Vec<(String, Expr)>>,
+    chain: &mut Vec<String>,
+) {
+    if let Expr::StructLiteral { name, fields } = expression {
+        if chain.contains(name) {
+            return;
         }
-        _ => {}
+        for (field, default) in defaults.get(name).into_iter().flatten() {
+            if !fields.iter().any(|(given, _)| given == field) {
+                fields.push((field.clone(), default.clone()));
+            }
+        }
+        chain.push(name.clone());
+        for (_, value) in fields.iter_mut() {
+            fill_struct_defaults(value, defaults, chain);
+        }
+        chain.pop();
+        return;
+    }
+    for child in children_mut(expression) {
+        fill_struct_defaults(child, defaults, chain);
+    }
+}
+
+/// A field default must be a constant: it is evaluated wherever the struct
+/// is built, so it cannot depend on names in scope there.
+fn constant_default(expression: &Expr) -> bool {
+    match unlocated(expression) {
+        Expr::Int(..) | Expr::Float(_) | Expr::Bool(_) | Expr::String(_) | Expr::Null => true,
+        Expr::Neg(inner) => constant_default(inner),
+        Expr::Binary(left, _, right, _) => constant_default(left) && constant_default(right),
+        Expr::EnumVariant { arguments, .. } | Expr::List(arguments, _) | Expr::Tuple(arguments) => {
+            arguments.iter().all(constant_default)
+        }
+        Expr::Map(pairs, _) => pairs
+            .iter()
+            .all(|(key, value)| constant_default(key) && constant_default(value)),
+        Expr::StructLiteral { fields, .. } => fields.iter().all(|(_, value)| constant_default(value)),
+        _ => false,
+    }
+}
+
+/// Type a struct field's value, or default, against the field's type. An
+/// empty list or map takes the field's collection type.
+fn field_value_type(
+    value: &Expr,
+    field_type: Option<&Type>,
+    names: &HashMap<String, (Type, bool)>,
+    signatures: &HashMap<String, FunctionSignature>,
+    layouts: &HashMap<String, StructLayout>,
+    errors: &mut Vec<Diagnostic>,
+) -> Option<Type> {
+    match (field_type, unlocated(value)) {
+        (Some(Type::List(_)), Expr::List(items, _)) if items.is_empty() => field_type.cloned(),
+        (Some(Type::Map(..)), Expr::Map(pairs, _)) if pairs.is_empty() => field_type.cloned(),
+        _ => expect_type(value, field_type, names, signatures, layouts, errors),
     }
 }
 
