@@ -112,7 +112,9 @@ fn render_diagnostic(
     diagnostic: &Diagnostic,
 ) -> fmt::Result {
     let code = diagnostic_code(&diagnostic.message);
-    let Some(span) = diagnostic.span else {
+    // A span that does not fit this source belongs to another file; report
+    // the message without a location rather than slice out of bounds.
+    let Some(span) = diagnostic.span.filter(|span| span_fits(source, *span)) else {
         write!(f, "error: {} [{code}]", diagnostic.message)?;
         if let Some((explanation, suggestion)) = diagnostic_help(&diagnostic.message) {
             writeln!(f)?;
@@ -539,7 +541,22 @@ pub fn diagnostic_help(message: &str) -> Option<(&'static str, Option<&'static s
 
 #[cfg(test)]
 mod tests {
-    use super::{diagnostic_code, diagnostic_help, typo_suggestion};
+    use super::{Diagnostic, NativeError, diagnostic_code, diagnostic_help, typo_suggestion};
+
+    #[test]
+    fn a_span_outside_its_source_renders_without_a_location() {
+        let error = NativeError::diagnostics(
+            std::path::PathBuf::from("src/main.xen"),
+            "fn main() -> i32 { return 0 }".into(),
+            vec![Diagnostic {
+                message: "unknown name `missing`".into(),
+                span: Some(crate::native::syntax::Span::new(600, 628)),
+            }],
+        );
+        let rendered = error.to_string();
+        assert!(rendered.starts_with("error: unknown name `missing`"), "{rendered}");
+        assert_eq!(error.diagnostic_records()[0].line, None);
+    }
 
     #[test]
     fn diagnostics_have_stable_reference_codes() {
@@ -612,7 +629,7 @@ impl NativeError {
                 let typo = typo_suggestion(source, &diagnostic.message).map(|(misspelled, replacement)| {
                     format!("did you mean `{replacement}` instead of `{misspelled}`?")
                 });
-                let span = diagnostic.span.filter(|span| span.end <= source.len() && span.start <= span.end);
+                let span = diagnostic.span.filter(|span| span_fits(source, *span));
                 let start = span.map(|span| line_column(source, span.start));
                 let end = span.map(|span| line_column(source, span.end));
                 records.push(DiagnosticRecord {
@@ -640,6 +657,14 @@ impl NativeError {
             Self::Io(_) | Self::NotImplemented(_) => "internal",
         }
     }
+}
+
+/// Whether `span` lies inside `source` on character boundaries.
+fn span_fits(source: &str, span: super::syntax::Span) -> bool {
+    span.start <= span.end
+        && span.end <= source.len()
+        && source.is_char_boundary(span.start)
+        && source.is_char_boundary(span.end)
 }
 
 /// The 1-based line and character column of a byte offset.
