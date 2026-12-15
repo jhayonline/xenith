@@ -463,8 +463,14 @@ fn collect_closure_expr(
             collect_closure_expr(left, out, captures, scope);
             collect_closure_expr(right, out, captures, scope);
         }
-        Expr::Interpolated(_, _)
-        | Expr::Int(..)
+        Expr::Interpolated(parts, _) => {
+            for part in parts {
+                if let InterpolationPart::Expr(inner) = part {
+                    collect_closure_expr(inner, out, captures, scope);
+                }
+            }
+        }
+        Expr::Int(..)
         | Expr::Float(_)
         | Expr::Bool(_)
         | Expr::Null
@@ -481,8 +487,8 @@ fn collect_names(expression: &Expr, names: &mut HashSet<String>) {
         }
         Expr::Interpolated(parts, _) => {
             for part in parts {
-                if let InterpolationPart::Name(name) = part {
-                    names.insert(name.clone());
+                if let InterpolationPart::Expr(inner) = part {
+                    collect_names(inner, names);
                 }
             }
         }
@@ -2329,6 +2335,58 @@ fn lower_if(
     sync_loop_values(loops, values, inherited_shadows);
     LowerFlow::FallsThrough
 }
+/// The text of one interpolated value: strings as they are, numbers formatted,
+/// and booleans as `true` or `false`. The checker allows no other types.
+fn interpolation_text(
+    b: &mut FunctionBuilder,
+    value: &[Value],
+    ty: &Type,
+    v: &HashMap<String, (Vec<Value>, Type)>,
+    ids: &HashMap<String, (FuncId, Type)>,
+    m: &mut ObjectModule,
+    l: &HashMap<String, StructLayout>,
+) -> Vec<Value> {
+    let (formatter, argument, argument_type) = match ty {
+        Type::I64 => ("xenith_format_i64", value[0], types::I64),
+        Type::I32 => ("xenith_format_i64", b.ins().sextend(types::I64, value[0]), types::I64),
+        Type::Float => ("xenith_format_f64", value[0], types::F64),
+        Type::Bool => {
+            let yes = lower(b, &Expr::String("true".into()), v, ids, m, l).0;
+            let no = lower(b, &Expr::String("false".into()), v, ids, m, l).0;
+            return vec![
+                b.ins().select(value[0], yes[0], no[0]),
+                b.ins().select(value[0], yes[1], no[1]),
+            ];
+        }
+        _ => return value.to_vec(),
+    };
+    let buffer_slot = b.create_sized_stack_slot(StackSlotData::new(
+        StackSlotKind::ExplicitSlot,
+        32,
+        3,
+    ));
+    let length_slot = b.create_sized_stack_slot(StackSlotData::new(
+        StackSlotKind::ExplicitSlot,
+        8,
+        3,
+    ));
+    let buffer = b.ins().stack_addr(types::I64, buffer_slot, 0);
+    let length = b.ins().stack_addr(types::I64, length_slot, 0);
+    let _ = runtime_call(
+        b,
+        m,
+        formatter,
+        vec![
+            AbiParam::new(argument_type),
+            AbiParam::new(types::I64),
+            AbiParam::new(types::I64),
+        ],
+        vec![],
+        &[argument, buffer, length],
+    );
+    vec![buffer, b.ins().load(types::I64, MemFlags::new(), length, 0)]
+}
+
 fn lower(
     b: &mut FunctionBuilder,
     expression: &Expr,
@@ -2548,36 +2606,9 @@ fn lower_inner(
                     InterpolationPart::Text(text) => {
                         lower(b, &Expr::String(text.clone()), v, ids, m, l).0
                     }
-                    InterpolationPart::Name(name) => {
-                        let (value, value_type) = lower(b, &Expr::Name(name.clone()), v, ids, m, l);
-                        if value_type == Type::I64 {
-                            let pointer_slot = b.create_sized_stack_slot(StackSlotData::new(
-                                StackSlotKind::ExplicitSlot,
-                                32,
-                                3,
-                            ));
-                            let length_slot = b.create_sized_stack_slot(StackSlotData::new(
-                                StackSlotKind::ExplicitSlot,
-                                8,
-                                3,
-                            ));
-                            let output_buffer = b.ins().stack_addr(types::I64, pointer_slot, 0);
-                            let length_out = b.ins().stack_addr(types::I64, length_slot, 0);
-                            let _ = runtime_call(
-                                b,
-                                m,
-                                "xenith_format_i64",
-                                vec![AbiParam::new(types::I64); 3],
-                                vec![],
-                                &[value[0], output_buffer, length_out],
-                            );
-                            vec![
-                                output_buffer,
-                                b.ins().load(types::I64, MemFlags::new(), length_out, 0),
-                            ]
-                        } else {
-                            value
-                        }
+                    InterpolationPart::Expr(inner) => {
+                        let (value, value_type) = lower(b, inner, v, ids, m, l);
+                        interpolation_text(b, &value, &value_type, v, ids, m, l)
                     }
                 };
                 let ptr_slot = b.create_sized_stack_slot(StackSlotData::new(

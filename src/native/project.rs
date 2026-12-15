@@ -626,6 +626,13 @@ fn namespace_expr(
         Expr::Located(inner, _) => {
             namespace_expr(inner, namespace, exported_functions, exported_types);
         }
+        Expr::Interpolated(parts, _) => {
+            for part in parts {
+                if let syntax::InterpolationPart::Expr(inner) = part {
+                    namespace_expr(inner, namespace, exported_functions, exported_types);
+                }
+            }
+        }
         Expr::Int(_, ty, _) => namespace_type(ty, namespace, exported_types),
         Expr::List(values, _) | Expr::Tuple(values) => {
             for value in values {
@@ -715,7 +722,6 @@ fn namespace_expr(
         | Expr::Bool(_)
         | Expr::Null
         | Expr::String(_)
-        | Expr::Interpolated(_, _)
         | Expr::Name(_)
         | Expr::Bytes(_, _) => {}
     }

@@ -210,7 +210,8 @@ pub fn expression_span(expression: &Expr) -> Option<Span> {
 #[derive(Debug, Clone)]
 pub enum InterpolationPart {
     Text(String),
-    Name(String),
+    /// An expression inside `{...}`: a name, a field, a call, arithmetic.
+    Expr(Expr),
 }
 #[derive(Debug, Clone)]
 pub struct MatchArm {
@@ -426,6 +427,30 @@ struct Parser {
     file: String,
 }
 impl Parser {
+    /// Parse the expression inside `{...}` of a string. `offset` is where
+    /// `text` starts in the source, so its spans point into the file.
+    fn interpolated_expression(&self, text: &str, offset: usize) -> Result<Expr, Vec<Diagnostic>> {
+        let tokens = lex(text);
+        let mut parser = Parser {
+            spans: tokens
+                .iter()
+                .map(|token| Span::new(token.span.start + offset, token.span.end + offset))
+                .collect(),
+            tokens: tokens.into_iter().map(|token| token.text).collect(),
+            i: 0,
+            source_end: offset + text.len(),
+            source: self.source.clone(),
+            file: self.file.clone(),
+        };
+        let expression = parser.expr()?;
+        if let Some(extra) = parser.tokens.get(parser.i) {
+            return Err(vec![Diagnostic::at(
+                format!("unexpected `{extra}` in interpolation"),
+                parser.location(),
+            )]);
+        }
+        Ok(expression)
+    }
     fn peek(&self) -> Option<&str> {
         self.tokens.get(self.i).map(String::as_str)
     }
@@ -1377,14 +1402,17 @@ impl Parser {
         }
         if s.starts_with('"') && s.ends_with('"') && s.len() >= 2 {
             let value = &s[1..s.len() - 1];
-            let mut characters = value.chars().peekable();
+            // Escapes are processed below, so byte offsets in `value` are
+            // offsets in the source, one past the opening quote.
+            let value_start = span.start + 1;
+            let mut characters = value.char_indices().peekable();
             let mut text = String::new();
             let mut parts = Vec::new();
             let mut interpolated = false;
-            while let Some(character) = characters.next() {
+            while let Some((index, character)) = characters.next() {
                 match character {
                     '\\' => {
-                        let Some(escaped) = characters.next() else {
+                        let Some((_, escaped)) = characters.next() else {
                             return Err(vec![Diagnostic::at("incomplete string escape", span)]);
                         };
                         text.push(match escaped {
@@ -1404,7 +1432,7 @@ impl Parser {
                             }
                         });
                     }
-                    '{' if characters.peek() == Some(&'{') => {
+                    '{' if characters.peek().map(|(_, next)| *next) == Some('{') => {
                         characters.next();
                         text.push('{');
                     }
@@ -1413,27 +1441,36 @@ impl Parser {
                         if !text.is_empty() {
                             parts.push(InterpolationPart::Text(std::mem::take(&mut text)));
                         }
-                        let mut name = String::new();
-                        let mut closed = false;
-                        for character in characters.by_ref() {
-                            if character == '}' {
-                                closed = true;
-                                break;
+                        let start = index + 1;
+                        let mut depth = 0;
+                        let mut end = None;
+                        for (position, character) in characters.by_ref() {
+                            match character {
+                                '{' => depth += 1,
+                                '}' if depth == 0 => {
+                                    end = Some(position);
+                                    break;
+                                }
+                                '}' => depth -= 1,
+                                _ => {}
                             }
-                            name.push(character);
                         }
-                        if !closed {
+                        let Some(end) = end else {
                             return Err(vec![Diagnostic::at("unclosed interpolation", span)]);
-                        }
-                        if !is_identifier(&name) {
+                        };
+                        let inner = &value[start..end];
+                        let inner_span = Span::new(value_start + start, value_start + end);
+                        if inner.trim().is_empty() {
                             return Err(vec![Diagnostic::at(
-                                "interpolation expects an identifier",
-                                span,
+                                "interpolation expects an expression",
+                                inner_span,
                             )]);
                         }
-                        parts.push(InterpolationPart::Name(name));
+                        parts.push(InterpolationPart::Expr(
+                            self.interpolated_expression(inner, value_start + start)?,
+                        ));
                     }
-                    '}' if characters.peek() == Some(&'}') => {
+                    '}' if characters.peek().map(|(_, next)| *next) == Some('}') => {
                         characters.next();
                         text.push('}');
                     }
@@ -1827,6 +1864,13 @@ fn genericize_statements(statements: &mut [Stmt], names: &std::collections::Hash
 fn genericize_expr(expression: &mut Expr, names: &std::collections::HashSet<String>) {
     match expression {
         Expr::Located(inner, _) => genericize_expr(inner, names),
+        Expr::Interpolated(parts, _) => {
+            for part in parts {
+                if let InterpolationPart::Expr(inner) = part {
+                    genericize_expr(inner, names);
+                }
+            }
+        }
         Expr::Closure {
             params,
             result,

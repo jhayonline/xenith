@@ -694,6 +694,13 @@ fn specialize_function_value(
 fn substitute_expr(expr: &mut Expr, substitutions: &HashMap<String, Type>) {
     match expr {
         Expr::Located(inner, _) => substitute_expr(inner, substitutions),
+        Expr::Interpolated(parts, _) => {
+            for part in parts {
+                if let InterpolationPart::Expr(inner) = part {
+                    substitute_expr(inner, substitutions);
+                }
+            }
+        }
         Expr::Closure {
             params,
             result,
@@ -1168,6 +1175,18 @@ fn specialize_expr(
             )),
             name: name.clone(),
         },
+        Expr::Interpolated(parts, span) => Expr::Interpolated(
+            parts
+                .iter()
+                .map(|part| match part {
+                    InterpolationPart::Expr(inner) => InterpolationPart::Expr(specialize_expr(
+                        inner, env, generic, signatures, cache, generated, errors,
+                    )),
+                    text => text.clone(),
+                })
+                .collect(),
+            *span,
+        ),
         Expr::Neg(e) => Expr::Neg(Box::new(specialize_expr(
             e, env, generic, signatures, cache, generated, errors,
         ))),
@@ -2720,14 +2739,17 @@ fn expr(
         Expr::String(_) => Some(Type::String),
         Expr::Interpolated(parts, _) => {
             for part in parts {
-                if let InterpolationPart::Name(name) = part {
-                    if !matches!(
-                        names.get(name).map(|(ty, _)| ty),
-                        Some(Type::String | Type::I64)
-                    ) {
+                if let InterpolationPart::Expr(inner) = part {
+                    let ty = expr(inner, names, signatures, layouts, errors);
+                    if let Some(ty) = ty
+                        && !matches!(ty, Type::String | Type::I32 | Type::I64 | Type::Float | Type::Bool)
+                    {
                         errors.push(Diagnostic {
-                            message: format!("interpolation `{name}` requires a string or i64"),
-                            span: None,
+                            message: format!(
+                                "cannot interpolate a value of type `{}`: interpolation takes string, i32, i64, float and bool values",
+                                super::analyzer::display_type(&ty)
+                            ),
+                            span: expression_span(inner),
                         });
                     }
                 }
@@ -3878,6 +3900,13 @@ fn apply_widened_expr(expression: &mut Expr, widened: &HashSet<usize>) {
             apply_widened_expr(inner, widened)
         }
         Expr::Field { base, .. } => apply_widened_expr(base, widened),
+        Expr::Interpolated(parts, _) => {
+            for part in parts {
+                if let InterpolationPart::Expr(inner) = part {
+                    apply_widened_expr(inner, widened);
+                }
+            }
+        }
         Expr::Closure { body, .. } => apply_widened_expr(body, widened),
         Expr::Call { arguments, .. }
         | Expr::Tuple(arguments)
@@ -3996,6 +4025,13 @@ fn collect_expr_names(expression: &Expr, names: &mut HashSet<String>) {
             collect_expr_names(index, names);
         }
         Expr::Neg(value) | Expr::Not(value) => collect_expr_names(value, names),
+        Expr::Interpolated(parts, _) => {
+            for part in parts {
+                if let InterpolationPart::Expr(inner) = part {
+                    collect_expr_names(inner, names);
+                }
+            }
+        }
         Expr::Logical(left, _, right)
         | Expr::Compare(left, _, right)
         | Expr::Binary(left, _, right, _) => {
