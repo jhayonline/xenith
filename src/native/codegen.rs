@@ -3130,6 +3130,24 @@ fn lower_inner(
                 vec![],
                 &[location],
             );
+            if name == "range" && !ids.contains_key(name) {
+                let (start, element) = lower(b, &arguments[0], v, ids, m, l);
+                let end = lower(b, &arguments[1], v, ids, m, l).0;
+                let (runtime, lane) = if element == Type::I64 {
+                    ("xenith_list_range_i64", types::I64)
+                } else {
+                    ("xenith_list_range_i32", types::I32)
+                };
+                let list = runtime_call(
+                    b,
+                    m,
+                    runtime,
+                    vec![AbiParam::new(lane); 2],
+                    vec![AbiParam::new(types::I64)],
+                    &[start[0], end[0]],
+                )[0];
+                return (vec![list], Type::List(Box::new(element)));
+            }
             if name == "i32" || name == "i64" {
                 let (value, source_type) = lower(b, &arguments[0], v, ids, m, l);
                 return match (name.as_str(), source_type) {
@@ -6698,6 +6716,9 @@ fn infer_lowered_type(
             Type::Bytes => Type::I32,
             _ => unreachable!(),
         },
+        Expr::Call { name, arguments, .. } if name == "range" && !ids.contains_key(name) => {
+            Type::List(Box::new(infer_lowered_type(&arguments[0], values, ids, layouts)))
+        }
         Expr::Call { name, .. } => ids[name].1.clone(),
         Expr::StructLiteral { name, .. } => Type::Named(name.clone()),
         Expr::Field { base, name } => {

@@ -3061,6 +3061,30 @@ fn expr(
                 }
                 return Some(Type::I32);
             }
+            // A program function called range takes precedence, as it does
+            // in codegen.
+            if name == "range" && !signatures.contains_key(name) {
+                if arguments.len() != 2 {
+                    errors.push(Diagnostic {
+                        message: "range expects a start and an end".into(),
+                        span: None,
+                    });
+                    return Some(Type::List(Box::new(Type::I32)));
+                }
+                let start = expr(&arguments[0], names, signatures, layouts, errors);
+                let end = expr(&arguments[1], names, signatures, layouts, errors);
+                return match (start, end) {
+                    (Some(Type::I32), Some(Type::I32)) => Some(Type::List(Box::new(Type::I32))),
+                    (Some(Type::I64), Some(Type::I64)) => Some(Type::List(Box::new(Type::I64))),
+                    _ => {
+                        errors.push(Diagnostic {
+                            message: "range expects two integers of the same type, i32 or i64".into(),
+                            span: None,
+                        });
+                        None
+                    }
+                };
+            }
             if name == "len" {
                 if arguments.len() != 1 {
                     errors.push(Diagnostic {
