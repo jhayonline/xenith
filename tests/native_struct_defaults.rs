@@ -98,3 +98,13 @@ fn an_empty_block_after_a_lowercase_name_is_still_a_block() {
     let output = run("fn main() -> i32 { let ready: bool = true if ready {} return 7 }");
     assert_eq!(output.status.code(), Some(7));
 }
+
+#[test]
+fn a_nested_literal_of_the_same_struct_gets_its_defaults() {
+    // Only defaults the compiler inserts can expand forever. A Node the
+    // program writes inside another Node's kids must still be filled.
+    let output = run(
+        "struct Node { value: i32 = 1, kids: list<Node> = [] } fn main() -> i32 { let root: Node = Node { kids: [Node { value: 5 }, Node {}] } return root.value + root.kids[0].value + root.kids[1].value + len(root.kids[0].kids) }",
+    );
+    assert_eq!(output.status.code(), Some(7));
+}
