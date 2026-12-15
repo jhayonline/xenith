@@ -3586,6 +3586,9 @@ fn expr(
         Expr::Binary(left, operator, right, _) => {
             let left_type = expr(left, names, signatures, layouts, errors);
             let right_type = expr(right, names, signatures, layouts, errors);
+            if *operator == '+' && left_type == Some(Type::String) && right_type == Some(Type::String) {
+                return Some(Type::String);
+            }
             if left_type != right_type {
                 errors.push(Diagnostic {
                     message: "numeric operands must have same type".into(),

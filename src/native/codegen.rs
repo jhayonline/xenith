@@ -6564,6 +6564,36 @@ fn lower_inner(
         }
         Expr::Binary(a, o, c, span) => {
             let (left, ty) = lower(b, a, v, ids, m, l);
+            if ty == Type::String && *o == '+' {
+                let right = lower(b, c, v, ids, m, l).0;
+                let ptr_slot = b.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    8,
+                    3,
+                ));
+                let len_slot = b.create_sized_stack_slot(StackSlotData::new(
+                    StackSlotKind::ExplicitSlot,
+                    8,
+                    3,
+                ));
+                let ptr_out = b.ins().stack_addr(types::I64, ptr_slot, 0);
+                let len_out = b.ins().stack_addr(types::I64, len_slot, 0);
+                runtime_call(
+                    b,
+                    m,
+                    "xenith_string_concat",
+                    vec![AbiParam::new(types::I64); 6],
+                    vec![],
+                    &[left[0], left[1], right[0], right[1], ptr_out, len_out],
+                );
+                return (
+                    vec![
+                        b.ins().load(types::I64, MemFlags::new(), ptr_out, 0),
+                        b.ins().load(types::I64, MemFlags::new(), len_out, 0),
+                    ],
+                    Type::String,
+                );
+            }
             let x = left[0];
             let y = lower(b, c, v, ids, m, l).0[0];
             let location = b.ins().iconst(types::I64, span.start as i64);
