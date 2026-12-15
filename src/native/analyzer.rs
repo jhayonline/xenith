@@ -866,6 +866,7 @@ fn standard_items(path: &str) -> Vec<(String, String, CompletionItemKind)> {
             ("list", CompletionItemKind::FUNCTION),
         ],
         "std::json" => &[
+            ("encode", CompletionItemKind::FUNCTION),
             ("Value", CompletionItemKind::STRUCT),
             ("JsonError", CompletionItemKind::STRUCT),
             ("parse", CompletionItemKind::FUNCTION),

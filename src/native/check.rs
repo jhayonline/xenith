@@ -84,6 +84,7 @@ fn check_with_stats(
 ) -> Result<(TypedProgram, usize), Vec<LocatedDiagnostic>> {
     let mut errors = vec![];
     WIDENED_LITERALS.with(|widened| widened.borrow_mut().clear());
+    JSON_ENCODE_CALLS.with(|calls| calls.borrow_mut().clear());
     CONTEXTUAL_VARIANTS.with(|variants| variants.borrow_mut().clear());
     let with_option;
     let program = if declares_type(program, "Option") {
@@ -243,6 +244,49 @@ fn check_with_stats(
             reused_functions += 1;
         }
         error_files.resize(errors.len(), Some(function.file.clone()));
+    }
+    // Generate the JSON encoders the program's json_encode calls need, check
+    // them like any other function, and point the calls at them.
+    let encode_calls = JSON_ENCODE_CALLS.with(|calls| std::mem::take(&mut *calls.borrow_mut()));
+    if errors.is_empty() && !encode_calls.is_empty() {
+        let mut types = Vec::new();
+        for ty in encode_calls.values() {
+            encoder_types(ty, &layouts, &mut types);
+        }
+        let source: String = types.iter().map(|ty| encoder_source(ty, &layouts)).collect();
+        match parse(std::path::Path::new("std::json_encode"), &source) {
+            Ok(generated) => {
+                for function in &generated.functions {
+                    signatures.insert(
+                        function.name.clone(),
+                        FunctionSignature {
+                            parameters: function.params.iter().map(|param| param.ty.clone()).collect(),
+                            result: function.result.clone(),
+                        },
+                    );
+                }
+                for function in &generated.functions {
+                    check_function(function, &signatures, &layouts, &mut errors);
+                }
+                error_files.resize(errors.len(), Some("std::json_encode".into()));
+                program.functions.extend(generated.functions);
+                for function in &mut program.functions {
+                    visit_exprs_mut(&mut function.body, &mut |expression| {
+                        let address = expression as *const Expr as usize;
+                        if let (Some(ty), Expr::Call { name, .. }) = (encode_calls.get(&address), expression) {
+                            *name = encoder_name(ty);
+                        }
+                    });
+                }
+            }
+            Err(parse_errors) => {
+                errors.extend(parse_errors.into_iter().map(|diagnostic| Diagnostic {
+                    message: format!("internal error generating JSON encoders: {}", diagnostic.message),
+                    span: None,
+                }));
+                error_files.resize(errors.len(), None);
+            }
+        }
     }
     // Functions reused from `previous` were not checked again, so their
     // literals are not in WIDENED_LITERALS. Only xenith-analyzer passes a
@@ -3301,6 +3345,35 @@ fn expr(
                 }
                 return Some(Type::I32);
             }
+            if name == "json_encode" && !signatures.contains_key(name) {
+                if arguments.len() != 1 {
+                    errors.push(Diagnostic {
+                        message: "json_encode takes one value".into(),
+                        span: None,
+                    });
+                    return Some(Type::String);
+                }
+                if let Some(ty) = expr(&arguments[0], names, signatures, layouts, errors) {
+                    match json_encodable(&ty, layouts, &mut Vec::new()) {
+                        Ok(()) => JSON_ENCODE_CALLS.with(|calls| {
+                            calls
+                                .borrow_mut()
+                                .insert(expression as *const Expr as usize, ty)
+                        }),
+                        Err(reason) => {
+                            errors.push(Diagnostic {
+                                message: format!(
+                                    "cannot encode `{}` as JSON: {reason}",
+                                    super::analyzer::display_type(&ty)
+                                ),
+                                span: expression_span(&arguments[0]),
+                            });
+                            None
+                        }
+                    };
+                }
+                return Some(Type::String);
+            }
             // A program function called range takes precedence, as it does
             // in codegen.
             if name == "range" && !signatures.contains_key(name) {
@@ -4170,6 +4243,7 @@ fn fill_struct_defaults(
                 .flatten()
                 .any(|(field, _)| !fields.iter().any(|(given, _)| given == field));
         }
+        let given = fields.len();
         for (field, default) in defaults.get(name).into_iter().flatten() {
             if !fields.iter().any(|(given, _)| given == field) {
                 fields.push((field.clone(), default.clone()));
@@ -4234,6 +4308,230 @@ fn field_value_type(
         (Some(Type::List(_)), Expr::List(items, _)) if items.is_empty() => field_type.cloned(),
         (Some(Type::Map(..)), Expr::Map(pairs, _)) if pairs.is_empty() => field_type.cloned(),
         _ => expect_type(value, field_type, names, signatures, layouts, errors),
+    }
+}
+
+thread_local! {
+    /// `json_encode(value)` calls the checker accepted, by node address, with
+    /// the type each one encodes. check_with_stats generates an encoder for
+    /// each type and points the calls at them.
+    static JSON_ENCODE_CALLS: std::cell::RefCell<HashMap<usize, Type>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+/// Whether a value of `ty` has a JSON form, and if not, why.
+fn json_encodable(
+    ty: &Type,
+    layouts: &HashMap<String, StructLayout>,
+    visiting: &mut Vec<String>,
+) -> Result<(), String> {
+    match ty {
+        Type::I32 | Type::I64 | Type::Float | Type::Bool | Type::Null | Type::String => Ok(()),
+        Type::Bytes => Err("bytes have no JSON form".into()),
+        Type::Function(_, _) => Err("functions have no JSON form".into()),
+        Type::Generic(name) => Err(format!("`{name}` is not a concrete type")),
+        Type::List(element) => json_encodable(element, layouts, visiting),
+        Type::Map(key, value) => {
+            if **key != Type::String {
+                return Err(format!(
+                    "JSON object keys are strings, not `{}`",
+                    super::analyzer::display_type(key)
+                ));
+            }
+            json_encodable(value, layouts, visiting)
+        }
+        Type::Tuple(items) => items
+            .iter()
+            .try_for_each(|item| json_encodable(item, layouts, visiting)),
+        Type::Named(name) => {
+            if visiting.contains(name) {
+                return Ok(());
+            }
+            let layout = layouts
+                .get(name)
+                .ok_or_else(|| format!("`{name}` is not a known type"))?;
+            visiting.push(name.clone());
+            let result = match &layout.variants {
+                Some(variants) => variants.iter().try_for_each(|(variant, payload)| match payload.as_slice() {
+                    [] => Ok(()),
+                    [inner] => json_encodable(inner, layouts, visiting),
+                    _ => Err(format!("variant `{variant}` holds several values")),
+                }),
+                None => layout
+                    .fields
+                    .iter()
+                    .try_for_each(|(_, field)| json_encodable(field, layouts, visiting)),
+            };
+            visiting.pop();
+            result
+        }
+    }
+}
+
+/// The payload type of an `Option`-shaped enum: variants `Some(T)` and `None`.
+fn optional_payload<'a>(ty: &Type, layouts: &'a HashMap<String, StructLayout>) -> Option<&'a Type> {
+    let Type::Named(name) = ty else {
+        return None;
+    };
+    let variants = layouts.get(name)?.variants.as_ref()?;
+    let mut some = None;
+    let mut none = false;
+    for (variant, payload) in variants {
+        match (variant.as_str(), payload.as_slice()) {
+            ("Some", [inner]) => some = Some(inner),
+            ("None", []) => none = true,
+            _ => return None,
+        }
+    }
+    some.filter(|_| none)
+}
+
+fn encoder_name(ty: &Type) -> String {
+    format!("__json_encode_{}", type_key(ty))
+}
+
+/// Type syntax that parses back to `ty`.
+fn type_source(ty: &Type) -> String {
+    match ty {
+        Type::I32 => "i32".into(),
+        Type::I64 => "i64".into(),
+        Type::Float => "float".into(),
+        Type::Bool => "bool".into(),
+        Type::Null => "null".into(),
+        Type::String => "string".into(),
+        Type::Bytes => "bytes".into(),
+        Type::List(element) => format!("list<{}>", type_source(element)),
+        Type::Map(key, value) => format!("map<{}, {}>", type_source(key), type_source(value)),
+        Type::Tuple(items) => format!(
+            "tuple<{}>",
+            items.iter().map(type_source).collect::<Vec<_>>().join(", ")
+        ),
+        Type::Named(name) | Type::Generic(name) => name.clone(),
+        Type::Function(parameters, result) => format!(
+            "fn({}) -> {}",
+            parameters.iter().map(type_source).collect::<Vec<_>>().join(", "),
+            type_source(result)
+        ),
+    }
+}
+
+/// Xenith source for an encoder of `ty`, written in the language itself so
+/// the compiler checks and compiles it like any other function. Literal
+/// braces are doubled, since a single one starts an interpolation.
+fn encoder_source(ty: &Type, layouts: &HashMap<String, StructLayout>) -> String {
+    let name = encoder_name(ty);
+    let parameter = type_source(ty);
+    let body = match ty {
+        Type::I32 | Type::I64 | Type::Float | Type::Bool => "    return \"{__value}\"".to_string(),
+        Type::Null => "    return \"null\"".to_string(),
+        Type::String => "    return json_escape(__value)".to_string(),
+        Type::List(element) => format!(
+            "    let mut __out: string = \"[\"\n    let mut __first: bool = true\n    for (__item in __value) {{\n        if (__first) {{ __first = false }} else {{ __out = __out + \",\" }}\n        __out = __out + {}(__item)\n    }}\n    return __out + \"]\"",
+            encoder_name(element)
+        ),
+        Type::Map(_, value) => format!(
+            "    let mut __out: string = \"{{{{\"\n    let mut __first: bool = true\n    for (__key in __value) {{\n        if (__first) {{ __first = false }} else {{ __out = __out + \",\" }}\n        __out = __out + json_escape(__key) + \":\" + {}(__value[__key])\n    }}\n    return __out + \"}}}}\"",
+            encoder_name(value)
+        ),
+        Type::Tuple(items) => {
+            let parts: Vec<String> = items
+                .iter()
+                .enumerate()
+                .map(|(index, item)| format!("{}(__value[{index}])", encoder_name(item)))
+                .collect();
+            format!("    return \"[\" + {} + \"]\"", parts.join(" + \",\" + "))
+        }
+        Type::Named(type_name) => {
+            let layout = &layouts[type_name];
+            match (&layout.variants, optional_payload(ty, layouts)) {
+                (Some(_), Some(inner)) => format!(
+                    "    return match __value {{\n        Some(__inner) => {}(__inner)\n        None => \"null\"\n    }}",
+                    encoder_name(inner)
+                ),
+                (Some(variants), None) => {
+                    let arms: Vec<String> = variants
+                        .iter()
+                        .map(|(variant, payload)| match payload.first() {
+                            None => format!("        {type_name}::{variant} => \"\\\"{variant}\\\"\""),
+                            Some(inner) => format!(
+                                "        {type_name}::{variant}(__inner) => \"{{{{\\\"{variant}\\\":\" + {}(__inner) + \"}}}}\"",
+                                encoder_name(inner)
+                            ),
+                        })
+                        .collect();
+                    format!("    return match __value {{\n{}\n    }}", arms.join("\n"))
+                }
+                (None, _) => {
+                    let mut lines = vec![
+                        "    let mut __out: string = \"{{\"".to_string(),
+                        "    let mut __first: bool = true".to_string(),
+                    ];
+                    for (field, field_type) in &layout.fields {
+                        let separator = "if (__first) { __first = false } else { __out = __out + \",\" }";
+                        match optional_payload(field_type, layouts) {
+                            // An unset optional field is left out.
+                            Some(inner) => {
+                                lines.push(format!(
+                                    "    let __json_{field}: string = match __value.{field} {{\n        Some(__inner) => {}(__inner)\n        None => \"\"\n    }}",
+                                    encoder_name(inner)
+                                ));
+                                lines.push(format!(
+                                    "    if (len(__json_{field}) > 0) {{\n        {separator}\n        __out = __out + \"\\\"{field}\\\":\" + __json_{field}\n    }}"
+                                ));
+                            }
+                            None => {
+                                lines.push(format!("    {separator}"));
+                                lines.push(format!(
+                                    "    __out = __out + \"\\\"{field}\\\":\" + {}(__value.{field})",
+                                    encoder_name(field_type)
+                                ));
+                            }
+                        }
+                    }
+                    lines.push("    return __out + \"}}\"".to_string());
+                    lines.join("\n")
+                }
+            }
+        }
+        Type::Bytes | Type::Function(_, _) | Type::Generic(_) => {
+            unreachable!("json_encodable rejects {ty:?}")
+        }
+    };
+    format!("function {name}(__value: {parameter}) -> string {{\n{body}\n}}\n")
+}
+
+/// Every type an encoder for `ty` needs, `ty` included.
+fn encoder_types(ty: &Type, layouts: &HashMap<String, StructLayout>, out: &mut Vec<Type>) {
+    if out.contains(ty) {
+        return;
+    }
+    out.push(ty.clone());
+    match ty {
+        Type::List(element) => encoder_types(element, layouts, out),
+        Type::Map(_, value) => encoder_types(value, layouts, out),
+        Type::Tuple(items) => items.iter().for_each(|item| encoder_types(item, layouts, out)),
+        Type::Named(name) => {
+            let Some(layout) = layouts.get(name) else {
+                return;
+            };
+            match &layout.variants {
+                Some(variants) => {
+                    for (_, payload) in variants {
+                        payload.iter().for_each(|inner| encoder_types(inner, layouts, out));
+                    }
+                }
+                None => {
+                    for (_, field) in &layout.fields {
+                        // An optional field is encoded through its payload.
+                        match optional_payload(field, layouts) {
+                            Some(inner) => encoder_types(inner, layouts, out),
+                            None => encoder_types(field, layouts, out),
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
     }
 }
 

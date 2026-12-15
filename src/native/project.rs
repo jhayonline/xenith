@@ -837,6 +837,7 @@ fn standard_native_source(name: &str) -> Option<&'static str> {
         "json" => Some(
             "export struct Value { raw: string }\n\
              export struct JsonError { code: string, message: string, help: string }\n\
+             export function encode<T>(value: T) -> string { return json_encode(value) }\n\
              grab { Outcome } from \"std::outcome\"\n\
              export function parse(value: string) -> Outcome<Value, JsonError> { let error: string = json_validate(value); if (len(error) != 0) { return Outcome<Value, JsonError>::Fail(JsonError { code: \"XEN-JSON\", message: error, help: \"check the JSON syntax and the requested value\" }) } return Outcome<Value, JsonError>::Pass(Value { raw: value }) }\n\
              export function parse_or_panic(value: string) -> Value { let error: string = json_validate(value); if (len(error) != 0) { panic(error) } return Value { raw: value } }\n\
