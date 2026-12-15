@@ -26,6 +26,12 @@ Standard modules are declared in `standard_native_source()` in
 `src/native/project.rs`; host operations are implemented in `runtime.rs` and
 lowered from `codegen.rs`.
 
+Imports resolve in one place, `project::resolve_import`: a declared
+`[dependencies]` package (`"name"` is its `src/lib.xen`, `"name/part"` its
+`src/part.xen`), otherwise a file next to the importer. `xenith-analyzer` calls
+the same function, so editor features see the modules a build loads. Never
+resolve an import path anywhere else.
+
 ## Runtime caution
 
 The generated C runtime and Cranelift lowering share ABI and memory-layout
