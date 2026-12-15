@@ -31,8 +31,21 @@ Types are explicit where inference is not enough. `i32`, `i64`, `float`,
 `bool`, `string`, and `bytes` are distinct. Conversions must be written
 explicitly. Use `i64(value)` to widen an integer or `i32(value)` to narrow it;
 narrowing checks the range and raises a catchable integer overflow if the value
-does not fit. Integer casts accept only `i32` and `i64`. Conditions require
-`bool`:
+does not fit. Integer casts accept only `i32` and `i64`.
+
+An integer literal without a suffix takes its type from where it is used: it
+is an `i64` beside an `i64` value, in an `i64` field or argument, or where an
+`i64` is returned or assigned, and an `i32` otherwise. Values of different
+integer types still never mix. Write `5i64` or `5i32` to fix a literal's type.
+
+```xenith
+let mut total: i64 = 0
+for (let mut i: i64 = 1; i < 10; i = i + 1) {
+    total = total + i
+}
+```
+
+Conditions require `bool`:
 
 ```xenith
 if count > 0 {
@@ -42,9 +55,11 @@ if count > 0 {
 }
 ```
 
-Strings support `\"`, `\\`, `\n`, `\r`, and `\t` escapes. Interpolate a
-string or `i64` variable with `{name}`. Write `{{` and `}}` for literal braces
-inside a string. `+` joins two strings:
+Strings support `\"`, `\\`, `\n`, `\r`, and `\t` escapes. `{...}` inside a
+string interpolates an expression, such as `{name}`, `{bind.key}`, `{i + 1}` or
+`{len(items)}`, whose value is a `string`, `i32`, `i64`, `float` or `bool`.
+Write `{{` and `}}` for literal braces inside a string. A string literal cannot
+appear inside the braces. `+` joins two strings:
 
 ```xenith
 let combo: string = mods + "+" + key
@@ -69,6 +84,16 @@ enum State { Ready, Failed(i32) }
 function magnitude_squared(point: Point) -> i32 {
     return point.x * point.x + point.y * point.y
 }
+```
+
+A struct field can declare a default, and a struct literal may then leave the
+field out. `Name {}` uses every default. A default must be a constant: a
+literal, an enum variant, or a list, map or struct of constants.
+
+```xenith
+struct General { gaps_in: i32 = 8, gaps_out: i32 = 8, focus_follows_mouse: bool = true }
+
+let general: General = General { gaps_in: 4 }
 ```
 
 Generic functions and structs are specialized from concrete uses. Generic
