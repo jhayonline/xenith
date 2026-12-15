@@ -87,6 +87,7 @@ fn check_with_stats(
     JSON_ENCODE_CALLS.with(|calls| calls.borrow_mut().clear());
     ANONYMOUS_STRUCTS.with(|structs| structs.borrow_mut().clear());
     LIST_CONCATS.with(|concats| concats.borrow_mut().clear());
+    FLAT_MAPS.with(|calls| calls.borrow_mut().clear());
     DEFAULTED_FIELDS.with(|fields| fields.borrow_mut().clear());
     CONSTANTS.with(|constants| constants.borrow_mut().clear());
     CONSTANT_USES.with(|uses| uses.borrow_mut().clear());
@@ -98,7 +99,9 @@ fn check_with_stats(
         with_option = with_option_enum(program);
         &with_option
     };
-    let mut program = match monomorphize(program) {
+    let mut desugared = program.clone();
+    desugar_builtin_methods(&mut desugared);
+    let mut program = match monomorphize(&desugared) {
         Ok(program) => program,
         Err(errors) => {
             return Err(errors
@@ -318,7 +321,8 @@ fn check_with_stats(
     // function, then the calls and operators are pointed at them.
     let encode_calls = JSON_ENCODE_CALLS.with(|calls| std::mem::take(&mut *calls.borrow_mut()));
     let concats = LIST_CONCATS.with(|concats| std::mem::take(&mut *concats.borrow_mut()));
-    if errors.is_empty() && (!encode_calls.is_empty() || !concats.is_empty()) {
+    let flat_maps = FLAT_MAPS.with(|calls| std::mem::take(&mut *calls.borrow_mut()));
+    if errors.is_empty() && (!encode_calls.is_empty() || !concats.is_empty() || !flat_maps.is_empty()) {
         let mut types = Vec::new();
         for ty in encode_calls.values() {
             encoder_types(ty, &layouts, &mut types);
@@ -329,6 +333,13 @@ fn check_with_stats(
             if !elements.contains(&element) {
                 elements.push(element);
                 source.push_str(&concat_source(element));
+            }
+        }
+        let mut flat_map_types: Vec<&(Type, Type)> = Vec::new();
+        for types in flat_maps.values() {
+            if !flat_map_types.contains(&types) {
+                flat_map_types.push(types);
+                source.push_str(&flat_map_source(&types.0, &types.1));
             }
         }
         match parse(std::path::Path::new("std::generated"), &source) {
@@ -352,6 +363,11 @@ fn check_with_stats(
                         let address = expression as *const Expr as usize;
                         if let (Some(ty), Expr::Call { name, .. }) = (encode_calls.get(&address), &mut *expression) {
                             *name = encoder_name(ty);
+                        }
+                        if let (Some((element, result)), Expr::Call { name, .. }) =
+                            (flat_maps.get(&address), &mut *expression)
+                        {
+                            *name = flat_map_name(element, result);
                         }
                         if let Some(element) = concats.get(&address)
                             && let Expr::Binary(left, _, right, span) = expression
@@ -427,6 +443,34 @@ fn function_fingerprint(function: &Function) -> String {
 /// Expand generic functions at their call sites before the ordinary checker and
 /// native backend see them. Native code generation therefore only ever receives
 /// concrete signatures and does not need a runtime type system.
+/// `items.map(f)` is `map(items, f)`. The parser writes a call on a name as
+/// `items__map`, which the checker resolves for user functions; for built-in
+/// operations such as `map`, `filter`, `append` and `flat_map`, a call on a
+/// parameter or local becomes the plain call here.
+fn desugar_builtin_methods(program: &mut Program) {
+    let user_functions: HashSet<String> = program.functions.iter().map(|function| function.name.clone()).collect();
+    for function in &mut program.functions {
+        let mut locals: HashSet<String> = function.params.iter().map(|param| param.name.clone()).collect();
+        super::project::bound_names(&mut function.body, &mut locals);
+        visit_statement_roots_mut(&mut function.body, &mut |root| {
+            visit_expr_post_mut(root, &mut |expression| {
+                let Expr::Call { name, arguments, .. } = expression else {
+                    return;
+                };
+                let Some((receiver, method)) = name.split_once("__") else {
+                    return;
+                };
+                if !locals.contains(receiver) || user_functions.contains(method) || !super::analyzer::is_identifier(method) {
+                    return;
+                }
+                let receiver = Expr::Name(receiver.to_owned());
+                *name = method.to_owned();
+                arguments.insert(0, receiver);
+            });
+        });
+    }
+}
+
 fn monomorphize(program: &Program) -> Result<Program, Vec<Diagnostic>> {
     let generic: HashMap<_, _> = program
         .functions
@@ -3042,7 +3086,9 @@ fn expr(
                 }
             }
             validate_type(result, layouts, errors);
-            let body_type = expr(body, &closure_names, signatures, layouts, errors);
+            // The body is typed against the declared result, so a bare
+            // `{ field: value }`, variant or `[]` takes its type from it.
+            let body_type = field_value_type(body, Some(result), &closure_names, signatures, layouts, errors);
             if body_type != Some(result.clone()) {
                 errors.push(Diagnostic {
                     message: "closure body does not match its result type".into(),
@@ -3484,6 +3530,46 @@ fn expr(
                     });
                 }
                 return Some(Type::I32);
+            }
+            if name == "flat_map" {
+                if arguments.len() != 2 {
+                    errors.push(Diagnostic {
+                        message: "flat_map expects a list and a callback that returns a list".into(),
+                        span: None,
+                    });
+                    return None;
+                }
+                let list_type = expr(&arguments[0], names, signatures, layouts, errors);
+                let callback_type = expr(&arguments[1], names, signatures, layouts, errors);
+                return match (list_type, callback_type) {
+                    (Some(Type::List(element)), Some(Type::Function(parameters, result)))
+                        if parameters.len() == 1 && parameters[0] == *element && matches!(&*result, Type::List(_)) =>
+                    {
+                        FLAT_MAPS.with(|calls| {
+                            calls
+                                .borrow_mut()
+                                .insert(expression as *const Expr as usize, ((*element).clone(), (*result).clone()))
+                        });
+                        Some(*result)
+                    }
+                    (Some(Type::List(element)), Some(Type::Function(_, _))) => {
+                        errors.push(Diagnostic {
+                            message: format!(
+                                "flat_map callback must take `{}` and return a list",
+                                super::analyzer::display_type(&element)
+                            ),
+                            span: expression_span(&arguments[1]),
+                        });
+                        None
+                    }
+                    _ => {
+                        errors.push(Diagnostic {
+                            message: "flat_map expects a list and a callback that returns a list".into(),
+                            span: None,
+                        });
+                        None
+                    }
+                };
             }
             if name == "map" {
                 if arguments.len() != 2 {
@@ -4192,6 +4278,10 @@ thread_local! {
     /// The fields of each struct that have a default, so an unnamed struct
     /// literal may leave them out.
     static DEFAULTED_FIELDS: std::cell::RefCell<HashMap<String, HashSet<String>>> =
+        std::cell::RefCell::new(HashMap::new());
+    /// `flat_map` calls, by node address, with the input element type and
+    /// the callback's result list type.
+    static FLAT_MAPS: std::cell::RefCell<HashMap<usize, (Type, Type)>> =
         std::cell::RefCell::new(HashMap::new());
     /// `list + list` operations, by node address, with the element type.
     static LIST_CONCATS: std::cell::RefCell<HashMap<usize, Type>> =
@@ -4986,6 +5076,21 @@ fn apply_rewrite(expression: &mut Expr, rewrites: &Rewrites, defaults: &HashMap<
         };
         let _ = fill_struct_defaults(expression, defaults, &mut Vec::new());
     }
+}
+
+fn flat_map_name(element: &Type, result: &Type) -> String {
+    format!("__flat_map_{}_{}", type_key(element), type_key(result))
+}
+
+/// `flat_map(items, callback)` in Xenith: each item's list, joined.
+fn flat_map_source(element: &Type, result: &Type) -> String {
+    let items = format!("list<{}>", type_source(element));
+    let list = type_source(result);
+    format!(
+        "function {}(__items: {items}, __callback: fn({}) -> {list}) -> {list} {{\n    let mut __out: {list} = []\n    for (__item in __items) {{\n        for (__part in __callback(__item)) {{\n            __out = append(__out, __part)\n        }}\n    }}\n    return __out\n}}\n",
+        flat_map_name(element, result),
+        type_source(element),
+    )
 }
 
 fn concat_name(element: &Type) -> String {

@@ -808,7 +808,7 @@ fn rename_constants_in_value(value: &mut Expr, namespace: &str, constants: &Hash
 
 /// Every name a function body binds: locals, loop variables, catch
 /// bindings, closure parameters and match bindings.
-fn bound_names(statements: &mut [Stmt], names: &mut HashSet<String>) {
+pub(crate) fn bound_names(statements: &mut [Stmt], names: &mut HashSet<String>) {
     for statement in statements.iter_mut() {
         match statement {
             Stmt::Let { name, .. } => {
