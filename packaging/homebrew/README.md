@@ -1,36 +1,30 @@
 # Homebrew
 
-`xenith.rb` is the Homebrew formula. Homebrew installs third-party formulas
-from a tap: a GitHub repository named `homebrew-<name>` with the formula under
-`Formula/`.
-
-## Publishing the tap
-
-1. Create the repository `jhayonline/homebrew-xenith`.
-2. Copy `xenith.rb` into it as `Formula/xenith.rb` and push.
-3. Users then install with:
-
-   ```sh
-   brew install --HEAD jhayonline/xenith/xenith
-   ```
-
-## Releases
-
-`--HEAD` builds the latest `main`. For a pinned release, tag the Xenith
-repository (for example `v0.1.0`), then in the formula uncomment `url` and set
-`sha256` to the archive's checksum:
+`xenith.rb` is the Homebrew formula. It is published in the tap
+[jhayonline/homebrew-xenith](https://github.com/jhayonline/homebrew-xenith) as
+`Formula/xenith.rb`, so users install with:
 
 ```sh
-curl -sL https://github.com/jhayonline/xenith/archive/refs/tags/v0.1.0.tar.gz | shasum -a 256
+brew install jhayonline/xenith/xenith
 ```
 
-With a `url`, `brew install jhayonline/xenith/xenith` works without `--HEAD`,
-and another formula or cask can declare `depends_on "jhayonline/xenith/xenith"`.
+`brew install --HEAD jhayonline/xenith/xenith` builds the latest `main`.
 
-## Checking the formula locally
+## Releasing a new version
+
+1. Tag the release on `main` and push the tag, for example `v0.2.0`.
+2. Create the GitHub release for that tag.
+3. In `xenith.rb`, point `url` at the new tag's archive and set `sha256`:
+
+   ```sh
+   curl -sL https://github.com/jhayonline/xenith/archive/refs/tags/v0.2.0.tar.gz | shasum -a 256
+   ```
+
+4. Commit that here, and copy the file to `Formula/xenith.rb` in the tap.
+
+Before tagging, check that the release builds the way Homebrew builds it:
 
 ```sh
-brew install --build-from-source --HEAD ./packaging/homebrew/xenith.rb
-brew test xenith
-xenith doctor
+cargo install --locked --root /tmp/xenith-check --path .
+/tmp/xenith-check/bin/xenith doctor
 ```

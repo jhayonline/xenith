@@ -4,11 +4,9 @@ class Xenith < Formula
   desc "Strictly typed compiled language and its language server"
   homepage "https://github.com/jhayonline/xenith"
   license "MIT"
+  url "https://github.com/jhayonline/xenith/archive/refs/tags/v0.1.0.tar.gz"
+  sha256 "c4445547e3da8fffaad02e79a4f4a984ae312b9d7626b5ceaf87c73f520f24e4"
   head "https://github.com/jhayonline/xenith.git", branch: "main"
-
-  # For a tagged release, add the archive and its checksum:
-  #   url "https://github.com/jhayonline/xenith/archive/refs/tags/v0.1.0.tar.gz"
-  #   sha256 "<shasum -a 256 of that archive>"
 
   depends_on "rust" => :build
   # Compiled programs link against OpenSSL; macOS ships SQLite and, with the
