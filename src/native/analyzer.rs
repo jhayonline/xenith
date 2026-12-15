@@ -1486,10 +1486,24 @@ impl Analysis {
         index_program(&program, &tokens, source)
     }
 
+    /// The token under `offset`, preferring a name when the offset sits
+    /// between a name and punctuation: the start of `H` in `[(H` is `H`, not
+    /// `(`, and the end of `con` in `emit(con)` is `con`, not `)`.
     pub fn token_at(&self, offset: usize) -> Option<&NameToken> {
-        self.tokens
+        let containing = self
+            .tokens
             .iter()
-            .find(|token| token.span.start <= offset && offset <= token.span.end)
+            .find(|token| token.span.start <= offset && offset < token.span.end);
+        let ending = self.tokens.iter().find(|token| token.span.end == offset);
+        match (containing, ending) {
+            (Some(containing), Some(ending))
+                if !is_identifier(&containing.text) && is_identifier(&ending.text) =>
+            {
+                Some(ending)
+            }
+            (Some(containing), _) => Some(containing),
+            (None, ending) => ending,
+        }
     }
 
     pub fn definition(&self, name: &str, offset: usize) -> Option<&Symbol> {
@@ -2502,6 +2516,16 @@ mod tests {
             index.member_type(&path, "second", second_use),
             Some(Type::Named("User".into()))
         );
+    }
+
+    #[test]
+    fn a_name_right_after_a_bracket_is_the_token_under_the_cursor() {
+        let analysis = Analysis::new(Path::new("main.xen"), "let pairs = [(left, right)]");
+        let offset = "let pairs = [(".len();
+        assert_eq!(analysis.token_at(offset).unwrap().text, "left");
+        assert_eq!(analysis.token_at(offset - 1).unwrap().text, "(");
+        let end_of_left = offset + "left".len();
+        assert_eq!(analysis.token_at(end_of_left).unwrap().text, "left");
     }
 
     #[test]
