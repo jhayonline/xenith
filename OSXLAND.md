@@ -11,13 +11,15 @@ this before working on anything this file lists, and keep it up to date.
 
 ## Status from the Xenith session (2026-12-15)
 
-**Everything this file asks for is implemented and released in Xenith 0.3.0.**
-All 16 items are done or work as they are; see the checklist at the end and
-the notes under each item. On top of that, the owner chose the style configs
-are written in (items 17 and 18), also in 0.3.0. See "New in 0.3.0: how
-configs are written" below. Install with `brew install jhayonline/xenith/xenith`,
-then run `xenith doctor` to check the toolchain. Require `xenith >= 0.3.0`, and
-write `edition = "2027"` in the config's `xenith.toml`.
+**Everything this file asks for is implemented and released in Xenith 0.4.0.**
+Items 1–16 shipped in 0.2.0 and the config style (items 17 and 18) in 0.3.0.
+0.4.0 adds what the first real configs asked for (items 19–23): modifiers as a
+`Mod` enum, suggestions for misspelled fields, top-level `const`, `flat_map`
+for building bind lists, and editor support for all of it. See "How configs
+are written (Xenith 0.4.0)" below. Install or upgrade with
+`brew install jhayonline/xenith/xenith` (or `brew upgrade xenith`), then run
+`xenith doctor` to check the toolchain. Require `xenith >= 0.4.0`, and write
+`edition = "2027"` in the config's `xenith.toml`.
 
 ### What OsXLand needs to know
 
@@ -44,7 +46,8 @@ write `edition = "2027"` in the config's `xenith.toml`.
    ```
 
    `xenith-analyzer` follows the same dependency, so completion, hover and
-   go-to-definition work for `osxland` in Neovim.
+   go-to-definition work for `osxland` in Neovim. See "Editor support" below
+   for what it understands in a config.
 
 4. **One design point for the library: Xenith has no module-level state.**
    There are no global variables, so `config(…)`, `bind(…)` and `emit()` cannot
@@ -54,7 +57,7 @@ write `edition = "2027"` in the config's `xenith.toml`.
    `encode` turns field names into JSON keys, so the struct shapes can mirror
    OsXLand's schema. The chosen style is under "The config OsXLand wants
    users to write" below.
-5. **Speed.** A config of that size rebuilds in about 0.16 s after an edit,
+5. **Speed.** A config of that size rebuilds in about 0.2 s after an edit,
    and an unchanged config is reused at once.
 
 ### Decisions the owner made
@@ -79,21 +82,30 @@ write `edition = "2027"` in the config's `xenith.toml`.
   `Digit9`, and `digit(i)` gives the key for a number, for loops over
   workspaces. A character type was considered and rejected: keys such as
   `Return` and `F1` aren't characters.
+- **Modifiers are a `Mod` enum, not a string.** `mods: [Super, Shift]`, not
+  `mods: "SUPER SHIFT"`, for the same reasons as keys: one spelling each, a
+  typo is a compile error with a suggestion (`Shfit` suggests `Shift`), and
+  the editor completes them.
+- **Sections of binds are built with `flat_map`,** an expression, rather than
+  `append` in a loop. A loop still works; `flat_map` is what templates show.
 
 One limit to design around: a string literal cannot appear inside `{…}` in an
 interpolated string, so `"{join(names, ", ")}"` does not compile. Put the
 separator in a variable first.
 
-### New in 0.3.0: how configs are written
+### How configs are written (Xenith 0.4.0)
 
-The owner chose this config style (items 17 and 18). It was released in Xenith
-0.3.0 and does not compile with 0.2.0, so require `xenith >= 0.3.0`; check with
-`xenith --version`, which prints `xenith 0.3.0 (edition 2027)`.
+The owner chose this config style. Items 17 and 18 arrived in 0.3.0; `const`,
+`flat_map` and method calls on lists arrived in 0.4.0, which this example
+needs, so require `xenith >= 0.4.0`. Check with `xenith --version`, which
+prints `xenith 0.4.0 (edition 2027)`.
 
 **The syntax.** The whole config is one `Config` value handed to `emit`:
 
 ```xenith
 grab { Config, Bind, Key, Direction, digit, emit } from "osxland"
+
+const TERMINAL: string = "Ghostty"
 
 function main() -> i32 {
     return emit(Config {
@@ -102,66 +114,103 @@ function main() -> i32 {
         notch:      { screenshots: true },
         binds:      movement() + workspaces(),
         rules:      [{ app: "com.apple.finder", float: true }],
-        exec_once:  ["open -a Ghostty"],
+        exec_once:  ["open -a {TERMINAL}"],
     })
 }
 
 function movement() -> list<Bind> {
-    let mut binds: list<Bind> = []
     let keys: list<tuple<Key, Direction>> = [(H, Left), (J, Down), (K, Up), (L, Right)]
-    for (pair in keys) {
-        binds = append(binds, { mods: "SUPER", key: pair[0], action: MoveFocus(pair[1]) })
-        binds = append(binds, { mods: "SUPER SHIFT", key: pair[0], action: SwapWindow(pair[1]) })
-    }
-    return binds
+    return keys.flat_map(fn(pair: tuple<Key, Direction>) -> list<Bind> => [
+        { mods: [Super], key: pair[0], action: MoveFocus(pair[1]) },
+        { mods: [Super, Shift], key: pair[0], action: SwapWindow(pair[1]) },
+    ])
 }
 
 function workspaces() -> list<Bind> {
-    let mut binds: list<Bind> = []
-    for (i in range(1, 10)) {
-        binds = append(binds, { mods: "SUPER", key: digit(i), action: Workspace(i) })
-        binds = append(binds, { mods: "SUPER SHIFT", key: digit(i), action: MoveToWorkspace(i) })
-    }
-    return binds
+    return range(1, 10).flat_map(fn(i: i32) -> list<Bind> => [
+        { mods: [Super], key: digit(i), action: Workspace(i) },
+        { mods: [Super, Shift], key: digit(i), action: MoveToWorkspace(i) },
+    ])
 }
 ```
 
 The rules behind it:
 
 1. **Struct names are left out where the type is known.** In a field, an
-   argument, a list element, an `append` value, a return value or an annotated
-   `let`, `{ gaps_in: 6 }` builds the struct that place expects. Writing the
-   name (`General { gaps_in: 6 }`) still works.
+   argument, a list element, an `append` value, a return value, an annotated
+   `let` or a closure's result, `{ gaps_in: 6 }` builds the struct that place
+   expects. Writing the name (`General { gaps_in: 6 }`) still works.
 2. **Fields left out take their defaults; `{}` takes them all.** A field
    without a default must be given. The compiler names the struct in its
-   errors: ``unknown field `wide` of `General` ``, ``missing field `key` ``,
+   errors, and suggests the closest field for a misspelled one:
+   ``unknown field `gaps_ot` of `General`: did you mean `gaps_out`? ``,
+   ``missing field `key` ``,
    ``field `gaps_in` of `General` expects `i32`, found `string` ``.
 3. **Enum variants need no prefix where the type is known,** including inside
-   tuples in a typed list: `(H, Left)`, `MoveFocus(pair[1])`, `Workspace(i)`.
-   `Key::H` and `Direction::Left` still work anywhere. In `(H, Left)` each
-   position has its own type, so `H` is a `Key` and `Left` a `Direction`. A
-   misspelled variant names the enum and the closest variant:
-   ``unknown variant `MoveFocs` of `Action`: did you mean `MoveFocus`? ``.
+   tuples and lists: `(H, Left)`, `[Super, Shift]`, `MoveFocus(pair[1])`,
+   `Workspace(i)`. `Key::H` and `Direction::Left` still work anywhere. In
+   `(H, Left)` each position has its own type, so `H` is a `Key` and `Left` a
+   `Direction`. The `Mod` enum doesn't even need importing: the field says the
+   type. A misspelled variant names the enum and the closest variant, counting
+   two swapped letters as one slip:
+   ``unknown variant `Shfit` of `Mod`: did you mean `Shift`? ``.
 4. **`+` joins two lists of the same type** into a new list, leaving both
    unchanged, so sections of binds can live in their own functions.
-5. **Braces are a map where a map is expected,** and wherever the context
+5. **`items.flat_map(f)` builds one list from a list per item.** `f` returns a
+   list for each item, and the lists are joined in order. With `range(1, 10)`
+   it builds the workspace binds without a loop. `flat_map(items, f)` is the
+   same call.
+6. **Built-in operations can be called as methods** on any variable or
+   parameter: `keys.flat_map(f)`, `binds.len()`, `names.map(f)`,
+   `rules.filter(f)`, `binds.append(b)`.
+7. **`const` declares a named value at the top of a file:**
+   `const TERMINAL: string = "Ghostty"`. The type is required. The value must
+   be a literal, an enum variant, an earlier constant, or a list, map or struct
+   of those. `export const` makes it importable, like a function. A local
+   `let` with the same name hides it inside that function.
+8. **Braces are a map where a map is expected,** and wherever the context
    doesn't ask for a struct, so existing map literals are unaffected.
-6. **Tuples are read with `pair[0]`,** not `pair.0`.
+9. **Tuples are read with `pair[0]`,** not `pair.0`.
 
-**What the `osxland` library changes:**
+**What the `osxland` library changes** (since the 0.3.0 stand-in):
 
-- Name the direction enum `Direction`, not `Dir`.
-- Add a `Key` enum, make `Bind.key` a `Key`, and export `digit(n)` for number
-  keys. The stand-in's key list is a starting point; the real one should
-  match the key names OsXLand accepts, since each key encodes as its variant
-  name (`"H"`, `"Digit1"`, `"ArrowLeft"`).
-- Section defaults can be written `general: General = {}`.
-- Drop helper functions such as `bind(…)`, `movefocus(…)` and `workspace(…)`.
-  Configs build `Bind { … }` and `Action` variants directly, so the library
-  exports only its types, `digit` and `emit`.
+- Add `export enum Mod { Super, Shift, Ctrl, Alt }` and make `Bind.mods` a
+  `list<Mod>`. It encodes as a list of names, `"mods":["Super","Shift"]`, so
+  OsXLand's schema should accept that shape, or the library can encode it
+  however OsXLand wants (see below).
+- A library can now keep private helpers and private constants: anything not
+  marked `export` stays usable inside the library and invisible to configs.
+  Before 0.4.0, a private function the library called itself was dropped when
+  a config imported the library. Constants the library wants configs to use
+  are `export const`.
+- Unchanged from 0.3.0: `Direction`, the `Key` enum with `digit(n)`, section
+  defaults written `general: General = {}`, and no helper functions such as
+  `bind(…)`; configs build `Bind { … }` and `Action` variants directly.
 
-The full stand-in library, the JSON it prints, and what the same config needs
-under 0.2.0 are under "The config OsXLand wants users to write" below.
+The full stand-in library, the JSON it prints, and what changes under older
+versions are under "The config OsXLand wants users to write" below.
+
+### Editor support
+
+`xenith-analyzer` (installed with Xenith; Neovim runs it as the language
+server) understands the config style above:
+
+- **Completion of fields inside `{ }`** whether or not the struct is named:
+  inside `general: { gaps_in: 6, | }` it offers `gaps_out` and
+  `focus_follows_mouse`, leaving out fields already given.
+- **Completion of variants where an enum is expected,** listed first:
+  `mods: [|` offers `Super`, `Shift`, …; `action: |` offers `MoveFocus`,
+  `Workspace`, …; `[(|` in a `list<tuple<Key, Direction>>` offers the keys.
+- **Hover and go-to-definition for bare variants** (`H` shows `Key::H`),
+  for fields in unnamed literals (`gaps_in` shows `gaps_in: i32` and jumps to
+  the library), and for constants, including inside string interpolations
+  such as `"open -a {TERMINAL}"`.
+- **Methods after a dot:** `keys.` offers `flat_map`, `map`, `filter`,
+  `append`, `len` and `contains`.
+- **It keeps working while the file is half typed** and doesn't parse, which
+  is when completion matters most.
+- **Diagnostics are the compiler's own,** including the "did you mean"
+  suggestions for fields and variants.
 
 ## What OsXLand is
 
@@ -494,20 +543,22 @@ Three things in it do not fit Xenith: it collects settings in hidden state,
 which Xenith does not have; it reads tuples with `pair.0` (use `pair[0]`); and
 it uses named arguments (use a struct with defaults).
 
-### The config to write (Xenith 0.3.0)
+### The config to write (Xenith 0.4.0)
 
 This is the style the owner chose. The whole config is one value: each section
 is a field, struct names are left out where the field already gives the type,
 fields left out keep their defaults, and binds come from ordinary functions
-joined with `+`.
+joined with `+`, each built with `flat_map`.
 
 Verified on 2026-12-15 against the stand-in library below, installed as a
 dependency at a path with a space in it: it printed valid JSON with 26 binds
-and rebuilt in 0.16 s after an edit. It needs Xenith 0.3.0; it does not
-compile with 0.2.0.
+and rebuilt in about 0.2 s after an edit. It needs Xenith 0.4.0; 0.3.0 stops
+at `const` with ``expected `function` ``.
 
 ```xenith
 grab { Config, Bind, Key, Direction, digit, emit } from "osxland"
+
+const TERMINAL: string = "Ghostty"
 
 function main() -> i32 {
     return emit(Config {
@@ -516,27 +567,23 @@ function main() -> i32 {
         notch:      { screenshots: true },
         binds:      movement() + workspaces(),
         rules:      [{ app: "com.apple.finder", float: true }],
-        exec_once:  ["open -a Ghostty"],
+        exec_once:  ["open -a {TERMINAL}"],
     })
 }
 
 function movement() -> list<Bind> {
-    let mut binds: list<Bind> = []
     let keys: list<tuple<Key, Direction>> = [(H, Left), (J, Down), (K, Up), (L, Right)]
-    for (pair in keys) {
-        binds = append(binds, { mods: "SUPER", key: pair[0], action: MoveFocus(pair[1]) })
-        binds = append(binds, { mods: "SUPER SHIFT", key: pair[0], action: SwapWindow(pair[1]) })
-    }
-    return binds
+    return keys.flat_map(fn(pair: tuple<Key, Direction>) -> list<Bind> => [
+        { mods: [Super], key: pair[0], action: MoveFocus(pair[1]) },
+        { mods: [Super, Shift], key: pair[0], action: SwapWindow(pair[1]) },
+    ])
 }
 
 function workspaces() -> list<Bind> {
-    let mut binds: list<Bind> = []
-    for (i in range(1, 10)) {
-        binds = append(binds, { mods: "SUPER", key: digit(i), action: Workspace(i) })
-        binds = append(binds, { mods: "SUPER SHIFT", key: digit(i), action: MoveToWorkspace(i) })
-    }
-    return binds
+    return range(1, 10).flat_map(fn(i: i32) -> list<Bind> => [
+        { mods: [Super], key: digit(i), action: Workspace(i) },
+        { mods: [Super, Shift], key: digit(i), action: MoveToWorkspace(i) },
+    ])
 }
 ```
 
@@ -545,12 +592,19 @@ What the language does for it:
 - `general: { gaps_in: 6 }` builds a `General` because the field is one. Fields
   left out take their defaults, and `{}` takes them all. Unknown, missing and
   mistyped fields are compile errors naming the struct.
-- `H`, `Left`, `MoveFocus(…)` and `Workspace(i)` need no enum prefix wherever
-  the type is known, including inside tuples in a typed list. A mistyped key
-  or action is a compile error that suggests the right variant.
+- `general: { gaps_in: 6 }` with a misspelled field (`gaps_ot`) suggests the
+  right one.
+- `H`, `Left`, `Super`, `MoveFocus(…)` and `Workspace(i)` need no enum prefix
+  wherever the type is known, including inside tuples and lists. A mistyped
+  key, modifier or action is a compile error that suggests the right variant.
+- `keys.flat_map(…)` and `range(1, 10).flat_map(…)` give each section of binds
+  as one expression; the closure returns two binds per item.
+- `const TERMINAL` names a value once at the top of the file and is usable in
+  interpolations.
 - `movement() + workspaces()` joins two lists into a new one.
-- Only `Config`, `Bind`, `Key`, `Direction`, `digit` and `emit` are imported.
-  The library needs no helper functions such as `bind(…)` or `movefocus(…)`.
+- Only `Config`, `Bind`, `Key`, `Direction`, `digit` and `emit` are imported;
+  `Mod` and `Action` come from the fields. The library needs no helper
+  functions such as `bind(…)` or `movefocus(…)`.
 
 The stand-in `osxland` library it was built against. It shows the shape, not
 the real schema, which the OsXLand session owns: rename fields and variants to
@@ -560,6 +614,8 @@ match `docs/config.md`, since `encode` uses the names as JSON keys.
 grab { encode } from "std::json"
 
 export enum Direction { Left, Down, Up, Right }
+
+export enum Mod { Super, Shift, Ctrl, Alt }
 
 export enum Key {
     A, B, C, D, E, F, G, H, I, J, K, L, M, N, O, P, Q, R, S, T, U, V, W, X, Y, Z,
@@ -580,7 +636,7 @@ export enum Action { Workspace(i32), MoveToWorkspace(i32), MoveFocus(Direction),
 export struct General { gaps_in: i32 = 8, gaps_out: i32 = 8, focus_follows_mouse: bool = true }
 export struct Decoration { rounding: i32 = 10, border: string = "#ffffff" }
 export struct Notch { screenshots: bool = false }
-export struct Bind { mods: string, key: Key, action: Action }
+export struct Bind { mods: list<Mod>, key: Key, action: Action }
 export struct Rule { app: string, title: Option<string> = None, float: bool = false }
 export struct Config {
     schema: i32 = 1,
@@ -602,10 +658,34 @@ Its JSON starts like this. A `None` field is left out, and an action encodes as
 `{"Variant": value}`:
 
 ```json
-{"schema":1,"general":{"gaps_in":6,"gaps_out":10,"focus_follows_mouse":true},"decoration":{"rounding":12,"border":"#00d5ff"},"notch":{"screenshots":true},"binds":[{"mods":"SUPER","key":"H","action":{"MoveFocus":"Left"}},…,{"mods":"SUPER","key":"Digit1","action":{"Workspace":1}},…],"rules":[{"app":"com.apple.finder","float":true}],"exec_once":["open -a Ghostty"]}
+{"schema":1,"general":{"gaps_in":6,"gaps_out":10,"focus_follows_mouse":true},"decoration":{"rounding":12,"border":"#00d5ff"},"notch":{"screenshots":true},"binds":[{"mods":["Super"],"key":"H","action":{"MoveFocus":"Left"}},{"mods":["Super","Shift"],"key":"H","action":{"SwapWindow":"Left"}},…,{"mods":["Super"],"key":"Digit1","action":{"Workspace":1}},…],"rules":[{"app":"com.apple.finder","float":true}],"exec_once":["open -a Ghostty"]}
 ```
 
-With Xenith 0.2.0, the same config has to name each struct
+If OsXLand wants modifiers in another shape, such as `"SUPER SHIFT"`, the
+library can keep `mods: list<Mod>` for configs and convert in `emit` to a
+private struct of its own before encoding. Naming a function where a callback
+goes works (fixed in 0.4.0; it crashed the compiler before):
+
+```xenith
+function mod_name(modifier: Mod) -> string {
+    return match modifier {
+        Mod::Super => "SUPER"
+        Mod::Shift => "SHIFT"
+        Mod::Ctrl => "CTRL"
+        Mod::Alt => "ALT"
+    }
+}
+
+# In emit, for each bind: join(bind.mods.map(mod_name), separator),
+# with `let separator = " "` and `join` from "std::text".
+```
+
+With Xenith 0.3.0, the same config has to write each section with `append` in
+a `for` loop instead of `flat_map`, give modifiers as strings, and repeat
+`"open -a Ghostty"` instead of using a constant. A misspelled field gets no
+suggestion, and a library's private helpers are lost when a config imports it.
+
+With Xenith 0.2.0, the same config also has to name each struct
 (`general: General { gaps_in: 6, gaps_out: 10 }`, `Bind { … }`, `Rule { … }`),
 write `Key::H` and `Direction::Left` inside the tuples, and build one list of
 binds instead of joining two with `+`. A mistyped variant is still caught
@@ -625,9 +705,10 @@ binds instead of joining two with `+`. A mistyped variant is still caught
 
 ## Checklist
 
-Items 1–16 shipped in Xenith 0.2.0, and items 17 and 18, the config style, in
-0.3.0 (`brew install jhayonline/xenith/xenith`). OsXLand should require
-`xenith >= 0.3.0` with `edition = "2027"`. Nothing on this list is open.
+Items 1–16 shipped in Xenith 0.2.0, items 17 and 18, the config style, in
+0.3.0, and items 19–23 in 0.4.0 (`brew install jhayonline/xenith/xenith`).
+OsXLand should require `xenith >= 0.4.0` with `edition = "2027"`. Nothing on
+this list is open.
 
 | #   | Feature                                                         | Status                     |
 | --- | --------------------------------------------------------------- | -------------------------- |
@@ -649,3 +730,8 @@ Items 1–16 shipped in Xenith 0.2.0, and items 17 and 18, the config style, in
 | 16  | Runtime errors with location, as JSON                           | done, `3f49221`            |
 | 17  | Config as data: unnamed struct literals, list `+`, typed tuples | done, `99f56a8`, `b8e93f9` |
 | 18  | Keys as an enum; misspelled variants suggest the closest        | done, `3b35a39`            |
+| 19  | Modifiers as a `Mod` enum (library change, `[Super, Shift]`)    | works, `14b65b5` (typos)   |
+| 20  | Misspelled fields suggest the closest                           | done, `6e53ad7`            |
+| 21  | Top-level `const`; libraries keep private declarations          | done, `16d7649`            |
+| 22  | `flat_map`, built-ins as methods, nested loop fixes             | done, `46dbe87`, `77bdba8` |
+| 23  | Analyzer: unnamed literals, bare variants, constants            | done, `8d98a96`            |
