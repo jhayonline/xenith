@@ -1,10 +1,14 @@
-//! `std::fs` and `std::env` reached the way programs reach them, through
-//! `grab`. Their builtins have tests of their own, but nothing compiled the
-//! wrapper modules, so a broken wrapper would have gone unnoticed.
+//! Standard modules reached the way programs reach them, through `grab`.
+//! Builtins have tests of their own, but nothing else compiles the wrapper
+//! modules, so a broken wrapper would go unnoticed.
 
 use std::{fs, process::Command};
 
 fn run(source: &str, directory: &tempfile::TempDir, arguments: &[&str]) -> Option<i32> {
+    run_output(source, directory, arguments).status.code()
+}
+
+fn run_output(source: &str, directory: &tempfile::TempDir, arguments: &[&str]) -> std::process::Output {
     let main = directory.path().join("main.xen");
     fs::write(&main, source).unwrap();
     let (program, _) = xenith::native::project::load_program(&main).unwrap();
@@ -13,11 +17,7 @@ fn run(source: &str, directory: &tempfile::TempDir, arguments: &[&str]) -> Optio
     let executable = directory.path().join("main");
     xenith::native::codegen::emit_object(&typed, &object).unwrap();
     xenith::native::codegen::link_host(&object, &executable).unwrap();
-    Command::new(executable)
-        .args(arguments)
-        .status()
-        .unwrap()
-        .code()
+    Command::new(executable).args(arguments).output().unwrap()
 }
 
 #[test]
@@ -122,4 +122,24 @@ function main() -> i32 {
 }
 "#;
     assert_eq!(run(source, &directory, &[]), Some(7));
+}
+
+#[test]
+fn std_text_join_puts_a_separator_between_parts() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = r#"
+grab { join } from "std::text"
+function main() -> i32 {
+    let parts: list<string> = ["SUPER", "SHIFT", "Q"]
+    echo(join(parts, "+"))
+    let one: list<string> = ["only"]
+    echo(join(one, ", "))
+    let none: list<string> = []
+    let empty: string = join(none, ", ")
+    return len(empty)
+}
+"#;
+    let output = run_output(source, &directory, &[]);
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "SUPER+SHIFT+Q\nonly\n");
+    assert_eq!(output.status.code(), Some(0));
 }
