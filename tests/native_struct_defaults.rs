@@ -76,14 +76,21 @@ fn defaults_must_be_constants_of_the_field_type() {
 }
 
 #[test]
-fn a_struct_whose_default_contains_itself_is_filled_once() {
-    let output = run(r#"
-    struct Node { value: i32 = 1, kids: list<Node> = [Node {}] }
-    fn main() -> i32 {
-        let root: Node = Node { value: 2 }
-        return root.value + len(root.kids)
-    }"#);
-    assert_eq!(output.status.code(), Some(3));
+fn a_default_that_contains_its_own_struct_is_an_error_not_a_hang() {
+    // Node {} inside Node's own default would need another Node {} for its
+    // kids, forever. This used to overflow the compiler's stack.
+    let found = errors(
+        "struct Node { value: i32 = 1, kids: list<Node> = [Node {}] } fn main() -> i32 { let root: Node = Node { value: 2 } return root.value }",
+    );
+    assert!(
+        found.iter().any(|m| m.contains("default for field `kids` of `Node` builds a `Node` from its own defaults")),
+        "{found:?}"
+    );
+    // A self-referencing type is fine when the default does not build one.
+    let output = run(
+        "struct Node { value: i32 = 1, kids: list<Node> = [] } fn main() -> i32 { let root: Node = Node { value: 2 } return root.value + len(root.kids) }",
+    );
+    assert_eq!(output.status.code(), Some(2));
 }
 
 #[test]
