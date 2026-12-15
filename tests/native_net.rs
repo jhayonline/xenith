@@ -263,11 +263,11 @@ fn main() -> i32 {
 fn rejects_malformed_tcp_calls_statically() {
     assert_error(
         "fn main() -> i32 { let socket: i64 = tcp_connect(8080) return 0 }",
-        "argument type does not match `tcp_connect`",
+        "argument 1 to `tcp_connect`",
     );
     assert_error(
         "fn main() -> i32 { let address: string = tcp_peer(\"127.0.0.1:80\") return 0 }",
-        "argument type does not match `tcp_peer`",
+        "argument 1 to `tcp_peer`",
     );
     assert_error(
         "fn main() -> i32 { let applied: string = tcp_timeout(1i64, 0i64) return 0 }",
