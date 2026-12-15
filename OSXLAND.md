@@ -355,6 +355,9 @@ was 0.10 s for a config of this size.
 
 ## Checklist
 
+Every item below is in Xenith 0.2.0 (`brew install jhayonline/xenith/xenith`),
+so OsXLand should require `xenith >= 0.2.0` with `edition = "2027"`.
+
 | # | Feature | Status |
 |---|---|---|
 | 1 | Library module import (+ analyzer) | done, `649a905` |
