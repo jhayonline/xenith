@@ -157,3 +157,23 @@ fn unnamed_structs_nest_inside_unnamed_structs() {
         "{\"top\":{\"side\":\"Right\",\"width\":5},\"label\":\"x\"}\n{\"top\":{\"side\":\"Left\",\"width\":1},\"label\":\"x\"}\n"
     );
 }
+
+#[test]
+fn a_struct_built_from_a_temporary_keeps_the_list_it_shares() {
+    // `set` returns a struct that shares its argument's list. The argument
+    // is a temporary, released after the call, so the new struct must hold
+    // its own reference to the list, or the release frees it.
+    let output = run(r#"
+    struct Gaps { inner: i32 = 8, outer: i32 = 8 }
+    struct Config { gaps: Gaps = {}, names: list<string> = [] }
+    fn set(config: Config, inner: i32) -> Config {
+        return Config { gaps: { inner: inner }, names: config.names }
+    }
+    fn main() -> i32 {
+        let out: Config = Config { names: ["x", "y"] }.set(6)
+        let pair: tuple<list<string>, i32> = (out.names, 1)
+        echo("{len(out.names)} {out.names[1]} {out.gaps.inner} {len(pair[0])}")
+        return 0
+    }"#);
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "2 y 6 2\n");
+}
