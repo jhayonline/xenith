@@ -121,7 +121,7 @@ impl WorkspaceIndex {
     fn upsert_module(&mut self, path: PathBuf, source: String) {
         let path = canonical_or_original(&path);
         let analysis = Analysis::new(&path, &source);
-        let program = syntax::parse(&path, &source).ok();
+        let (program, _) = syntax::parse_recovering(&path, &source);
         let imports = program.as_ref().map_or_else(
             || salvage_imports(&path, &analysis.tokens, &source),
             |program| program.imports.clone(),
@@ -853,10 +853,11 @@ impl WorkspaceIndex {
 /// A type together with the module whose names it is written in.
 type TypeIn<'a> = (&'a IndexedModule, Type);
 
-const KEYWORDS: &[&str] = &[
+/// Kept the same as what `syntax.rs` understands.
+pub const KEYWORDS: &[&str] = &[
     "function", "fn", "struct", "enum", "let", "mut", "if", "else", "while", "for", "in",
-    "return", "match", "grab", "from", "true", "false", "null", "break", "continue", "const",
-    "export", "try", "catch", "panic", "as",
+    "return", "match", "grab", "from", "true", "false", "null", "const",
+    "export", "external", "stop", "skip", "try", "catch", "panic", "as",
 ];
 
 impl WorkspaceIndex {
@@ -1268,7 +1269,8 @@ fn salvage_imports(path: &Path, tokens: &[NameToken], source: &str) -> Vec<synta
         else {
             continue;
         };
-        if let Ok(program) = syntax::parse(path, &source[token.span.start..target.span.end]) {
+        let declaration = &source[token.span.start..target.span.end];
+        if let (Some(program), _) = syntax::parse_recovering(path, declaration) {
             imports.extend(program.imports);
         }
     }
@@ -2169,7 +2171,7 @@ fn xenith_files(root: &Path) -> Vec<PathBuf> {
 impl Analysis {
     pub fn new(path: &Path, source: &str) -> Self {
         let tokens = lex(source);
-        let Ok(program) = syntax::parse(path, source) else {
+        let (Some(program), _) = syntax::parse_recovering(path, source) else {
             return index_partial(&tokens, source);
         };
         index_program(&program, &tokens, source)
@@ -2671,16 +2673,20 @@ pub fn function_detail(function: &Function) -> String {
     let params = function
         .params
         .iter()
-        .map(|parameter| format!("{}: {}", parameter.name, display_type(&parameter.ty)))
+        .map(|parameter| {
+            let mutable = if parameter.mutable { "mut " } else { "" };
+            format!("{mutable}{}: {}", parameter.name, display_type(&parameter.ty))
+        })
         .collect::<Vec<_>>()
         .join(", ");
+    let external = if function.external { "external " } else { "" };
     let generics = if function.type_params.is_empty() {
         String::new()
     } else {
         format!("<{}>", function.type_params.join(", "))
     };
     format!(
-        "function {}{}({params}) -> {}",
+        "{external}function {}{}({params}) -> {}",
         function.name,
         generics,
         display_type(&function.result)
@@ -2972,6 +2978,11 @@ pub fn completion_words(analysis: &Analysis) -> Vec<(String, String, CompletionI
             "function declaration",
             CompletionItemKind::KEYWORD,
         ),
+        (
+            "external",
+            "function provided by the host",
+            CompletionItemKind::KEYWORD,
+        ),
         ("struct", "struct declaration", CompletionItemKind::KEYWORD),
         ("enum", "enum declaration", CompletionItemKind::KEYWORD),
         ("let", "local binding", CompletionItemKind::KEYWORD),
@@ -3127,7 +3138,7 @@ mod tests {
 
     #[test]
     fn indexes_declarations_and_local_bindings() {
-        let source = "struct User { name: string }\nfunction greet(user: User) -> string { let message = user.name return message }";
+        let source = "struct User { name: string }\nfunction greet(user: User) -> string { let message = user.name; return message; }";
         let analysis = Analysis::new(Path::new("main.xen"), source);
         assert!(
             analysis
@@ -3160,7 +3171,7 @@ mod tests {
 
     #[test]
     fn local_resolution_does_not_cross_shadowing_bindings() {
-        let source = "function main() -> i32 { let value = 1 echo(value) if true { let value = 2 echo(value) } return value }";
+        let source = "function main() -> i32 { let value = 1; echo(value); if (true) { let value = 2; echo(value); } return value; }";
         let analysis = Analysis::new(Path::new("main.xen"), source);
         let declarations = analysis
             .symbols
@@ -3170,7 +3181,7 @@ mod tests {
         assert_eq!(declarations.len(), 2);
         let first_refs = analysis.references_to(declarations[0]);
         let second_refs = analysis.references_to(declarations[1]);
-        let inner_call = source.find("if true").unwrap_or_default();
+        let inner_call = source.find("if (true)").unwrap_or_default();
         let inner_use =
             source[inner_call..].find("echo(value)").unwrap_or_default() + inner_call + 5;
         let after_block_use = source.rfind("value").unwrap_or_default();
@@ -3205,9 +3216,9 @@ mod tests {
         let main = root.path().join("main.xen");
         let helper = root.path().join("helper.xen");
         let unrelated = root.path().join("unrelated.xen");
-        let main_source = "grab { transform as convert } from \"helper\"\nfunction main() -> i32 { return convert(1i64) }";
-        let helper_source = "export function transform(value: i64) -> i64 { return value }";
-        let unrelated_source = "export function convert(value: i64) -> i64 { return value }";
+        let main_source = "grab { transform as convert } from \"helper\";\nfunction main() -> i32 { return convert(1i64); }";
+        let helper_source = "export function transform(value: i64) -> i64 { return value; }";
+        let unrelated_source = "export function convert(value: i64) -> i64 { return value; }";
         std::fs::write(&main, main_source).unwrap();
         std::fs::write(&helper, helper_source).unwrap();
         std::fs::write(&unrelated, unrelated_source).unwrap();
@@ -3247,7 +3258,7 @@ mod tests {
     fn workspace_type_inference_handles_annotated_values_literals_and_calls() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("main.xen");
-        let source = "struct User { name: string }\nfunction make_user() -> User { return User { name: \"Ada\" } }\nfunction main() -> i32 { let first = User { name: \"Ada\" } let second = make_user() echo(first.name) echo(second.name) return 0 }";
+        let source = "struct User { name: string }\nfunction make_user() -> User { return User { name: \"Ada\" }; }\nfunction main() -> i32 { let first = User { name: \"Ada\" }; let second = make_user(); echo(first.name); echo(second.name); return 0; }";
         std::fs::write(&path, source).unwrap();
         let index = WorkspaceIndex::from_roots(&[root.path().to_path_buf()], &HashMap::new());
         let first_use = source.find("first.name").unwrap();
@@ -3268,8 +3279,8 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let main = root.path().join("main.xen");
         let library = root.path().join("lib.xen");
-        let library_source = "export enum Direction { Left, Right }\nexport enum Mod { Super, Shift }\nexport enum Action { Focus(Direction), Workspace(i32) }\nexport struct General { gaps_in: i32 = 8, gaps_out: i32 = 8 }\nexport struct Bind { mods: list<Mod>, key: string, action: Action }\nexport struct Config { general: General, binds: list<Bind> }\nexport function emit(config: Config) -> i32 { return 0 }\nexport const GAP: i32 = 4";
-        let main_source = "grab { Config, Bind, Direction, emit, GAP } from \"lib\"\nconst TERMINAL: string = \"Ghostty\"\nfunction main() -> i32 {\n    let sides: list<tuple<string, Direction>> = [(\"h\", Left), (\"l\", Right)]\n    echo(\"{TERMINAL}\")\n    return emit(Config {\n        general: { gaps_in: GAP, gaps_out: 10 },\n        binds: sides.flat_map(fn(side: tuple<string, Direction>) -> list<Bind> => [\n            { mods: [Super], key: side[0], action: Focus(side[1]) },\n        ]),\n    })\n}\n";
+        let library_source = "export enum Direction { Left, Right }\nexport enum Mod { Super, Shift }\nexport enum Action { Focus(Direction), Workspace(i32) }\nexport struct General { gaps_in: i32 = 8, gaps_out: i32 = 8 }\nexport struct Bind { mods: list<Mod>, key: string, action: Action }\nexport struct Config { general: General, binds: list<Bind> }\nexport function emit(config: Config) -> i32 { return 0; }\nexport const GAP: i32 = 4;";
+        let main_source = "grab { Config, Bind, Direction, emit, GAP } from \"lib\";\nconst TERMINAL: string = \"Ghostty\";\nfunction main() -> i32 {\n    let sides: list<tuple<string, Direction>> = [(\"h\", Left), (\"l\", Right)];\n    echo(\"{TERMINAL}\");\n    return emit(Config {\n        general: { gaps_in: GAP, gaps_out: 10 },\n        binds: sides.flat_map(fn(side: tuple<string, Direction>) -> list<Bind> => [\n            { mods: [Super], key: side[0], action: Focus(side[1]) },\n        ]),\n    });\n}\n";
         std::fs::write(&main, main_source).unwrap();
         std::fs::write(&library, library_source).unwrap();
         (root, main, main_source.to_owned(), library)
@@ -3342,7 +3353,7 @@ mod tests {
 
     #[test]
     fn a_name_right_after_a_bracket_is_the_token_under_the_cursor() {
-        let analysis = Analysis::new(Path::new("main.xen"), "let pairs = [(left, right)]");
+        let analysis = Analysis::new(Path::new("main.xen"), "let pairs = [(left, right)];");
         let offset = "let pairs = [(".len();
         assert_eq!(analysis.token_at(offset).unwrap().text, "left");
         assert_eq!(analysis.token_at(offset - 1).unwrap().text, "(");
@@ -3355,8 +3366,8 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let main = root.path().join("main.xen");
         let helper = root.path().join("helper.xen");
-        let main_source = "grab { User, make_user } from \"helper\"\nfunction main() -> i32 { let user = make_user() echo(user.name) return 0i32 }";
-        let helper_source = "export struct User { name: string }\nexport function make_user() -> User { return User { name: \"Ada\" } }";
+        let main_source = "grab { User, make_user } from \"helper\";\nfunction main() -> i32 { let user = make_user(); echo(user.name); return 0i32; }";
+        let helper_source = "export struct User { name: string }\nexport function make_user() -> User { return User { name: \"Ada\" }; }";
         std::fs::write(&main, main_source).unwrap();
         std::fs::write(&helper, helper_source).unwrap();
         let index = WorkspaceIndex::from_roots(&[root.path().to_path_buf()], &HashMap::new());
@@ -3378,8 +3389,8 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let main = root.path().join("main.xen");
         let helper = root.path().join("helper.xen");
-        let main_source = "grab { User, identity, choose } from \"helper\"\nfunction main() -> i32 { let original = User { name: \"Ada\" } let copy = identity(original) let nested = identity(identity(original)) let numbers = identity([1i64, 2i64]) let invalid = choose(1i64, \"text\") echo(copy.name) echo(nested.name) return 0i32 }";
-        let helper_source = "export struct User { name: string }\nexport function identity<T>(value: T) -> T { return value }\nexport function choose<T>(left: T, right: T) -> T { return left }";
+        let main_source = "grab { User, identity, choose } from \"helper\";\nfunction main() -> i32 { let original = User { name: \"Ada\" }; let copy = identity(original); let nested = identity(identity(original)); let numbers = identity([1i64, 2i64]); let invalid = choose(1i64, \"text\"); echo(copy.name); echo(nested.name); return 0i32; }";
+        let helper_source = "export struct User { name: string }\nexport function identity<T>(value: T) -> T { return value; }\nexport function choose<T>(left: T, right: T) -> T { return left; }";
         std::fs::write(&main, main_source).unwrap();
         std::fs::write(&helper, helper_source).unwrap();
         let index = WorkspaceIndex::from_roots(&[root.path().to_path_buf()], &HashMap::new());
@@ -3409,7 +3420,7 @@ mod tests {
     fn workspace_symbol_search_ranks_prefixes_and_includes_enum_variants() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("main.xen");
-        let source = "export struct UserRecord { name: string }\nexport enum State { Ready, Failed }\nexport function use_record() -> i32 { return 0i32 }";
+        let source = "export struct UserRecord { name: string }\nexport enum State { Ready, Failed }\nexport function use_record() -> i32 { return 0i32; }";
         std::fs::write(&path, source).unwrap();
         let index = WorkspaceIndex::from_roots(&[root.path().to_path_buf()], &HashMap::new());
         let symbols = index.workspace_symbols("userR");
@@ -3432,7 +3443,7 @@ mod tests {
     fn rename_conflicts_are_detected_in_local_and_module_scopes() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("main.xen");
-        let source = "function alpha() -> i32 { let count = 1i32 let total = 2i32 return count }\nfunction beta() -> i32 { return 0i32 }";
+        let source = "function alpha() -> i32 { let count = 1i32; let total = 2i32; return count; }\nfunction beta() -> i32 { return 0i32; }";
         std::fs::write(&path, source).unwrap();
         let index = WorkspaceIndex::from_roots(&[root.path().to_path_buf()], &HashMap::new());
         let local_id = index
@@ -3456,7 +3467,7 @@ mod tests {
         std::fs::write(library.join("xenith.toml"), "[package]\nname = \"osxland\"\n").unwrap();
         std::fs::write(
             library.join("src/lib.xen"),
-            "export function gaps(value: i32) -> i32 { return value }\n",
+            "export function gaps(value: i32) -> i32 { return value; }\n",
         )
         .unwrap();
         let config = directory.path().join("config");
@@ -3470,7 +3481,7 @@ mod tests {
         )
         .unwrap();
         let main = config.join("src/main.xen");
-        let source = "grab { gaps } from \"osxland\"\nfunction main() -> i32 { return gaps(4i32) }\n";
+        let source = "grab { gaps } from \"osxland\";\nfunction main() -> i32 { return gaps(4i32); }\n";
         std::fs::write(&main, source).unwrap();
 
         let index = WorkspaceIndex::from_roots(&[config.clone()], &HashMap::new());
@@ -3486,7 +3497,7 @@ mod tests {
     fn fields_resolve_in_struct_literals_and_chained_accesses() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("main.xen");
-        let source = "struct Address { city: string }\nstruct User { address: Address }\nfunction main() -> i32 { let user = User { address: Address { city: \"Accra\" } } echo(user.address.city) return 0i32 }";
+        let source = "struct Address { city: string }\nstruct User { address: Address }\nfunction main() -> i32 { let user = User { address: Address { city: \"Accra\" } }; echo(user.address.city); return 0i32; }";
         std::fs::write(&path, source).unwrap();
         let index = WorkspaceIndex::from_roots(&[root.path().to_path_buf()], &HashMap::new());
 

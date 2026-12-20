@@ -229,10 +229,20 @@ fn diagnostics(
                 .collect(),
             Some(typed),
         ),
-        Err(errors) => (
-            project_error_diagnostic_sets(&paths, &path, source, overlays, errors),
-            None,
-        ),
+        Err(mut errors) => {
+            // Files outside `src/main.xen` are modules, which only other files start.
+            if path.file_name().is_none_or(|name| name != "main.xen") {
+                errors.retain(|error| error.diagnostic.message != check::MISSING_MAIN);
+            }
+            let mut sets = project_error_diagnostic_sets(&paths, &path, source, overlays, errors);
+            if sets.is_empty() {
+                sets = paths
+                    .into_iter()
+                    .map(|path| (path, String::new(), Vec::new()))
+                    .collect();
+            }
+            (sets, None)
+        }
     }
 }
 
@@ -518,7 +528,36 @@ fn project_main_path(file: &Path) -> PathBuf {
     file.ancestors()
         .find(|path| path.join("xenith.toml").is_file())
         .map(|root| root.join("src/main.xen"))
+        // A package that others use has no main file.
+        .filter(|main| main.is_file())
         .unwrap_or_else(|| file.to_path_buf())
+}
+
+/// Adds a missing `;`, or the parentheses around a condition.
+fn punctuation_fix(uri: &Url, diagnostic: &Diagnostic) -> Option<CodeActionOrCommand> {
+    let insert = |position, text: &str| TextEdit {
+        range: Range::new(position, position),
+        new_text: text.into(),
+    };
+    let Range { start, end } = diagnostic.range;
+    let (title, edits) = if diagnostic.message.starts_with(syntax::MISSING_SEMICOLON) {
+        ("Add `;`", vec![insert(end, ";")])
+    } else if diagnostic.message.starts_with(syntax::MISSING_PARENTHESES) {
+        ("Add parentheses", vec![insert(start, "("), insert(end, ")")])
+    } else {
+        return None;
+    };
+    Some(CodeActionOrCommand::CodeAction(CodeAction {
+        title: title.into(),
+        kind: Some(CodeActionKind::QUICKFIX),
+        diagnostics: Some(vec![diagnostic.clone()]),
+        edit: Some(WorkspaceEdit {
+            changes: Some(HashMap::from([(uri.clone(), edits)])),
+            ..Default::default()
+        }),
+        is_preferred: Some(true),
+        ..Default::default()
+    }))
 }
 
 fn normalize_path(path: &Path) -> PathBuf {
@@ -995,11 +1034,7 @@ impl LanguageServer for Backend {
         };
         let path = uri.to_file_path().unwrap_or_default();
         let analysis = analyzer::Analysis::new(&path, &source);
-        let keywords = [
-            "function", "fn", "struct", "enum", "let", "mut", "if", "else", "while", "for", "in",
-            "return", "match", "grab", "from", "true", "false", "null", "break", "continue",
-            "const", "export", "try", "catch", "as",
-        ];
+        let keywords = analyzer::KEYWORDS;
         self.ensure_workspace().await;
         let workspace = self.workspace.read().await;
         let mut tokens = Vec::new();
@@ -1173,6 +1208,10 @@ impl LanguageServer for Backend {
         let tokens = analyzer::lex(&source);
         let mut actions = Vec::new();
         for diagnostic in params.context.diagnostics {
+            if let Some(action) = punctuation_fix(&uri, &diagnostic) {
+                actions.push(action);
+                continue;
+            }
             let Some((misspelled, replacement)) =
                 xenith::native::error::typo_suggestion(&source, &diagnostic.message)
             else {
@@ -1236,10 +1275,10 @@ mod tests {
         let helper = src.join("helper.xen");
         std::fs::write(
             &main,
-            "grab { bad } from \"helper\"\nfunction main() -> i32 { return bad(1i64) }",
+            "grab { bad } from \"helper\";\nfunction main() -> i32 { return bad(1i64); }",
         )
         .unwrap();
-        let helper_source = "export function bad(value: i64) -> i32 { return value }";
+        let helper_source = "export function bad(value: i64) -> i32 { return value; }";
         std::fs::write(&helper, helper_source).unwrap();
 
         let (program, paths) = project::load_program(&main).unwrap();
@@ -1264,8 +1303,53 @@ mod tests {
     }
 
     #[test]
+    fn packages_without_a_main_file_are_checked_too() {
+        let root = tempfile::tempdir().unwrap();
+        let library = root.path().join("src/lib.xen");
+        std::fs::create_dir_all(library.parent().unwrap()).unwrap();
+        std::fs::write(root.path().join("xenith.toml"), "[package]\nname = \"lib\"\n").unwrap();
+        let messages = |source: &str| {
+            std::fs::write(&library, source).unwrap();
+            assert_eq!(project_main_path(&library), library);
+            let uri = Url::from_file_path(&library).unwrap();
+            let (sets, _) = diagnostics(&uri, source, &HashMap::new(), None);
+            let found = sets.into_iter().flat_map(|(_, _, found)| found);
+            found.map(|found| found.message).collect::<Vec<_>>()
+        };
+        assert_eq!(messages("export external function beep() -> null;"), [""; 0]);
+        assert_eq!(
+            messages("export function one() -> i32 { return 1; }"),
+            [""; 0]
+        );
+        let found = messages("export function one() -> i32 { return missing; }");
+        assert!(found.iter().any(|message| message.starts_with("unknown name")));
+    }
+
+    #[test]
+    fn missing_punctuation_can_be_added() {
+        let source = "function main() -> i32 { if true { } return 0 }";
+        let uri = Url::parse("file:///main.xen").unwrap();
+        let errors = syntax::parse(Path::new("main.xen"), source).unwrap_err();
+        let added: Vec<_> = errors
+            .into_iter()
+            .flat_map(|error| {
+                let action = punctuation_fix(&uri, &to_lsp(source, error)).unwrap();
+                let CodeActionOrCommand::CodeAction(action) = action else {
+                    unreachable!()
+                };
+                action.edit.unwrap().changes.unwrap().remove(&uri).unwrap()
+            })
+            .map(|edit| (edit.range.start.character, edit.new_text))
+            .collect();
+        assert_eq!(
+            added,
+            [(28, "(".into()), (32, ")".into()), (45, ";".into())]
+        );
+    }
+
+    #[test]
     fn inline_type_errors_include_plain_explanation_and_fix_direction() {
-        let source = "function main() -> i32 { return \"bad\" }";
+        let source = "function main() -> i32 { return \"bad\"; }";
         let message = "return type mismatch in `main`: expected `i32`, found `string`";
         let diagnostic = to_lsp(
             source,
