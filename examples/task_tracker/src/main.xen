@@ -2,6 +2,14 @@ grab { args } from "std::env";
 grab { open, execute, prepare, bind_i64, bind_string, step, column_i64, column_string, finalize, close } from "std::db";
 grab { i64 as parse_i64 } from "std::json";
 
+# Task ids start at 1, so 0 stands for text that isn't one.
+function parse_task_id(text: string) -> i64 {
+    return match (parse_i64(text)) {
+        Pass(id) => id
+        Fail(_) => 0i64
+    };
+}
+
 function main() -> i32 {
     let arguments = args();
     if (len(arguments) < 2) {
@@ -60,18 +68,18 @@ function main() -> i32 {
                 echo("usage: task_tracker done <id>");
                 return 2;
             }
-            let mut parsed_id: i64 = 0i64;
-            try { parsed_id = parse_i64(arguments[2]); } catch (error) {
+
+            let task_id = parse_task_id(arguments[2]);
+            if (task_id < 1i64) {
                 close(database);
-                echo("task id must be an integer");
+                echo("task id must be a positive whole number");
                 return 2;
             }
             let statement: i64 = prepare(database, "UPDATE tasks SET done = ?1 WHERE id = ?2");
             bind_i64(statement, 1, 1i64);
-            bind_i64(statement, 2, parsed_id);
+            bind_i64(statement, 2, task_id);
             step(statement);
             finalize(statement);
-            let task_id = parsed_id;
             close(database);
             echo("marked task {task_id} done");
             return 0;
