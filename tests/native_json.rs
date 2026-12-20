@@ -272,3 +272,26 @@ function main() -> i32 {
 "#;
     assert_eq!(run_json_program(source), 0);
 }
+
+#[test]
+fn a_standard_function_brings_the_types_in_its_signature() {
+    let source = r#"
+grab { i64 as parse_i64 } from "std::json";
+
+function number(text: string) -> i64 {
+    return match (parse_i64(text)) {
+        Pass(value) => value
+        Fail(error) => -1i64
+    };
+}
+
+function main() -> i32 {
+    if (number("42") == 42i64 && number("x") == -1i64) {
+        return 0;
+    }
+
+    return 1;
+}
+"#;
+    assert_eq!(run_json_program(source), 0);
+}

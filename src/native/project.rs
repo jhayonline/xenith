@@ -252,6 +252,7 @@ fn load_module(
     let mut constants: Vec<syntax::Constant> = Vec::new();
     let mut imported_names = HashSet::new();
     let mut imported_namespaces = HashSet::new();
+    let mut standard_types = Vec::new();
     for import in &parsed.imports {
         let imported_path = if import.path.starts_with("std::") {
             PathBuf::from(&import.path)
@@ -460,6 +461,28 @@ fn load_module(
                     constants.push(constant.clone());
                 }
             }
+        } else {
+            let wanted: HashSet<&str> =
+                import.names.iter().map(|name| name.original.as_str()).collect();
+            standard_types.push(signature_types(&dependency, &wanted));
+        }
+    }
+    // A standard function brings the types it takes and returns, so they don't have
+    // to be imported to call it. Types that this file imports or declares come first.
+    for (more_structs, more_enums) in standard_types {
+        for structure in more_structs {
+            let taken = structs.iter().chain(&parsed.structs).any(|item| item.name == structure.name)
+                || enums.iter().chain(&parsed.enums).any(|item| item.name == structure.name);
+            if !taken {
+                structs.push(structure);
+            }
+        }
+        for enumeration in more_enums {
+            let taken = structs.iter().chain(&parsed.structs).any(|item| item.name == enumeration.name)
+                || enums.iter().chain(&parsed.enums).any(|item| item.name == enumeration.name);
+            if !taken {
+                enums.push(enumeration);
+            }
         }
     }
     if root {
@@ -489,6 +512,55 @@ fn load_module(
     };
     cache.insert(path, program.clone());
     Ok(program)
+}
+
+/// The types that the wanted functions and structs of a module mention, and the types
+/// those mention in turn.
+fn signature_types(module: &Program, wanted: &HashSet<&str>) -> (Vec<Struct>, Vec<Enum>) {
+    let mut names = HashSet::new();
+    for function in module.functions.iter().filter(|item| wanted.contains(item.name.as_str())) {
+        function.params.iter().for_each(|parameter| type_names(&parameter.ty, &mut names));
+        type_names(&function.result, &mut names);
+    }
+    for structure in module.structs.iter().filter(|item| wanted.contains(item.name.as_str())) {
+        structure.fields.iter().for_each(|field| type_names(&field.ty, &mut names));
+    }
+    loop {
+        let before = names.len();
+        for structure in module.structs.iter().filter(|item| names.contains(&item.name)).collect::<Vec<_>>() {
+            structure.fields.iter().for_each(|field| type_names(&field.ty, &mut names));
+        }
+        for enumeration in module.enums.iter().filter(|item| names.contains(&item.name)).collect::<Vec<_>>() {
+            enumeration.variants.iter().flat_map(|variant| &variant.payload)
+                .for_each(|payload| type_names(payload, &mut names));
+        }
+        if names.len() == before {
+            break;
+        }
+    }
+    (
+        module.structs.iter().filter(|item| names.contains(&item.name)).cloned().collect(),
+        module.enums.iter().filter(|item| names.contains(&item.name)).cloned().collect(),
+    )
+}
+
+/// Collect the names in a type. `Outcome<i64, JsonError>` is written
+/// `Outcome__i64__JsonError` and gives each part.
+fn type_names(ty: &Type, names: &mut HashSet<String>) {
+    match ty {
+        Type::Named(name) => names.extend(name.split("__").map(str::to_owned)),
+        Type::List(element) => type_names(element, names),
+        Type::Map(key, value) => {
+            type_names(key, names);
+            type_names(value, names);
+        }
+        Type::Tuple(elements) => elements.iter().for_each(|element| type_names(element, names)),
+        Type::Function(parameters, result) => {
+            parameters.iter().for_each(|parameter| type_names(parameter, names));
+            type_names(result, names);
+        }
+        _ => {}
+    }
 }
 
 fn qualified_name(namespace: &str, name: &str) -> String {
