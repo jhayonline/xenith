@@ -60,7 +60,8 @@ fn emit_object_on_this_thread(program: &TypedProgram, output: &Path) -> Result<(
             flags.set("enable_verifier", verify)
         })
         .map_err(|e| NativeError::not_implemented(e.to_string()))?;
-    let isa = cranelift_native::builder()        .map_err(|e| NativeError::not_implemented(e.to_string()))?
+    let isa = cranelift_native::builder()
+        .map_err(|e| NativeError::not_implemented(e.to_string()))?
         .finish(settings::Flags::new(flags))
         .map_err(|e| NativeError::not_implemented(e.to_string()))?;
     let mut module = ObjectModule::new(
@@ -790,7 +791,8 @@ fn emit(
                     vals.insert(name.clone(), v);
                 }
                 Stmt::Assign { name, value } => {
-                    let v = lower(&mut b, value, &vals, ids, m, l);                    emit_retain_borrowed(&mut b, value, &v.0, &v.1, m);
+                    let v = lower(&mut b, value, &vals, ids, m, l);
+                    emit_retain_borrowed(&mut b, value, &v.0, &v.1, m);
                     if let Some((old, old_ty)) = vals.get(name) {
                         emit_release_one_with_layouts(&mut b, old, old_ty, m, l);
                     }
@@ -1028,7 +1030,8 @@ fn lower_append(
 }
 
 /// The address of a global variable in the runtime.
-fn runtime_data(b: &mut FunctionBuilder, m: &mut ObjectModule, name: &str) -> Value {    let data = m
+fn runtime_data(b: &mut FunctionBuilder, m: &mut ObjectModule, name: &str) -> Value {
+    let data = m
         .declare_data(name, Linkage::Import, true, false)
         .expect("runtime data declaration");
     let data = m.declare_data_in_func(data, b.func);
@@ -1971,7 +1974,8 @@ fn lower_branch(
                 values.insert(name.clone(), lowered);
             }
             Stmt::Assign { name, value } => {
-                let lowered = lower(b, value, values, ids, m, layouts);                emit_retain_borrowed_with_layouts(b, value, &lowered.0, &lowered.1, m, layouts);
+                let lowered = lower(b, value, values, ids, m, layouts);
+                emit_retain_borrowed_with_layouts(b, value, &lowered.0, &lowered.1, m, layouts);
                 if let Some((old, old_ty)) = values.get(name) {
                     emit_release_one_with_layouts(b, old, old_ty, m, layouts);
                 }
@@ -2176,7 +2180,8 @@ fn lower_for_range(
 }
 
 fn lower_for_in(
-    b: &mut FunctionBuilder,    names: &[String],
+    b: &mut FunctionBuilder,
+    names: &[String],
     iterable: &Expr,
     body: &[Stmt],
     values: &mut Values,
@@ -2211,7 +2216,8 @@ fn lower_for_in(
         }
     }
     let (iter_values, iterable_type) = lower(b, iterable, values, ids, m, layouts);
-    emit_retain_borrowed_with_layouts(b, iterable, &iter_values, &iterable_type, m, layouts);    // Each loop's hidden iterator and index are named by nesting depth, so an
+    emit_retain_borrowed_with_layouts(b, iterable, &iter_values, &iterable_type, m, layouts);
+    // Each loop's hidden iterator and index are named by nesting depth, so an
     // inner loop neither overwrites nor removes its enclosing loop's.
     let depth = values.keys().filter(|name| name.starts_with("__xenith_iter")).count();
     let iter_name = format!("__xenith_iter{depth}");
@@ -2260,7 +2266,8 @@ fn lower_for_in(
             Box::new(Expr::Name(index_name.clone())),
             UNCHECKED_ADD,
             Box::new(Expr::Int(1, Type::I32, true)),
-            Span::new(0, 0),        ),
+            Span::new(0, 0),
+        ),
     };
     let mut lowered_body = vec![Stmt::Let {
         name: binding,
@@ -3329,7 +3336,8 @@ fn lower_inner(
                 Type::Bytes => {
                     let pointer = list_element(b, m, v, l, raw[0], index[0], 1);
                     (Type::Bytes, pointer)
-                }                Type::Map(_, value) => {
+                }
+                Type::Map(_, value) => {
                     let pointer = runtime_call(
                         b,
                         m,
@@ -5968,7 +5976,8 @@ fn lower_inner(
                             vec![b.ins().ireduce(types::I32, length)]
                         },
                         Type::I32,
-                    ),                    Type::Map(_, _) => (
+                    ),
+                    Type::Map(_, _) => (
                         runtime_call(
                             b,
                             m,
@@ -5985,7 +5994,8 @@ fn lower_inner(
             if name == "append" && !ids.contains_key(name) {
                 return lower_append(b, x, false, v, ids, m, l);
             }
-            if name == "map" && !ids.contains_key(name) {                let (list, list_type) = lower(b, &arguments[0], v, ids, m, l);
+            if name == "map" && !ids.contains_key(name) {
+                let (list, list_type) = lower(b, &arguments[0], v, ids, m, l);
                 let (callback, Type::Function(parameters, result)) =
                     lower(b, &arguments[1], v, ids, m, l)
                 else {
@@ -6860,7 +6870,8 @@ fn lower_inner(
                     '/' if ty == Type::Float => b.ins().fdiv(x, y),
                     UNCHECKED_ADD => b.ins().iadd(x, y),
                     '+' => {
-                        let values = b.ins().sadd_overflow(x, y);                        checked_integer_operation(b, m, v, l, values)
+                        let values = b.ins().sadd_overflow(x, y);
+                        checked_integer_operation(b, m, v, l, values)
                     }
                     '-' => {
                         let values = b.ins().ssub_overflow(x, y);
@@ -6951,7 +6962,8 @@ const NEVER_RAISE: &[&str] = &[
     "xenith_release",
     "xenith_string_equal",
     "xenith_map_len",
-    "xenith_echo",    "xenith_error_abort_if_pending",
+    "xenith_echo",
+    "xenith_error_abort_if_pending",
     "xenith_error_catch",
     "xenith_error_clear",
     "xenith_error_forget",
@@ -7150,7 +7162,8 @@ fn lower_index_assignment(
             list_element(b, m, values, layouts, raw[0], index[0], 1),
         ),
         Type::Map(_, value_type) => (
-            *value_type,            runtime_call(
+            *value_type,
+            runtime_call(
                 b,
                 m,
                 "xenith_map_at",
@@ -7321,7 +7334,8 @@ fn list_element(
 }
 
 /// Runs `raise` out of line when `failed` is true, and leaves with its error.
-fn raise_if(    b: &mut FunctionBuilder,
+fn raise_if(
+    b: &mut FunctionBuilder,
     m: &mut ObjectModule,
     values: &Values,
     layouts: &HashMap<String, StructLayout>,
@@ -7385,8 +7399,7 @@ fn checked_integer_division(
 }
 
 pub fn link_host(object: &Path, executable: &Path) -> Result<(), NativeError> {
-    let runtime =
-        super::runtime::write_source(object.parent().unwrap()).map_err(NativeError::io)?;
+    let runtime = super::runtime::compiled(object.parent().unwrap())?;
     let out = Command::new("cc")
         .arg(object)
         .arg(runtime)
@@ -7394,13 +7407,7 @@ pub fn link_host(object: &Path, executable: &Path) -> Result<(), NativeError> {
         .arg("-o")
         .arg(executable)
         .output()
-        .map_err(|error| {
-            if error.kind() == std::io::ErrorKind::NotFound {
-                NativeError::toolchain(missing_c_compiler())
-            } else {
-                NativeError::toolchain(format!("could not run the C compiler `cc`: {error}"))
-            }
-        })?;
+        .map_err(compiler_error)?;
     if out.status.success() {
         Ok(())
     } else {
@@ -7408,6 +7415,14 @@ pub fn link_host(object: &Path, executable: &Path) -> Result<(), NativeError> {
             "the C compiler could not link the program\n{}",
             String::from_utf8_lossy(&out.stderr).trim_end()
         )))
+    }
+}
+
+pub(super) fn compiler_error(error: std::io::Error) -> NativeError {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        NativeError::toolchain(missing_c_compiler())
+    } else {
+        NativeError::toolchain(format!("could not run the C compiler `cc`: {error}"))
     }
 }
 

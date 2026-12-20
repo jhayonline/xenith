@@ -1,6 +1,10 @@
+use super::NativeError;
 use std::{
     fs,
+    hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
+    process::Command,
+    sync::atomic::{AtomicUsize, Ordering},
 };
 
 /// The native runtime is deliberately C ABI only: generated objects can link
@@ -189,7 +193,8 @@ static int xenith_name_compare(const void *left, const void *right) { return str
 void xenith_fs_list(const unsigned char *path, int64_t path_len, void **out, unsigned char **error, int64_t *error_len) { *out = &xenith_error_list; *error = xenith_empty_text; *error_len = 0; char *name = xenith_fs_path(path, path_len); if (!name) return; DIR *directory = opendir(name); free(name); if (!directory) { xenith_fs_error("unable to list directory", error, error_len); return; } char **names = NULL; int64_t count = 0; struct dirent *entry; while ((entry = readdir(directory))) { if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue; char *copy = malloc(strlen(entry->d_name) + 1); if (!copy) { xenith_allocation_failure(); closedir(directory); return; } strcpy(copy, entry->d_name); char **grown = realloc(names, (size_t)(count + 1) * sizeof(char *)); if (!grown) { free(copy); xenith_allocation_failure(); closedir(directory); return; } names = grown; names[count++] = copy; } closedir(directory); qsort(names, (size_t)count, sizeof(char *), xenith_name_compare); XenithList *list = xenith_list_new(count, 16); if (xenith_error_pending()) { for (int64_t i = 0; i < count; i++) free(names[i]); free(names); return; } for (int64_t i = 0; i < count; i++) { int64_t length = (int64_t)strlen(names[i]); unsigned char *pointer = (unsigned char *)names[i]; memcpy(list->data + i * 16, &pointer, 8); memcpy(list->data + i * 16 + 8, &length, 8); } free(names); *out = list; }
 void xenith_raise_index(void) { xenith_raise("index out of bounds", "XEN004", "Index Out of Bounds"); }
 void *xenith_list_at(void *raw, int64_t index) { XenithList *list = raw; if (xenith_error_pending()) return xenith_error_slot; if (index < 0 || index >= list->length) { const unsigned char message[] = "index out of bounds"; const unsigned char code[] = "XEN004"; const unsigned char name[] = "Index Out of Bounds"; xenith_error_raise(message, sizeof(message) - 1, code, sizeof(code) - 1, name, sizeof(name) - 1); memset(xenith_error_slot, 0, sizeof(xenith_error_slot)); return xenith_error_slot; } return list->data + index * list->width; }
-void *xenith_map_new(int64_t length, int64_t width) { if (length < 0 || width < 0 || length > (INT64_MAX - (int64_t)sizeof(XenithMap)) / (int64_t)sizeof(XenithMapEntry)) { xenith_allocation_failure(); return &xenith_error_map; } XenithMap *map = xenith_rc_alloc(sizeof(XenithMap) + length * (int64_t)sizeof(XenithMapEntry)); if (!map) return &xenith_error_map; map->length = length; map->width = width; map->owner = NULL; XenithRcHeader *header = ((XenithRcHeader *)map) - 1; header->kind = 6; return map; }void xenith_map_set_managed_descriptor(void *raw, int64_t count, const int64_t *offsets, const int64_t *kinds) { XenithMap *map = raw; if (!map || count <= 0 || count > 8) return; XenithManagedDescriptor *descriptor = calloc(1, sizeof(XenithManagedDescriptor)); if (!descriptor) { xenith_allocation_failure(); xenith_release(raw); return; } descriptor->offsets = malloc((size_t)count * sizeof(int64_t)); descriptor->kinds = malloc((size_t)count * sizeof(int64_t)); if (!descriptor->offsets || !descriptor->kinds) { free(descriptor->offsets); free(descriptor->kinds); free(descriptor); xenith_allocation_failure(); xenith_release(raw); return; } memcpy(descriptor->offsets, offsets, (size_t)count * sizeof(int64_t)); memcpy(descriptor->kinds, kinds, (size_t)count * sizeof(int64_t)); descriptor->count = count; map->owner = descriptor; XenithRcHeader *header = ((XenithRcHeader *)map) - 1; header->kind = 5; }
+void *xenith_map_new(int64_t length, int64_t width) { if (length < 0 || width < 0 || length > (INT64_MAX - (int64_t)sizeof(XenithMap)) / (int64_t)sizeof(XenithMapEntry)) { xenith_allocation_failure(); return &xenith_error_map; } XenithMap *map = xenith_rc_alloc(sizeof(XenithMap) + length * (int64_t)sizeof(XenithMapEntry)); if (!map) return &xenith_error_map; map->length = length; map->width = width; map->owner = NULL; XenithRcHeader *header = ((XenithRcHeader *)map) - 1; header->kind = 6; return map; }
+void xenith_map_set_managed_descriptor(void *raw, int64_t count, const int64_t *offsets, const int64_t *kinds) { XenithMap *map = raw; if (!map || count <= 0 || count > 8) return; XenithManagedDescriptor *descriptor = calloc(1, sizeof(XenithManagedDescriptor)); if (!descriptor) { xenith_allocation_failure(); xenith_release(raw); return; } descriptor->offsets = malloc((size_t)count * sizeof(int64_t)); descriptor->kinds = malloc((size_t)count * sizeof(int64_t)); if (!descriptor->offsets || !descriptor->kinds) { free(descriptor->offsets); free(descriptor->kinds); free(descriptor); xenith_allocation_failure(); xenith_release(raw); return; } memcpy(descriptor->offsets, offsets, (size_t)count * sizeof(int64_t)); memcpy(descriptor->kinds, kinds, (size_t)count * sizeof(int64_t)); descriptor->count = count; map->owner = descriptor; XenithRcHeader *header = ((XenithRcHeader *)map) - 1; header->kind = 5; }
 void xenith_map_assign(void *raw, const unsigned char *key, int64_t key_len, const void *value) { XenithMap *map = raw; if (!map || xenith_error_pending()) return; XenithMapEntry *entry = NULL; for (int64_t i = 0; i < map->length; i++) if (map->entries[i].key_len == key_len && !memcmp(map->entries[i].key, key, (size_t)key_len)) { entry = &map->entries[i]; break; } if (!entry) { const unsigned char message[] = "map key not found"; const unsigned char code[] = "XEN004"; const unsigned char name[] = "Index Out of Bounds"; xenith_error_raise(message, sizeof(message) - 1, code, sizeof(code) - 1, name, sizeof(name) - 1); return; } XenithManagedDescriptor *descriptor = map->owner; if (descriptor) for (int64_t lane = 0; lane < descriptor->count; lane++) { unsigned char *source = (unsigned char *)value + descriptor->offsets[lane]; void *pointer = NULL; memcpy(&pointer, source, 8); if (pointer && descriptor->kinds[lane] == 2) xenith_retain(pointer); } if (descriptor) for (int64_t lane = 0; lane < descriptor->count; lane++) { unsigned char *old = entry->value + descriptor->offsets[lane]; void *pointer = NULL; memcpy(&pointer, old, 8); if (pointer && descriptor->kinds[lane] == 2) xenith_release(pointer); } memcpy(entry->value, value, (size_t)map->width); }
 void xenith_map_put(void *raw, int64_t slot, const unsigned char *key, int64_t key_len, const void *value) { XenithMap *map = raw; if (xenith_error_pending() || slot < 0 || slot >= map->length) return; XenithMapEntry *entry = &map->entries[slot]; entry->key = malloc((size_t)key_len + 1); if (!entry->key) { xenith_allocation_failure(); return; } memcpy((unsigned char *)entry->key, key, (size_t)key_len); ((unsigned char *)entry->key)[key_len] = 0; entry->key_len = key_len; entry->value = malloc((size_t)map->width); if (!entry->value) { xenith_allocation_failure(); return; } memcpy(entry->value, value, (size_t)map->width); }
 typedef struct { const unsigned char *p; int64_t n; } XenithSpan;
@@ -734,7 +739,8 @@ void *xenith_list_push(void *raw, int64_t width, const void *value) {
     return list;
 }
 static int64_t xenith_map_call_i64(int64_t callback, int64_t environment, int64_t count, const int64_t *lane) { switch (count) { case 0: return ((int64_t (*)(int64_t))(intptr_t)callback)(environment); case 1: return ((int64_t (*)(int64_t, int64_t))(intptr_t)callback)(environment, lane[0]); case 2: return ((int64_t (*)(int64_t, int64_t, int64_t))(intptr_t)callback)(environment, lane[0], lane[1]); case 3: return ((int64_t (*)(int64_t, int64_t, int64_t, int64_t))(intptr_t)callback)(environment, lane[0], lane[1], lane[2]); case 4: return ((int64_t (*)(int64_t, int64_t, int64_t, int64_t, int64_t))(intptr_t)callback)(environment, lane[0], lane[1], lane[2], lane[3]); case 5: return ((int64_t (*)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t))(intptr_t)callback)(environment, lane[0], lane[1], lane[2], lane[3], lane[4]); case 6: return ((int64_t (*)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t))(intptr_t)callback)(environment, lane[0], lane[1], lane[2], lane[3], lane[4], lane[5]); case 7: return ((int64_t (*)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t))(intptr_t)callback)(environment, lane[0], lane[1], lane[2], lane[3], lane[4], lane[5], lane[6]); default: return ((int64_t (*)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t))(intptr_t)callback)(environment, lane[0], lane[1], lane[2], lane[3], lane[4], lane[5], lane[6], lane[7]); } }
-static int32_t xenith_map_call_i32(int64_t callback, int64_t environment, int64_t count, const int64_t *lane) { switch (count) { case 0: return ((int32_t (*)(int64_t))(intptr_t)callback)(environment); case 1: return ((int32_t (*)(int64_t, int64_t))(intptr_t)callback)(environment, lane[0]); case 2: return ((int32_t (*)(int64_t, int64_t, int64_t))(intptr_t)callback)(environment, lane[0], lane[1]); case 3: return ((int32_t (*)(int64_t, int64_t, int64_t, int64_t))(intptr_t)callback)(environment, lane[0], lane[1], lane[2]); case 4: return ((int32_t (*)(int64_t, int64_t, int64_t, int64_t, int64_t))(intptr_t)callback)(environment, lane[0], lane[1], lane[2], lane[3]); case 5: return ((int32_t (*)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t))(intptr_t)callback)(environment, lane[0], lane[1], lane[2], lane[3], lane[4]); case 6: return ((int32_t (*)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t))(intptr_t)callback)(environment, lane[0], lane[1], lane[2], lane[3], lane[4], lane[5]); case 7: return ((int32_t (*)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t))(intptr_t)callback)(environment, lane[0], lane[1], lane[2], lane[3], lane[4], lane[5], lane[6]); default: return ((int32_t (*)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t))(intptr_t)callback)(environment, lane[0], lane[1], lane[2], lane[3], lane[4], lane[5], lane[6], lane[7]); } }static void xenith_map_load_lanes(unsigned char *value, int64_t count, const int64_t *offsets, const int64_t *widths, int64_t *lane) { for (int64_t i = 0; i < count; i++) { if (widths[i] == 1) { uint8_t byte = 0; memcpy(&byte, value + offsets[i], 1); lane[i] = byte; } else if (widths[i] == 4) { int32_t word = 0; memcpy(&word, value + offsets[i], 4); lane[i] = word; } else if (widths[i] == 8) memcpy(&lane[i], value + offsets[i], 8); else lane[i] = 0; } }
+static int32_t xenith_map_call_i32(int64_t callback, int64_t environment, int64_t count, const int64_t *lane) { switch (count) { case 0: return ((int32_t (*)(int64_t))(intptr_t)callback)(environment); case 1: return ((int32_t (*)(int64_t, int64_t))(intptr_t)callback)(environment, lane[0]); case 2: return ((int32_t (*)(int64_t, int64_t, int64_t))(intptr_t)callback)(environment, lane[0], lane[1]); case 3: return ((int32_t (*)(int64_t, int64_t, int64_t, int64_t))(intptr_t)callback)(environment, lane[0], lane[1], lane[2]); case 4: return ((int32_t (*)(int64_t, int64_t, int64_t, int64_t, int64_t))(intptr_t)callback)(environment, lane[0], lane[1], lane[2], lane[3]); case 5: return ((int32_t (*)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t))(intptr_t)callback)(environment, lane[0], lane[1], lane[2], lane[3], lane[4]); case 6: return ((int32_t (*)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t))(intptr_t)callback)(environment, lane[0], lane[1], lane[2], lane[3], lane[4], lane[5]); case 7: return ((int32_t (*)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t))(intptr_t)callback)(environment, lane[0], lane[1], lane[2], lane[3], lane[4], lane[5], lane[6]); default: return ((int32_t (*)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t))(intptr_t)callback)(environment, lane[0], lane[1], lane[2], lane[3], lane[4], lane[5], lane[6], lane[7]); } }
+static void xenith_map_load_lanes(unsigned char *value, int64_t count, const int64_t *offsets, const int64_t *widths, int64_t *lane) { for (int64_t i = 0; i < count; i++) { if (widths[i] == 1) { uint8_t byte = 0; memcpy(&byte, value + offsets[i], 1); lane[i] = byte; } else if (widths[i] == 4) { int32_t word = 0; memcpy(&word, value + offsets[i], 4); lane[i] = word; } else if (widths[i] == 8) memcpy(&lane[i], value + offsets[i], 8); else lane[i] = 0; } }
 #if defined(__aarch64__)
 static void xenith_map_call_string(unsigned char *out, size_t out_size, int64_t callback, int64_t environment, int64_t count, const int64_t *lane) { XenithIndirectResult value; if (out_size > sizeof(value)) out_size = sizeof(value); switch (count) { case 0: value = ((XenithIndirectResult (*)(int64_t))(intptr_t)callback)(environment); break; case 1: value = ((XenithIndirectResult (*)(int64_t, int64_t))(intptr_t)callback)(environment, lane[0]); break; case 2: value = ((XenithIndirectResult (*)(int64_t, int64_t, int64_t))(intptr_t)callback)(environment, lane[0], lane[1]); break; case 3: value = ((XenithIndirectResult (*)(int64_t, int64_t, int64_t, int64_t))(intptr_t)callback)(environment, lane[0], lane[1], lane[2]); break; case 4: value = ((XenithIndirectResult (*)(int64_t, int64_t, int64_t, int64_t, int64_t))(intptr_t)callback)(environment, lane[0], lane[1], lane[2], lane[3]); break; case 5: value = ((XenithIndirectResult (*)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t))(intptr_t)callback)(environment, lane[0], lane[1], lane[2], lane[3], lane[4]); break; case 6: value = ((XenithIndirectResult (*)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t))(intptr_t)callback)(environment, lane[0], lane[1], lane[2], lane[3], lane[4], lane[5]); break; case 7: value = ((XenithIndirectResult (*)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t))(intptr_t)callback)(environment, lane[0], lane[1], lane[2], lane[3], lane[4], lane[5], lane[6]); break; default: value = ((XenithIndirectResult (*)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t))(intptr_t)callback)(environment, lane[0], lane[1], lane[2], lane[3], lane[4], lane[5], lane[6], lane[7]); break; } memcpy(out, &value, out_size); }
 #else
@@ -782,6 +788,72 @@ pub fn write_source(directory: &Path) -> std::io::Result<PathBuf> {
 /// Flags the host C compiler needs to build the runtime and link a program
 /// against it. Every caller that compiles the runtime goes through this, so the
 /// platform differences live in one place.
+/// The runtime, compiled with optimisations. That takes about a second, so the result
+/// is kept in the user's cache folder and shared by every project. `directory` is
+/// used instead if there is no such folder.
+pub fn compiled(directory: &Path) -> Result<PathBuf, NativeError> {
+    let mut hasher = DefaultHasher::new();
+    SOURCE.hash(&mut hasher);
+    COMPILE_ARGS.hash(&mut hasher);
+    for variable in ["SDKROOT", "MACOSX_DEPLOYMENT_TARGET"] {
+        std::env::var_os(variable).hash(&mut hasher);
+    }
+    let name = format!("runtime-{}-{:016x}", std::env::consts::ARCH, hasher.finish());
+    let cache = cache_directory().filter(|cache| fs::create_dir_all(cache).is_ok());
+    let cache = cache.as_deref().unwrap_or(directory);
+    let object = cache.join(format!("{name}.o"));
+    if object.is_file() {
+        return Ok(object);
+    }
+
+    // Builds may run at the same time, so each prepares its own file and moves it
+    // into place when it's complete.
+    static ATTEMPT: AtomicUsize = AtomicUsize::new(0);
+    let attempt = ATTEMPT.fetch_add(1, Ordering::Relaxed);
+    let own = cache.join(format!("{name}-{}-{attempt}", std::process::id()));
+    fs::create_dir_all(&own).map_err(NativeError::io)?;
+    let compile = || {
+        let source = write_source(&own).map_err(NativeError::io)?;
+        let unfinished = own.join("runtime.o");
+        let output = Command::new("cc")
+            .args(COMPILE_ARGS)
+            .arg("-c")
+            .arg(source)
+            .arg("-o")
+            .arg(&unfinished)
+            .output()
+            .map_err(super::codegen::compiler_error)?;
+        if !output.status.success() {
+            return Err(NativeError::toolchain(format!(
+                "the C compiler could not compile the runtime\n{}",
+                String::from_utf8_lossy(&output.stderr).trim_end()
+            )));
+        }
+        fs::rename(unfinished, &object).map_err(NativeError::io)
+    };
+    let compiled = compile();
+    let _ = fs::remove_dir_all(&own);
+    compiled.map(|()| object)
+}
+
+const COMPILE_ARGS: &[&str] = &["-O2", "-w"];
+
+fn cache_directory() -> Option<PathBuf> {
+    let folder = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());
+    if let Some(cache) = folder("XENITH_CACHE_DIR") {
+        return Some(cache.into());
+    }
+    if let Some(cache) = folder("XDG_CACHE_HOME") {
+        return Some(PathBuf::from(cache).join("xenith"));
+    }
+    let caches = if cfg!(target_os = "macos") {
+        "Library/Caches"
+    } else {
+        ".cache"
+    };
+    Some(PathBuf::from(folder("HOME")?).join(caches).join("xenith"))
+}
+
 pub fn host_link_args() -> Vec<String> {
     let mut args = vec!["-pthread".to_string()];
     // SQLite is weakly referenced by the runtime, so prevent Linux linkers
