@@ -1020,11 +1020,24 @@ fn lower_append(
     if !replaces {
         release_owned_temporary(b, &arguments[0], &list, &Type::List(element.clone()), m);
     }
-    if !matches!(
-        value_type,
-        Type::List(_) | Type::Map(_, _) | Type::Bytes | Type::Function(_, _)
-    ) {
-        release_owned_temporary(b, &arguments[1], &value, &value_type, m);
+    match value_type {
+        Type::List(_) | Type::Map(_, _) | Type::Bytes => {
+            let temporary = unlocated(&arguments[1]);
+            let borrowed = matches!(temporary, Expr::Name(_) | Expr::Field { .. })
+                || matches!(temporary, Expr::Index { .. }) && !projection_is_owned(temporary);
+            if !borrowed {
+                let _ = runtime_call(
+                    b,
+                    m,
+                    "xenith_list_release_appended",
+                    vec![AbiParam::new(types::I64); 2],
+                    vec![],
+                    &[result[0], value[0]],
+                );
+            }
+        }
+        Type::Function(_, _) => {}
+        _ => release_owned_temporary(b, &arguments[1], &value, &value_type, m),
     }
     (result, Type::List(element))
 }

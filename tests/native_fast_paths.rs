@@ -116,3 +116,45 @@ function main() -> i32 {
         "10, 20, index out of bounds, index out of bounds\nindex out of bounds\n15 66\n"
     );
 }
+
+#[test]
+fn appended_temporaries_are_shared_correctly() {
+    let source = r#"
+function pair(i: i32) -> list<i32> { return [i, i + 1] }
+function main() -> i32 {
+    let mut rows: list<list<i32>> = []
+    let mut blobs: list<bytes> = []
+    for (i in range(0, 200)) {
+        rows = append(rows, [i])
+        rows = append(rows, pair(i))
+        rows = append(rows, rows[0])
+        blobs = append(blobs, bytes("b{i}"))
+    }
+    let copy = append(rows, [7, 8, 9])
+    let other: list<i32> = [5, 5, 5]
+    let mut total = 0
+    for (row in copy) { for (cell in row) { total = total + cell } }
+    echo("{len(rows)} {len(copy)} {total} {len(blobs[199])} {other[0]}")
+    return 0
+}
+"#;
+    assert_eq!(output(source), "600 601 59924 4 5\n");
+}
+
+#[test]
+fn a_list_can_grow_while_it_is_looped_over() {
+    let source = r#"
+function main() -> i32 {
+    let mut items: list<i32> = []
+    for (i in range(0, 3)) { items = append(items, i) }
+    let mut seen = 0
+    for (item in items) {
+        seen = seen + 1
+        for (extra in range(0, 50)) { items = append(items, item) }
+    }
+    echo("{seen} {len(items)} {items[152]}")
+    return 0
+}
+"#;
+    assert_eq!(output(source), "3 153 2\n");
+}
