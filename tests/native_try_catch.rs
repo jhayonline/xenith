@@ -330,7 +330,6 @@ fn native_runtime_releases_closure_captures_with_the_environment() {
             xenith_release(closure);
             if (xenith_rc_live() != 1) return 2;
             xenith_release(captured);
-            xenith_release(captured);
             return xenith_rc_live() == 0 ? 0 : 3;
         }
         "#,
