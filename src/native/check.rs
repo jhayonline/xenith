@@ -1078,6 +1078,10 @@ fn substitute_statements(statements: &mut [Stmt], substitutions: &HashMap<String
                 substitute_expr(index, substitutions);
                 substitute_expr(value, substitutions);
             }
+            Stmt::FieldAssign { target, value } => {
+                substitute_expr(target, substitutions);
+                substitute_expr(value, substitutions);
+            }
             Stmt::Return(e) | Stmt::Expr(e) => substitute_expr(e, substitutions),
             Stmt::Panic { value, .. } => substitute_expr(value, substitutions),
             Stmt::TryCatch {
@@ -1181,6 +1185,10 @@ fn specialize_statements(
             Stmt::IndexAssign { base, index, value } => Stmt::IndexAssign {
                 base: specialize_expr(base, env, generic, signatures, cache, generated, errors),
                 index: specialize_expr(index, env, generic, signatures, cache, generated, errors),
+                value: specialize_expr(value, env, generic, signatures, cache, generated, errors),
+            },
+            Stmt::FieldAssign { target, value } => Stmt::FieldAssign {
+                target: specialize_expr(target, env, generic, signatures, cache, generated, errors),
                 value: specialize_expr(value, env, generic, signatures, cache, generated, errors),
             },
             Stmt::Return(value) => Stmt::Return(specialize_expr(
@@ -2539,6 +2547,9 @@ fn check_function(
                     });
                 }
             }
+            Stmt::FieldAssign { target, value } => {
+                check_field_assignment(target, value, &names, signatures, layouts, errors)
+            }
             Stmt::IndexAssign { base, index, value } => {
                 let base_type = expr(base, &names, signatures, layouts, errors);
                 if let Some(name) = root_name(base) {
@@ -2837,6 +2848,9 @@ fn check_block(
                     span: None,
                 }),
             },
+            Stmt::FieldAssign { target, value } => {
+                check_field_assignment(target, value, &names, signatures, layouts, errors)
+            }
             Stmt::IndexAssign { base, index, value } => {
                 let base_type = expr(base, &names, signatures, layouts, errors);
                 if let Some(name) = root_name(base) {
@@ -4642,6 +4656,10 @@ pub(crate) fn visit_statement_roots_mut(statements: &mut [Stmt], visit: &mut dyn
                 visit(index);
                 visit(value);
             }
+            Stmt::FieldAssign { target, value } => {
+                visit(target);
+                visit(value);
+            }
             Stmt::TryCatch {
                 body, catch_body, ..
             } => {
@@ -5127,6 +5145,53 @@ fn typed_literal(
             Some(Type::Map(key.clone(), value.clone()))
         }
         _ => expect_type(value, annotation.as_ref(), names, signatures, layouts, errors),
+    }
+}
+
+fn check_field_assignment(
+    target: &Expr,
+    value: &Expr,
+    names: &HashMap<String, (Type, bool)>,
+    signatures: &HashMap<String, FunctionSignature>,
+    layouts: &HashMap<String, StructLayout>,
+    errors: &mut Vec<Diagnostic>,
+) {
+    let expected = expr(target, names, signatures, layouts, errors);
+    let span = expression_span(target).or_else(|| expression_span(value));
+    let root = place_root(target).expect("the parser only accepts places");
+    if names.get(root).is_some_and(|(_, mutable)| !mutable) {
+        errors.push(Diagnostic {
+            message: format!("immutable binding `{root}`"),
+            span,
+        });
+    }
+    let mut place = unlocated(target);
+    while let Expr::Field { base, .. } = place {
+        place = unlocated(base);
+    }
+    if let Expr::Index { base, .. } = place {
+        let base_type = expr(base, names, signatures, layouts, &mut Vec::new());
+        if matches!(base_type, Some(Type::Tuple(_))) {
+            errors.push(Diagnostic {
+                message: "tuple elements cannot be changed".into(),
+                span,
+            });
+        }
+    }
+    let Some(expected) = expected else { return };
+    let actual = expect_type(value, Some(&expected), names, signatures, layouts, errors);
+    if actual.as_ref() != Some(&expected) {
+        let Expr::Field { name, .. } = unlocated(target) else {
+            unreachable!("the target is a field")
+        };
+        errors.push(Diagnostic {
+            message: format!(
+                "type mismatch for `{name}`: expected `{}`, found `{}`",
+                super::analyzer::display_type(&expected),
+                display_optional_type(actual.as_ref()),
+            ),
+            span: expression_span(value),
+        });
     }
 }
 

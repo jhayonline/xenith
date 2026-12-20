@@ -134,6 +134,11 @@ pub enum Stmt {
         index: Expr,
         value: Expr,
     },
+    /// `target` is an `Expr::Field`.
+    FieldAssign {
+        target: Expr,
+        value: Expr,
+    },
     Return(Expr),
     Panic {
         value: Expr,
@@ -207,6 +212,28 @@ pub fn unlocated(expression: &Expr) -> &Expr {
     match expression {
         Expr::Located(inner, _) => unlocated(inner),
         expression => expression,
+    }
+}
+
+/// The variable that holds a place such as `player.position.x` or `items[0].count`.
+pub fn place_root(place: &Expr) -> Option<&str> {
+    match unlocated(place) {
+        Expr::Name(name) => Some(name),
+        Expr::Field { base, .. } | Expr::Index { base, .. } => place_root(base),
+        _ => None,
+    }
+}
+
+/// Whether evaluating an expression again is sure to give the same result and to do
+/// nothing else.
+fn same_every_time(expression: &Expr) -> bool {
+    match unlocated(expression) {
+        Expr::Int(..) | Expr::Float(_) | Expr::Bool(_) | Expr::String(_) | Expr::Name(_) => true,
+        Expr::Field { base, .. } => same_every_time(base),
+        Expr::Index { base, index, .. } => same_every_time(base) && same_every_time(index),
+        Expr::Neg(value) => same_every_time(value),
+        Expr::Binary(left, _, right, _) => same_every_time(left) && same_every_time(right),
+        _ => false,
     }
 }
 
@@ -379,7 +406,10 @@ fn lex(source: &str) -> Vec<Token> {
                 span: Span::new(out[index].span.start, out[index + 1].span.end),
             });
             index += 2;
-        } else if matches!(out[index].text.as_str(), "<" | ">" | "!" | "=")
+        } else if matches!(
+            out[index].text.as_str(),
+            "<" | ">" | "!" | "=" | "+" | "-" | "*" | "/"
+        )
             && out[index].span.end
                 == out
                     .get(index + 1)
@@ -1096,11 +1126,28 @@ impl Parser {
                     });
                 }
                 let target = self.expr()?;
-                if self.peek() != Some("=") {
-                    return Ok(Stmt::Expr(target));
-                }
+                let operator = match self.peek() {
+                    Some("=") => None,
+                    Some(operator @ ("+=" | "-=" | "*=" | "/=")) => operator.chars().next(),
+                    _ => return Ok(Stmt::Expr(target)),
+                };
+                let span = self.location();
                 self.take();
-                let value = self.expr()?;
+                let mut value = self.expr()?;
+                if let Some(operator) = operator {
+                    if !same_every_time(&target) {
+                        return Err(vec![Diagnostic::at(
+                            "compound assignment would evaluate its target twice",
+                            span,
+                        )]);
+                    }
+                    value = Expr::Binary(
+                        Box::new(target.clone()),
+                        operator,
+                        Box::new(value),
+                        span,
+                    );
+                }
                 match unlocated(&target) {
                     Expr::Name(name) => Ok(Stmt::Assign {
                         name: name.clone(),
@@ -1111,6 +1158,9 @@ impl Parser {
                         index: *index.clone(),
                         value,
                     }),
+                    Expr::Field { .. } if place_root(&target).is_some() => {
+                        Ok(Stmt::FieldAssign { target, value })
+                    }
                     _ => Err(vec![Diagnostic::at(
                         "invalid assignment target",
                         self.previous_location(),
@@ -1905,6 +1955,10 @@ fn genericize_statements(statements: &mut [Stmt], names: &std::collections::Hash
             Stmt::IndexAssign { base, index, value } => {
                 genericize_expr(base, names);
                 genericize_expr(index, names);
+                genericize_expr(value, names);
+            }
+            Stmt::FieldAssign { target, value } => {
+                genericize_expr(target, names);
                 genericize_expr(value, names);
             }
             Stmt::Return(value) | Stmt::Expr(value) => genericize_expr(value, names),

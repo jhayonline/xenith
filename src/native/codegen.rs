@@ -175,6 +175,10 @@ fn collect_closures(
                 collect_closure_expr(index, out, captures, &scope);
                 collect_closure_expr(value, out, captures, &scope);
             }
+            Stmt::FieldAssign { target, value } => {
+                collect_closure_expr(target, out, captures, &scope);
+                collect_closure_expr(value, out, captures, &scope);
+            }
             Stmt::If {
                 condition,
                 then_body,
@@ -800,6 +804,13 @@ fn emit(
                 }
                 Stmt::IndexAssign { base, index, value } => {
                     lower_index_assignment(&mut b, base, index, value, &vals, ids, m, l)
+                }
+                Stmt::FieldAssign { target, value } => {
+                    if let Some((name, lanes)) =
+                        lower_field_assignment(&mut b, target, value, &vals, ids, m, l)
+                    {
+                        vals.get_mut(&name).expect("checked name").0 = lanes;
+                    }
                 }
                 Stmt::Expr(value) => {
                     let lowered = lower(&mut b, value, &vals, ids, m, l);
@@ -1437,6 +1448,16 @@ fn assigned_names_in_scope(
             {
                 names.push(name.clone())
             }
+            Stmt::FieldAssign { target, .. } => {
+                if let (Expr::Name(name), _) = field_path(target) {
+                    if values.contains_key(name)
+                        && !shadowed.contains(name)
+                        && !names.contains(name)
+                    {
+                        names.push(name.clone())
+                    }
+                }
+            }
             Stmt::If {
                 then_body,
                 else_body,
@@ -1999,6 +2020,16 @@ fn lower_branch(
             }
             Stmt::IndexAssign { base, index, value } => {
                 lower_index_assignment(b, base, index, value, values, ids, m, layouts)
+            }
+            Stmt::FieldAssign { target, value } => {
+                if let Some((name, lanes)) =
+                    lower_field_assignment(b, target, value, values, ids, m, layouts)
+                {
+                    if !shadowed.contains(&name) {
+                        record_assignment(loops, &name, &lanes);
+                    }
+                    values.get_mut(&name).expect("checked name").0 = lanes;
+                }
             }
             Stmt::Expr(value) => {
                 let lowered = lower(b, value, values, ids, m, layouts);
@@ -7323,6 +7354,113 @@ fn holds_untracked(ty: &Type, layouts: &HashMap<String, StructLayout>) -> bool {
         }
         _ => false,
     }
+}
+
+/// Splits a place into what comes before its last fields, and those fields:
+/// `items[0].position.x` gives `items[0]` and `[position, x]`.
+fn field_path(place: &Expr) -> (&Expr, Vec<&str>) {
+    let mut fields = Vec::new();
+    let mut base = unlocated(place);
+    while let Expr::Field { base: inner, name } = base {
+        fields.push(name.as_str());
+        base = unlocated(inner);
+    }
+    fields.reverse();
+    (base, fields)
+}
+
+/// The lanes of a value that a nested field takes up, and the field's type.
+fn field_lanes(
+    ty: &Type,
+    fields: &[&str],
+    layouts: &HashMap<String, StructLayout>,
+) -> (std::ops::Range<usize>, Type) {
+    let mut ty = ty.clone();
+    let mut start = 0;
+    for name in fields {
+        let Type::Named(structure) = &ty else {
+            unreachable!("checked field")
+        };
+        let fields = &layouts[structure].fields;
+        let position = fields
+            .iter()
+            .position(|(field, _)| field == name)
+            .expect("checked field");
+        start += fields[..position]
+            .iter()
+            .map(|(_, ty)| flat(ty, layouts).len())
+            .sum::<usize>();
+        ty = fields[position].1.clone();
+    }
+    (start..start + flat(&ty, layouts).len(), ty)
+}
+
+/// Changes one field in place. For a struct in a variable, it returns the variable and
+/// its new lanes, which the caller has to record.
+fn lower_field_assignment(
+    b: &mut FunctionBuilder,
+    target: &Expr,
+    value: &Expr,
+    values: &Values,
+    ids: &HashMap<String, (FuncId, Type)>,
+    m: &mut ObjectModule,
+    layouts: &HashMap<String, StructLayout>,
+) -> Option<(String, Vec<Value>)> {
+    let (base, fields) = field_path(target);
+    if let Expr::Name(name) = base {
+        let (mut lanes, ty) = values[name].clone();
+        let (range, field_type) = field_lanes(&ty, &fields, layouts);
+        let (lowered, _) =
+            lower_binding(b, value, Some(&field_type), values, ids, m, layouts);
+        emit_retain_borrowed_with_layouts(b, value, &lowered, &field_type, m, layouts);
+        emit_release_one_with_layouts(b, &lanes[range.clone()], &field_type, m, layouts);
+        lanes[range].copy_from_slice(&lowered);
+        return Some((name.clone(), lanes));
+    }
+    let Expr::Index {
+        base: collection,
+        index,
+        span,
+    } = base
+    else {
+        unreachable!("the parser only accepts places")
+    };
+    let (raw, collection_type) = lower(b, collection, values, ids, m, layouts);
+    let index = lower(b, index, values, ids, m, layouts).0;
+    let (Type::List(element) | Type::Map(_, element)) = &collection_type else {
+        unreachable!("checked place")
+    };
+    let (range, field_type) = field_lanes(element, &fields, layouts);
+    let lowered = lower_binding(b, value, Some(&field_type), values, ids, m, layouts);
+    let (width, lanes) = return_layout(element, layouts);
+    locate_errors(*span);
+    let pointer = if matches!(collection_type, Type::List(_)) {
+        list_element(b, m, values, layouts, raw[0], index[0], width)
+    } else {
+        let raises = unchecked_raises();
+        let pointer = runtime_call(
+            b,
+            m,
+            "xenith_map_at",
+            vec![AbiParam::new(types::I64); 3],
+            vec![AbiParam::new(types::I64)],
+            &[raw[0], index[0], index[1]],
+        )[0];
+        emit_needed_error_check(b, values, raises, m, layouts);
+        pointer
+    };
+    store_in_collection(
+        b,
+        value,
+        &lowered,
+        raw[0],
+        pointer,
+        &lanes[range],
+        values,
+        m,
+        layouts,
+    );
+    None
 }
 
 fn lower_binding(

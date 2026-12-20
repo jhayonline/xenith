@@ -360,6 +360,16 @@ pub fn diagnostic_help(message: &str) -> Option<(&'static str, Option<&'static s
             "this binding cannot be assigned to after it is created",
             Some("use `let mut` when declaring a value that must change"),
         ))
+    } else if message == "tuple elements cannot be changed" {
+        Some((
+            "a tuple keeps the values it was created with",
+            Some("create a new tuple, or use a struct for values that change"),
+        ))
+    } else if message == "compound assignment would evaluate its target twice" {
+        Some((
+            "`a[f()] += 1` reads and writes `a[f()]`, so it would call `f` twice",
+            Some("store the index in a binding first, then use that"),
+        ))
     } else if message == "if condition must be bool"
         || message == "while condition must be bool"
         || message == "for condition must be bool"

@@ -651,6 +651,10 @@ fn namespace_statements(
                 namespace_expr(index, namespace, exported_functions, exported_types);
                 namespace_expr(value, namespace, exported_functions, exported_types);
             }
+            Stmt::FieldAssign { target, value } => {
+                namespace_expr(target, namespace, exported_functions, exported_types);
+                namespace_expr(value, namespace, exported_functions, exported_types);
+            }
             Stmt::Panic { value, .. } => {
                 namespace_expr(value, namespace, exported_functions, exported_types);
             }
