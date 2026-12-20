@@ -2239,9 +2239,6 @@ fn lower_for_in(
     loops: &mut Vec<LoopTarget>,
     shadowed: &HashSet<String>,
 ) -> LowerFlow {
-    if names.len() != 1 {
-        return LowerFlow::FallsThrough;
-    }
     if let Expr::Call {
         name, arguments, ..
     } = unlocated(iterable)
@@ -2291,7 +2288,10 @@ fn lower_for_in(
         ),
         _ => return LowerFlow::FallsThrough,
     };
-    let binding = names[0].clone();
+    let value_type = match &iterable_type {
+        Type::Map(_, value) => Some((**value).clone()),
+        _ => None,
+    };
     let original_names: Vec<String> = values.keys().cloned().collect();
     values.insert(iter_name.clone(), (iter_values, iterable_type));
     values.insert(
@@ -2317,11 +2317,23 @@ fn lower_for_in(
         ),
     };
     let mut lowered_body = vec![Stmt::Let {
-        name: binding,
+        name: names[0].clone(),
         mutable: false,
         ty: Some(binding_type),
         value: binding_expr,
     }];
+    if let (Some(name), Some(_)) = (names.get(1), &value_type) {
+        lowered_body.push(Stmt::Let {
+            name: name.clone(),
+            mutable: false,
+            ty: value_type,
+            value: Expr::Index {
+                base: Box::new(Expr::Name(iter_name.clone())),
+                index: Box::new(Expr::Name(names[0].clone())),
+                span: Span::new(0, 0),
+            },
+        });
+    }
     lowered_body.extend_from_slice(body);
     let flow = lower_while(
         b,

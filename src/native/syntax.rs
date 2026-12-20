@@ -1036,16 +1036,15 @@ impl Parser {
             Some("for") => {
                 self.take();
                 self.need("(")?;
-                if self.peek().is_some_and(is_identifier)
-                    && self.tokens.get(self.i + 1).map(String::as_str) == Some("in")
-                {
-                    let first = self.identifier("iteration binding")?;
-                    self.take();
-                    let mut names = vec![first];
+                let after = |offset: usize| self.tokens.get(self.i + offset).map(String::as_str);
+                let iterates = after(1) == Some("in") || after(1) == Some(",") && after(3) == Some("in");
+                if self.peek().is_some_and(is_identifier) && iterates {
+                    let mut names = vec![self.identifier("iteration binding")?];
                     if self.peek() == Some(",") {
                         self.take();
                         names.push(self.identifier("iteration binding")?);
                     }
+                    self.need("in")?;
                     let iterable = self.expr()?;
                     self.need(")")?;
                     let body = self.block()?;
