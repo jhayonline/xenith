@@ -397,6 +397,12 @@ fn check_with_stats(
     // result, and it never generates code from it.
     let rewrites = Rewrites::take();
     if errors.is_empty() {
+        for (error, file) in super::mutation::check(&mut program, &rewrites.tuple_indexes) {
+            errors.push(error);
+            error_files.push(Some(file));
+        }
+    }
+    if errors.is_empty() {
         for function in &mut program.functions {
             visit_exprs_post_mut(&mut function.body, &mut |expression| {
                 apply_rewrite(expression, &rewrites, &defaults)
@@ -2358,7 +2364,10 @@ fn check_function(
     let mut declared = HashSet::new();
     for parameter in &function.params {
         if names
-            .insert(parameter.name.clone(), (parameter.ty.clone(), false))
+            .insert(
+                parameter.name.clone(),
+                (parameter.ty.clone(), parameter.mutable),
+            )
             .is_some()
         {
             errors.push(Diagnostic {
@@ -4075,6 +4084,9 @@ fn expr(
             (Some(Type::List(element)), Some(Type::I32)) => Some(*element),
             (Some(Type::Map(key, value)), Some(index)) if *key == index => Some(*value),
             (Some(Type::Tuple(elements)), Some(Type::I32)) => {
+                TUPLE_INDEXES.with(|indexes| {
+                    indexes.borrow_mut().insert(expression as *const Expr as usize)
+                });
                 let Expr::Int(index, ..) = unlocated(index) else {
                     errors.push(Diagnostic {
                         message: "tuple index must be a constant integer".into(),
@@ -4309,6 +4321,7 @@ thread_local! {
     /// Uses of constants, by node address, with the constant's name.
     static CONSTANT_USES: std::cell::RefCell<HashMap<usize, String>> =
         std::cell::RefCell::new(HashMap::new());
+    static TUPLE_INDEXES: std::cell::RefCell<HashSet<usize>> = std::cell::RefCell::new(HashSet::new());
 }
 
 /// The type of constant `name`, recording `expression` as a use of it.
@@ -5030,12 +5043,13 @@ fn encoder_types(ty: &Type, layouts: &HashMap<String, StructLayout>, out: &mut V
 }
 
 /// What checking decided about individual nodes, by address: literals that
-/// became i64, bare enum variants, and unnamed struct literals.
+/// became i64, bare enum variants, unnamed struct literals, and indexes into tuples.
 struct Rewrites {
     widened: HashSet<usize>,
     variants: HashMap<usize, String>,
     anonymous: HashMap<usize, String>,
     constants: HashMap<usize, String>,
+    tuple_indexes: HashSet<usize>,
 }
 
 impl Rewrites {
@@ -5045,6 +5059,7 @@ impl Rewrites {
             variants: CONTEXTUAL_VARIANTS.with(|variants| std::mem::take(&mut *variants.borrow_mut())),
             anonymous: ANONYMOUS_STRUCTS.with(|structs| std::mem::take(&mut *structs.borrow_mut())),
             constants: CONSTANT_USES.with(|uses| std::mem::take(&mut *uses.borrow_mut())),
+            tuple_indexes: TUPLE_INDEXES.with(|indexes| std::mem::take(&mut *indexes.borrow_mut())),
         }
     }
 }

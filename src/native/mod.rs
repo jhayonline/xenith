@@ -4,6 +4,7 @@ pub mod check;
 pub mod codegen;
 pub mod doctor;
 pub mod error;
+mod mutation;
 pub mod project;
 pub mod runtime;
 mod shadow;

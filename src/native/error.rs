@@ -360,6 +360,16 @@ pub fn diagnostic_help(message: &str) -> Option<(&'static str, Option<&'static s
             "this binding cannot be assigned to after it is created",
             Some("use `let mut` when declaring a value that must change"),
         ))
+    } else if message.ends_with("so it must be a variable") {
+        Some((
+            "the function writes its result back, so there must be something to write to",
+            Some("store the value in a `let mut` binding first, then use that"),
+        ))
+    } else if message.ends_with("so call it in a statement of its own") {
+        Some((
+            "a change in the middle of an expression would be easy to miss",
+            Some("write `let result = f(x)` first, then use `result`"),
+        ))
     } else if message == "tuple elements cannot be changed" {
         Some((
             "a tuple keeps the values it was created with",

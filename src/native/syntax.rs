@@ -93,6 +93,8 @@ pub struct Function {
 #[derive(Debug, Clone)]
 pub struct Parameter {
     pub name: String,
+    /// Whether changes to the parameter also change the caller's argument.
+    pub mutable: bool,
     pub ty: Type,
 }
 #[derive(Debug, Clone)]
@@ -226,7 +228,7 @@ pub fn place_root(place: &Expr) -> Option<&str> {
 
 /// Whether evaluating an expression again is sure to give the same result and to do
 /// nothing else.
-fn same_every_time(expression: &Expr) -> bool {
+pub fn same_every_time(expression: &Expr) -> bool {
     match unlocated(expression) {
         Expr::Int(..) | Expr::Float(_) | Expr::Bool(_) | Expr::String(_) | Expr::Name(_) => true,
         Expr::Field { base, .. } => same_every_time(base),
@@ -881,11 +883,16 @@ impl Parser {
             self.need("(")?;
             let mut params = vec![];
             while self.tokens.get(self.i).map(String::as_str) != Some(")") {
+                let mutable = self.peek() == Some("mut");
+                if mutable {
+                    self.take();
+                }
                 let parameter_name = self.identifier("parameter name")?;
                 self.need(":")?;
                 let parameter_type = self.ty()?;
                 params.push(Parameter {
                     name: parameter_name,
+                    mutable,
                     ty: parameter_type,
                 });
                 if self.tokens.get(self.i).map(String::as_str) == Some(",") {
@@ -1348,7 +1355,11 @@ impl Parser {
                 let name = self.identifier("parameter name")?;
                 self.need(":")?;
                 let ty = self.ty()?;
-                params.push(Parameter { name, ty });
+                params.push(Parameter {
+                    name,
+                    mutable: false,
+                    ty,
+                });
                 if self.peek() == Some(",") {
                     self.take();
                 } else {

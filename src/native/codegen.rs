@@ -49,6 +49,7 @@ pub fn emit_object(program: &TypedProgram, output: &Path) -> Result<(), NativeEr
 fn emit_object_on_this_thread(program: &TypedProgram, output: &Path) -> Result<(), NativeError> {
     let mut program = program.clone();
     super::shadow::separate_names(&mut program.0);
+    super::mutation::write_back(&mut program);
     let program = &program;
     // Position-independent code: macOS refuses text relocations outright, and
     // Linux toolchains link position-independent executables by default.
