@@ -3161,30 +3161,14 @@ fn lower_inner(
             let index = lower(b, index_expr, v, ids, m, l).0;
             let (element_type, pointer) = match collection_type {
                 Type::List(element) => {
-                    let offset = b.ins().sextend(types::I64, index[0]);
-                    let pointer = runtime_call(
-                        b,
-                        m,
-                        "xenith_list_at",
-                        vec![AbiParam::new(types::I64), AbiParam::new(types::I64)],
-                        vec![AbiParam::new(types::I64)],
-                        &[raw[0], offset],
-                    )[0];
+                    let width = return_layout(&element, l).0;
+                    let pointer = list_element(b, m, v, l, raw[0], index[0], width);
                     (*element, pointer)
                 }
                 Type::Bytes => {
-                    let offset = b.ins().sextend(types::I64, index[0]);
-                    let pointer = runtime_call(
-                        b,
-                        m,
-                        "xenith_list_at",
-                        vec![AbiParam::new(types::I64), AbiParam::new(types::I64)],
-                        vec![AbiParam::new(types::I64)],
-                        &[raw[0], offset],
-                    )[0];
+                    let pointer = list_element(b, m, v, l, raw[0], index[0], 1);
                     (Type::Bytes, pointer)
-                }
-                Type::Map(_, value) => {
+                }                Type::Map(_, value) => {
                     let pointer = runtime_call(
                         b,
                         m,
@@ -5818,17 +5802,12 @@ fn lower_inner(
                 return match argument_type {
                     Type::String => (vec![b.ins().ireduce(types::I32, argument[1])], Type::I32),
                     Type::Bytes | Type::List(_) => (
-                        runtime_call(
-                            b,
-                            m,
-                            "xenith_list_len",
-                            vec![AbiParam::new(types::I64)],
-                            vec![AbiParam::new(types::I32)],
-                            &[argument[0]],
-                        ),
+                        {
+                            let length = list_length(b, argument[0]);
+                            vec![b.ins().ireduce(types::I32, length)]
+                        },
                         Type::I32,
-                    ),
-                    Type::Map(_, _) => (
+                    ),                    Type::Map(_, _) => (
                         runtime_call(
                             b,
                             m,
@@ -6849,10 +6828,8 @@ const NEVER_RAISE: &[&str] = &[
     "xenith_retain",
     "xenith_release",
     "xenith_string_equal",
-    "xenith_list_len",
     "xenith_map_len",
-    "xenith_echo",
-    "xenith_error_abort_if_pending",
+    "xenith_echo",    "xenith_error_abort_if_pending",
     "xenith_error_catch",
     "xenith_error_clear",
     "xenith_error_forget",
@@ -7040,36 +7017,18 @@ fn lower_index_assignment(
     let index = lower(b, index, values, ids, m, layouts).0;
     let (element_type, pointer) = match collection_type.clone() {
         Type::List(element) => {
-            let offset = b.ins().sextend(types::I64, index[0]);
+            let width = return_layout(&element, layouts).0;
             (
                 *element,
-                runtime_call(
-                    b,
-                    m,
-                    "xenith_list_at",
-                    vec![AbiParam::new(types::I64), AbiParam::new(types::I64)],
-                    vec![AbiParam::new(types::I64)],
-                    &[raw[0], offset],
-                )[0],
+                list_element(b, m, values, layouts, raw[0], index[0], width),
             )
         }
-        Type::Bytes => {
-            let offset = b.ins().sextend(types::I64, index[0]);
-            (
-                Type::Bytes,
-                runtime_call(
-                    b,
-                    m,
-                    "xenith_list_at",
-                    vec![AbiParam::new(types::I64), AbiParam::new(types::I64)],
-                    vec![AbiParam::new(types::I64)],
-                    &[raw[0], offset],
-                )[0],
-            )
-        }
+        Type::Bytes => (
+            Type::Bytes,
+            list_element(b, m, values, layouts, raw[0], index[0], 1),
+        ),
         Type::Map(_, value_type) => (
-            *value_type,
-            runtime_call(
+            *value_type,            runtime_call(
                 b,
                 m,
                 "xenith_map_at",
@@ -7208,9 +7167,39 @@ fn lower_binding(
     }
 }
 
-/// Runs `raise` out of line when `failed` is true, and leaves with its error.
-fn raise_if(
+// `XenithList` in runtime.rs: its length comes first and its elements at this offset.
+const LIST_DATA: i64 = 32;
+
+fn list_length(b: &mut FunctionBuilder, list: Value) -> Value {
+    b.ins().load(types::I64, MemFlags::trusted(), list, 0)
+}
+
+/// The address of an element, after checking that the index is in bounds.
+fn list_element(
     b: &mut FunctionBuilder,
+    m: &mut ObjectModule,
+    values: &Values,
+    layouts: &HashMap<String, StructLayout>,
+    list: Value,
+    index: Value,
+    width: u32,
+) -> Value {
+    let index = b.ins().sextend(types::I64, index);
+    let length = list_length(b, list);
+    // As unsigned numbers, negative indexes are larger than any length.
+    let outside = b
+        .ins()
+        .icmp(IntCC::UnsignedGreaterThanOrEqual, index, length);
+    raise_if(b, m, values, layouts, outside, |b, m| {
+        let _ = runtime_call(b, m, "xenith_raise_index", vec![], vec![], &[]);
+    });
+    let offset = b.ins().imul_imm(index, i64::from(width));
+    let data = b.ins().iadd_imm(list, LIST_DATA);
+    b.ins().iadd(data, offset)
+}
+
+/// Runs `raise` out of line when `failed` is true, and leaves with its error.
+fn raise_if(    b: &mut FunctionBuilder,
     m: &mut ObjectModule,
     values: &Values,
     layouts: &HashMap<String, StructLayout>,
