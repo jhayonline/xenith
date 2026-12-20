@@ -14,6 +14,8 @@ Install it with `cargo install --path .` and configure your editor to launch
 `xenith-analyzer` over stdio for `.xen` files.
 
 The repository includes filetype detection, syntax highlighting, indentation,
-and LSP configuration for Neovim in `editors/nvim`. Workspace symbols include
+and LSP configuration for Neovim in `editors/nvim`. The plugin starts the analyzer
+that `cargo build --release` made in the same checkout, or the installed one if there
+is none. Workspace symbols include
 unopened `.xen` files. Local navigation and rename respect lexical scopes;
 project-wide reference and rename identity is still being developed.

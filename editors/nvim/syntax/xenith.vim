@@ -16,7 +16,7 @@ syn keyword xenithTodo contained TODO FIXME NOTE HACK XXX
 syn match xenithComment "#.*$" contains=xenithTodo,@Spell
 
 " --- Keywords -------------------------------------------------------------
-syn keyword xenithDeclaration let mut export const
+syn keyword xenithDeclaration let mut export const external
 syn keyword xenithDeclaration struct skipwhite nextgroup=xenithTypeDef
 syn keyword xenithDeclaration enum skipwhite nextgroup=xenithTypeDef
 syn keyword xenithDeclaration function fn skipwhite nextgroup=xenithFunction
@@ -66,7 +66,7 @@ syn region xenithString start=+"+ skip=+\\.+ end=+"+
       \ contains=xenithEscape,@Spell
 
 " --- Operators and punctuation -------------------------------------------
-syn match xenithOperator "++\|--\|+=\|-=\|==\|!=\|<=\|>=\|&&\|||\|[-+*/%^<>=!?]"
+syn match xenithOperator "++\|--\|+=\|-=\|\*=\|/=\|==\|!=\|<=\|>=\|&&\|||\|[-+*/%^<>=!?]"
 syn match xenithDelimiter "[,;:]\|::"
 " Last, so the arrows win over the single-character operator rule: where two
 " matches start together Vim keeps the one defined later.

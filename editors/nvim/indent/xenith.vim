@@ -1,8 +1,6 @@
 " Indent rules for Xenith.
 "
-" Braces delimit every block, so C indenting is almost right out of the box.
-" The one adjustment is that Xenith has no statement terminator, which makes
-" cindent treat each line as an unfinished statement and over-indent.
+" Braces delimit every block, so only brackets change the indent.
 
 if exists("b:did_indent")
   finish

@@ -7,9 +7,10 @@
 local M = {}
 
 local defaults = {
-  -- Command used to start the server. `xenith-analyzer` is installed alongside the
-  -- `xenith` binary by `cargo install --path .`.
-  cmd = { "xenith-analyzer" },
+  -- Command used to start the server. When nil, the one built in this checkout by
+  -- `cargo build --release` if there is one, so that the editor always knows the same
+  -- language as the compiler next to it. Otherwise `xenith-analyzer` from PATH.
+  cmd = nil,
   -- Files that mark the project root. The analyzer indexes Xenith files in
   -- this workspace and overlays open buffers for unsaved edits.
   root_markers = { "xenith.toml", ".git" },
@@ -21,9 +22,16 @@ local defaults = {
   enable = true,
 }
 
+local function default_command()
+  local here = debug.getinfo(1, "S").source:sub(2)
+  local built = vim.fn.fnamemodify(here, ":p:h:h:h:h:h") .. "/target/release/xenith-analyzer"
+  return { vim.fn.executable(built) == 1 and built or "xenith-analyzer" }
+end
+
 ---@param opts table|nil
 function M.setup(opts)
   opts = vim.tbl_deep_extend("force", defaults, opts or {})
+  opts.cmd = opts.cmd or default_command()
 
   if vim.fn.executable(opts.cmd[1]) == 0 then
     -- Not an error: the highlighting half of this plugin still works, and the
