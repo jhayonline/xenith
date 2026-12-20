@@ -40,10 +40,10 @@ scores[0] -= 10
 A function can change a variable of its caller through a `mut` parameter. It works on a
 copy, which replaces the caller's value when the function returns. If it panics, nothing
 changes. Such a call needs a statement of its own, so that changes are easy to spot. A
-function that returns nothing needs no result type:
+function that returns nothing says `-> null`, and needs no `return` at its end:
 
 ```xenith
-function move(mut player: Player, seconds: float) {
+function move(mut player: Player, seconds: float) -> null {
     player.position.x += player.speed * seconds
 }
 
@@ -265,9 +265,9 @@ turns it into a shared library, which a program in another language can load. Fu
 declared with `external` come from that program:
 
 ```xenith
-external function play_sound(name: string)
+external function play_sound(name: string) -> null
 
-export function hit(mut lives: i32) {
+export function hit(mut lives: i32) -> null {
     lives -= 1
     play_sound("hit")
 }

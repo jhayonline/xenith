@@ -1,7 +1,7 @@
 //! `mut` parameters. A function may change them, and the caller's variables change too:
 //!
 //! ```text
-//! function move(mut body: Body, seconds: float) { body.x += body.speed * seconds }
+//! function move(mut body: Body, seconds: float) -> null { body.x += body.speed * seconds }
 //! move(player, 0.5)
 //! ```
 //!

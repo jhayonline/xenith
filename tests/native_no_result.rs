@@ -1,4 +1,4 @@
-//! Functions that return nothing need neither a result type nor a `return`.
+//! Functions that return nothing say `-> null`, and need no `return`.
 
 use std::{path::Path, process::Command};
 
@@ -18,7 +18,7 @@ fn output(source: &str) -> String {
 #[test]
 fn functions_may_return_nothing() {
     let source = r#"
-function greet(name: string) {
+function greet(name: string) -> null {
     if name == "" { return }
     echo("hi {name}")
 }
@@ -33,4 +33,21 @@ function main() -> i32 {
 }
 "#;
     assert_eq!(output(source), "hi Ama\n1\n2\n");
+}
+
+#[test]
+fn every_function_says_what_it_returns() {
+    for source in [
+        "function greet() { }",
+        "function greet(name: string) { return }",
+        "external function greet()",
+        "external function greet() function main() -> i32 { return 0 }",
+    ] {
+        let errors = xenith::native::syntax::parse(Path::new("main.xen"), source).unwrap_err();
+        assert_eq!(
+            errors[0].message,
+            "expected `->` and the type that the function returns, or `-> null` if it returns nothing",
+            "{source}"
+        );
+    }
 }

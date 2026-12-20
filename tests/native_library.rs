@@ -23,7 +23,7 @@ grab { Body, spawn, lucky, grow } from "engine"
 
 struct Pair { body: Body, name: string }
 
-export function move(mut body: Body, step: float) {
+export function move(mut body: Body, step: float) -> null {
     body.x += step
     body.y += lucky(2)
     if body.x > 100.0 { panic("too far") }
@@ -35,7 +35,7 @@ export function start() -> i32 {
     let doubled = body.grow(4)
     return first * 100 + second * 10 + doubled + body.hits
 }
-function hidden() { }
+function hidden() -> null { }
 export function generic<T>(value: T) -> T { return value }
 "#;
 
@@ -175,7 +175,7 @@ fn a_program_can_load_a_library() {
 #[test]
 fn external_functions_have_no_body() {
     let parse = |source| native::syntax::parse(std::path::Path::new("main.xen"), source);
-    let errors = parse("external function f() { }").unwrap_err();
+    let errors = parse("external function f() -> null { }").unwrap_err();
     assert_eq!(errors[0].message, "an external function has no body");
     // It isn't a keyword anywhere else.
     assert!(parse("function main() -> i32 { let external = 1 return external }").is_ok());

@@ -25,7 +25,7 @@ const SHAPES: &str = r#"
 struct Point { x: float, y: float }
 struct Body { name: string, at: Point, tags: list<string>, hits: i32 }
 
-function move(mut body: Body, by: Point) {
+function move(mut body: Body, by: Point) -> null {
     body.at.x += by.x
     body.at.y += by.y
 }
@@ -39,8 +39,8 @@ fn every_kind_of_place_can_be_changed() {
     let source = format!(
         r#"{SHAPES}
 struct World {{ player: Body, count: i32 }}
-function bump(mut n: i32) {{ n += 1 }}
-function shift(mut point: Point) {{ point.x += 100.0 }}
+function bump(mut n: i32) -> null {{ n += 1 }}
+function shift(mut point: Point) -> null {{ point.x += 100.0 }}
 function main() -> i32 {{
     let step = Point {{ x: 1.5, y: -2.0 }}
     let mut one = body("one")
@@ -91,7 +91,7 @@ function rename(mut body: Body, name: string) -> string {{
     body.tags = [name, old]
     return old
 }}
-function swap(mut a: string, mut b: string) {{
+function swap(mut a: string, mut b: string) -> null {{
     let kept = a
     a = b
     b = kept
@@ -145,7 +145,7 @@ fn mistakes_are_explained() {
     let problem = |body: &str| {
         let source = format!(
             "struct P {{ x: i32 }}\nfunction add(mut n: i32) -> i32 {{ n += 1 return n }}\n\
-             function both(mut a: P, mut b: P) {{ a.x = b.x }}\nfunction one() -> i32 {{ return 1 }}\n\
+             function both(mut a: P, mut b: P) -> null {{ a.x = b.x }}\nfunction one() -> i32 {{ return 1 }}\n\
              function main() -> i32 {{\n{body}\nreturn 0 }}"
         );
         check(&source).err().unwrap_or_default().join("; ")
@@ -191,7 +191,7 @@ fn mistakes_are_explained() {
 #[test]
 fn a_function_that_panics_changes_nothing() {
     let source = r#"
-function fail(mut n: i32) {
+function fail(mut n: i32) -> null {
     n = 5
     panic("no")
 }

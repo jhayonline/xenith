@@ -913,17 +913,14 @@ impl Parser {
                 }
             }
             self.need(")")?;
-            let returns_nothing = if external {
-                self.peek() != Some("->")
-            } else {
-                self.peek() == Some("{")
-            };
-            let mut result = if returns_nothing {
-                Type::Null
-            } else {
-                self.need("->")?;
-                self.ty()?
-            };
+            if self.peek() != Some("->") {
+                return Err(vec![Diagnostic::at(
+                    "expected `->` and the type that the function returns, or `-> null` if it returns nothing",
+                    self.location(),
+                )]);
+            }
+            self.take();
+            let mut result = self.ty()?;
             let mut body = if external {
                 if self.peek() == Some("{") {
                     return Err(vec![Diagnostic::at(

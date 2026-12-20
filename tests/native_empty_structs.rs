@@ -8,7 +8,7 @@ fn structs_can_be_empty() {
 struct Coin {}
 struct Item { coin: Coin, name: string }
 function same(coin: Coin) -> Coin { return coin }
-function change(mut coin: Coin) { coin = Coin {} }
+function change(mut coin: Coin) -> null { coin = Coin {} }
 function main() -> i32 {
     let mut coin = same(Coin {})
     change(coin)
