@@ -2703,7 +2703,10 @@ fn lower_inner(
                     );
                     arm_values.insert(binding.clone(), (decoded, payload_type));
                 }
-                let body = lower(b, &arm.body, &arm_values, ids, m, l).0;
+                let (body, body_type) = lower(b, &arm.body, &arm_values, ids, m, l);
+                // What a match gives is a new value, while an arm like
+                // `Some(list) => list` only borrows from the subject.
+                emit_retain_borrowed_with_layouts(b, &arm.body, &body, &body_type, m, l);
                 b.ins().jump(merge, &body);
                 b.seal_block(arm_blocks[index]);
             }

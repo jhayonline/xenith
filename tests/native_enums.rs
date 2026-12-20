@@ -186,3 +186,27 @@ fn lists_of_enums_with_enum_payloads_match_and_print() {
         "workspace 3\nfocus left\nfocus right\nclose\n"
     );
 }
+
+#[test]
+fn a_list_returned_from_a_match_outlives_its_subject() {
+    let source = r#"
+enum Found { Items(list<i32>), Nothing }
+function items(found: Found) -> list<i32> {
+    return match found { Items(list) => list  Nothing => [0] }
+}
+function main() -> i32 {
+    let kept = items(Found::Items([40, 2]))
+    let other: list<i32> = [7, 7]
+    if other[0] != 7 { return 1 }
+    return kept[0] + kept[1]
+}
+"#;
+    let directory = tempfile::tempdir().unwrap();
+    let program = xenith::native::syntax::parse(std::path::Path::new("main.xen"), source).unwrap();
+    let checked = xenith::native::check::check(&program).unwrap();
+    let object = directory.path().join("main.o");
+    xenith::native::codegen::emit_object(&checked, &object).unwrap();
+    let executable = directory.path().join("main");
+    xenith::native::codegen::link_host(&object, &executable).unwrap();
+    assert_eq!(std::process::Command::new(executable).status().unwrap().code(), Some(42));
+}
