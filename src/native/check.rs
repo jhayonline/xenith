@@ -1638,12 +1638,6 @@ fn layouts(program: &Program, errors: &mut Vec<Diagnostic>) -> HashMap<String, S
             }
             fields.push((field.name.clone(), field.ty.clone()));
         }
-        if fields.is_empty() {
-            errors.push(Diagnostic {
-                message: "structs need at least one field".into(),
-                span: None,
-            });
-        }
         if layouts
             .insert(
                 structure.name.clone(),

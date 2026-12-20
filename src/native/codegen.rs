@@ -7035,9 +7035,8 @@ fn lower_inner(
             let (left, ty) = lower(b, a, v, ids, m, l);
             let right = lower(b, c, v, ids, m, l).0;
             if matches!(ty, Type::Named(_)) {
-                let mut fields = left.into_iter().zip(right);
-                let (first_left, first_right) = fields.next().unwrap();
-                let mut equal = b.ins().icmp(IntCC::Equal, first_left, first_right);
+                let fields = left.into_iter().zip(right);
+                let mut equal = b.ins().iconst(types::I8, 1);
                 for (left, right) in fields {
                     let field_equal = b.ins().icmp(IntCC::Equal, left, right);
                     equal = b.ins().band(equal, field_equal);
