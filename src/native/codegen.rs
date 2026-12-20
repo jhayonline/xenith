@@ -672,6 +672,9 @@ fn emit(
                     slot_index += 1;
                 }
                 let values = restore_capture_lanes(&mut b, &lanes, ty, l);
+                // The closure keeps its captures for the next call, but returning
+                // releases every local.
+                adjust_managed_value(&mut b, &values, ty, true, m, l);
                 vals.insert(name.clone(), (values, ty.clone()));
             }
         }

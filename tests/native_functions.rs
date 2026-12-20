@@ -320,3 +320,26 @@ fn program_functions_named_like_std_config_exports_are_called() {
     link_host(&object, &executable).unwrap();
     assert_eq!(Command::new(executable).status().unwrap().code(), Some(42));
 }
+
+#[test]
+fn calling_a_closure_keeps_the_list_it_captured() {
+    let source = r#"fn main() -> i32 {
+        let items: list<i32> = [20, 22]
+        let sum: fn(i32) -> i32 = fn(extra: i32) -> i32 => items[0] + items[1] + extra
+        let mut total = 0
+        for (turn in range(0, 5)) {
+            total = sum(turn)
+            let other: list<i32> = [7, 7]
+            if len(other) != 2 { return 1 }
+        }
+        return items[0] + items[1] + total - 46
+    }"#;
+    let program = parse(Path::new("main.xen"), source).unwrap();
+    let checked = check(&program).unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let object = directory.path().join("main.o");
+    emit_object(&checked, &object).unwrap();
+    let executable = directory.path().join("main");
+    link_host(&object, &executable).unwrap();
+    assert_eq!(Command::new(executable).status().unwrap().code(), Some(42));
+}
