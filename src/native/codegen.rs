@@ -785,9 +785,12 @@ fn emit(
                     emit_retain_borrowed_with_layouts(&mut b, value, &v.0, &v.1, m, l);
                     vals.insert(name.clone(), v);
                 }
+                Stmt::Assign { name, value } if appends_to(name, value, ids) => {
+                    let v = lower_append(&mut b, value, true, &vals, ids, m, l);
+                    vals.insert(name.clone(), v);
+                }
                 Stmt::Assign { name, value } => {
-                    let v = lower(&mut b, value, &vals, ids, m, l);
-                    emit_retain_borrowed(&mut b, value, &v.0, &v.1, m);
+                    let v = lower(&mut b, value, &vals, ids, m, l);                    emit_retain_borrowed(&mut b, value, &v.0, &v.1, m);
                     if let Some((old, old_ty)) = vals.get(name) {
                         emit_release_one_with_layouts(&mut b, old, old_ty, m, l);
                     }
@@ -955,9 +958,77 @@ fn emit_error_site(b: &mut FunctionBuilder, m: &mut ObjectModule) {
     b.ins().store(MemFlags::trusted(), site, current, 0);
 }
 
+/// Whether `name = value` adds to the end of the same list.
+fn appends_to(name: &str, value: &Expr, ids: &HashMap<String, (FuncId, Type)>) -> bool {
+    matches!(
+        unlocated(value),
+        Expr::Call { name: function, arguments, .. }
+            if function == "append" && !ids.contains_key(function)
+                && matches!(unlocated(&arguments[0]), Expr::Name(list) if list == name)
+    )
+}
+
+/// Lowers a call to `append`. With `replaces`, the result takes the place of the
+/// list, which then only needs to be copied if something else still uses it.
+fn lower_append(
+    b: &mut FunctionBuilder,
+    call: &Expr,
+    replaces: bool,
+    v: &Values,
+    ids: &HashMap<String, (FuncId, Type)>,
+    m: &mut ObjectModule,
+    l: &HashMap<String, StructLayout>,
+) -> (Vec<Value>, Type) {
+    let Expr::Call {
+        arguments, span, ..
+    } = unlocated(call)
+    else {
+        unreachable!()
+    };
+    let (list, Type::List(element)) = lower(b, &arguments[0], v, ids, m, l) else {
+        unreachable!()
+    };
+    let (value, value_type) = lower(b, &arguments[1], v, ids, m, l);
+    locate_errors(*span);
+    let (width, lanes) = return_layout(&element, l);
+    let slot = b.create_sized_stack_slot(StackSlotData::new(
+        StackSlotKind::ExplicitSlot,
+        width,
+        3,
+    ));
+    let pointer = b
+        .ins()
+        .stack_addr(m.target_config().pointer_type(), slot, 0);
+    for (item, (_, offset)) in value.iter().copied().zip(lanes) {
+        b.ins().store(MemFlags::new(), item, pointer, offset);
+    }
+    let width_value = b.ins().iconst(types::I64, width as i64);
+    let result = runtime_call(
+        b,
+        m,
+        if replaces {
+            "xenith_list_push"
+        } else {
+            "xenith_list_append"
+        },
+        vec![AbiParam::new(types::I64); 3],
+        vec![AbiParam::new(types::I64)],
+        &[list[0], width_value, pointer],
+    );
+    if !replaces {
+        release_owned_temporary(b, &arguments[0], &list, &Type::List(element.clone()), m);
+    }
+    if !matches!(
+        value_type,
+        Type::List(_) | Type::Map(_, _) | Type::Bytes | Type::Function(_, _)
+    ) {
+        release_owned_temporary(b, &arguments[1], &value, &value_type, m);
+    }
+    (result, Type::List(element))
+}
+
 /// The address of a global variable in the runtime.
-fn runtime_data(b: &mut FunctionBuilder, m: &mut ObjectModule, name: &str) -> Value {
-    let data = m
+fn runtime_data(b: &mut FunctionBuilder, m: &mut ObjectModule, name: &str) -> Value {    let data = m
         .declare_data(name, Linkage::Import, true, false)
         .expect("runtime data declaration");
     let data = m.declare_data_in_func(data, b.func);
@@ -1892,9 +1963,15 @@ fn lower_branch(
                     target.protected.insert(name.clone());
                 }
             }
+            Stmt::Assign { name, value } if appends_to(name, value, ids) => {
+                let lowered = lower_append(b, value, true, values, ids, m, layouts);
+                if !shadowed.contains(name) {
+                    record_assignment(loops, name, &lowered.0);
+                }
+                values.insert(name.clone(), lowered);
+            }
             Stmt::Assign { name, value } => {
-                let lowered = lower(b, value, values, ids, m, layouts);
-                emit_retain_borrowed_with_layouts(b, value, &lowered.0, &lowered.1, m, layouts);
+                let lowered = lower(b, value, values, ids, m, layouts);                emit_retain_borrowed_with_layouts(b, value, &lowered.0, &lowered.1, m, layouts);
                 if let Some((old, old_ty)) = values.get(name) {
                     emit_release_one_with_layouts(b, old, old_ty, m, layouts);
                 }
@@ -5906,48 +5983,9 @@ fn lower_inner(
                 };
             }
             if name == "append" && !ids.contains_key(name) {
-                let (list, Type::List(element)) = lower(b, &arguments[0], v, ids, m, l) else {
-                    unreachable!()
-                };
-                let value_lowered = lower(b, &arguments[1], v, ids, m, l);
-                let value_type = value_lowered.1.clone();
-                let value = value_lowered.0;
-                let (width, lanes) = return_layout(&element, l);
-                let slot = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    width,
-                    3,
-                ));
-                let pointer = b
-                    .ins()
-                    .stack_addr(m.target_config().pointer_type(), slot, 0);
-                for (item, (_, offset)) in value.iter().copied().zip(lanes) {
-                    b.ins().store(MemFlags::new(), item, pointer, offset);
-                }
-                let width_value = b.ins().iconst(types::I64, width as i64);
-                let result = runtime_call(
-                    b,
-                    m,
-                    "xenith_list_append",
-                    vec![
-                        AbiParam::new(types::I64),
-                        AbiParam::new(types::I64),
-                        AbiParam::new(types::I64),
-                    ],
-                    vec![AbiParam::new(types::I64)],
-                    &[list[0], width_value, pointer],
-                );
-                release_owned_temporary(b, &arguments[0], &list, &Type::List(element.clone()), m);
-                if !matches!(
-                    value_type,
-                    Type::List(_) | Type::Map(_, _) | Type::Bytes | Type::Function(_, _)
-                ) {
-                    release_owned_temporary(b, &arguments[1], &value, &value_type, m);
-                }
-                return (result, Type::List(element));
+                return lower_append(b, x, false, v, ids, m, l);
             }
-            if name == "map" && !ids.contains_key(name) {
-                let (list, list_type) = lower(b, &arguments[0], v, ids, m, l);
+            if name == "map" && !ids.contains_key(name) {                let (list, list_type) = lower(b, &arguments[0], v, ids, m, l);
                 let (callback, Type::Function(parameters, result)) =
                     lower(b, &arguments[1], v, ids, m, l)
                 else {
