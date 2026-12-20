@@ -3092,19 +3092,6 @@ fn lower_inner(
                     b.ins()
                         .store(MemFlags::new(), value, pointer, *field_offset);
                 }
-                if managed_descriptor {
-                    let (offsets, kinds, count) = managed_lane_metadata(b, &element_type_ref, l);
-                    let count_value = b.ins().iconst(types::I64, count);
-                    let width_value = b.ins().iconst(types::I64, width as i64);
-                    let _ = runtime_call(
-                        b,
-                        m,
-                        "xenith_copy_managed_strings",
-                        vec![AbiParam::new(types::I64); 5],
-                        vec![],
-                        &[pointer, width_value, count_value, offsets, kinds],
-                    );
-                }
             }
             (vec![raw], Type::List(Box::new(element_type)))
         }
@@ -3172,19 +3159,6 @@ fn lower_inner(
                 }
                 for (item, (_, field_offset)) in value_lowered.0.into_iter().zip(lanes.iter()) {
                     b.ins().store(MemFlags::new(), item, pointer, *field_offset);
-                }
-                if managed_descriptor {
-                    let (offsets, kinds, count) = managed_lane_metadata(b, &value_type, l);
-                    let count_value = b.ins().iconst(types::I64, count);
-                    let width_value = b.ins().iconst(types::I64, width as i64);
-                    let _ = runtime_call(
-                        b,
-                        m,
-                        "xenith_copy_managed_strings",
-                        vec![AbiParam::new(types::I64); 5],
-                        vec![],
-                        &[pointer, width_value, count_value, offsets, kinds],
-                    );
                 }
                 let _ = runtime_call(
                     b,
@@ -3446,25 +3420,8 @@ fn lower_inner(
                 .map(|(ty, offset)| b.ins().load(ty, MemFlags::new(), pointer, offset))
                 .collect();
             // The collection is a temporary, released below, and it owns the
-            // strings and references in its elements. The element taken out
-            // keeps them: the collection's slot gets fresh copies of its
-            // strings to free, and managed values gain a reference.
+            // references in its elements. The element taken out needs its own.
             if base_is_owned {
-                if managed_descriptor_supported(&element_type, l) {
-                    let (offsets, kinds, count) = managed_lane_metadata(b, &element_type, l);
-                    let width = b
-                        .ins()
-                        .iconst(types::I64, return_layout(&element_type, l).0 as i64);
-                    let count = b.ins().iconst(types::I64, count);
-                    let _ = runtime_call(
-                        b,
-                        m,
-                        "xenith_copy_managed_strings",
-                        vec![AbiParam::new(types::I64); 5],
-                        vec![],
-                        &[pointer, width, count, offsets, kinds],
-                    );
-                }
                 adjust_managed_value(b, &values, &element_type, true, m, l);
                 release_owned_temporary_with_layouts(b, base, &raw, &base_type, m, l);
             }
@@ -7248,19 +7205,6 @@ fn lower_index_assignment(
         for (item, (_, offset)) in lowered_value.0.iter().copied().zip(lanes.iter()) {
             b.ins().store(MemFlags::new(), item, pointer, *offset);
         }
-        if managed_descriptor_supported(&element_type, layouts) {
-            let (offsets, kinds, count) = managed_lane_metadata(b, &element_type, layouts);
-            let count_value = b.ins().iconst(types::I64, count);
-            let width_value = b.ins().iconst(types::I64, width as i64);
-            let _ = runtime_call(
-                b,
-                m,
-                "xenith_copy_managed_strings",
-                vec![AbiParam::new(types::I64); 5],
-                vec![],
-                &[pointer, width_value, count_value, offsets, kinds],
-            );
-        }
         let _ = runtime_call(
             b,
             m,
@@ -7323,17 +7267,6 @@ fn store_in_collection(
     }
     for (lane, (item, (_, offset))) in lowered.iter().zip(lanes).enumerate() {
         match kinds.get(lane) {
-            Some(1) if tracked => {
-                let slot = b.ins().iadd_imm(pointer, i64::from(*offset));
-                let _ = runtime_call(
-                    b,
-                    m,
-                    "xenith_replace_string",
-                    vec![AbiParam::new(types::I64); 4],
-                    vec![],
-                    &[collection, slot, *item, lowered[lane + 1]],
-                );
-            }
             Some(2) if tracked => {
                 let slot = b.ins().iadd_imm(pointer, i64::from(*offset));
                 let _ = runtime_call(
