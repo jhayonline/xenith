@@ -85,6 +85,17 @@ if (count > 0) {
 }
 ```
 
+A body of one statement doesn't need braces. It still ends with `;`, and an `else`
+belongs to the nearest `if`. A `let` needs braces, since it would be gone at once:
+
+```xenith
+if (value < 0.0) return -value;
+
+for (brick in bricks) despawn(brick.entity);
+
+while (lives < 3) lives += 1;
+```
+
 Strings support `\"`, `\\`, `\n`, `\r`, and `\t` escapes. `{...}` inside a
 string interpolates an expression, such as `{name}`, `{bind.key}`, `{i + 1}` or
 `{len(items)}`, whose value is a `string`, `i32`, `i64`, `float` or `bool`.
