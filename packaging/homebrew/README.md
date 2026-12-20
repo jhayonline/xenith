@@ -12,12 +12,12 @@ brew install jhayonline/xenith/xenith
 
 ## Releasing a new version
 
-1. Tag the release on `main` and push the tag, for example `v0.4.0`.
+1. Tag the release on `main` and push the tag, for example `v0.5.0`.
 2. Create the GitHub release for that tag.
 3. In `xenith.rb`, point `url` at the new tag's archive and set `sha256`:
 
    ```sh
-   curl -sL https://github.com/jhayonline/xenith/archive/refs/tags/v0.4.0.tar.gz | shasum -a 256
+   curl -sL https://github.com/jhayonline/xenith/archive/refs/tags/v0.5.0.tar.gz | shasum -a 256
    ```
 
 4. Commit that here, and copy the file to `Formula/xenith.rb` in the tap.
