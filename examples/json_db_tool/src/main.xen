@@ -156,9 +156,9 @@ function import_records(input_path: string, database_path: string) -> i32 {
         echo("imported {count} records");
         return 0;
     } catch (error) {
-        if (statement != 0i64) { ignore_finalize(statement); }
-        if (transaction) { ignore_rollback(database); }
-        if (database != 0i64) { ignore_close(database); }
+        if (statement != 0i64) ignore_finalize(statement);
+        if (transaction) ignore_rollback(database);
+        if (database != 0i64) ignore_close(database);
         echo("import failed");
         echo(error.message);
         return 1;
@@ -182,8 +182,8 @@ function list_records(database_path: string) -> i32 {
         database = 0i64;
         return 0;
     } catch (error) {
-        if (statement != 0i64) { ignore_finalize(statement); }
-        if (database != 0i64) { ignore_close(database); }
+        if (statement != 0i64) ignore_finalize(statement);
+        if (database != 0i64) ignore_close(database);
         echo("list failed");
         echo(error.message);
         return 1;
@@ -215,8 +215,8 @@ function export_records(database_path: string, output_path: string) -> i32 {
         echo("exported {count} records");
         return 0;
     } catch (error) {
-        if (statement != 0i64) { ignore_finalize(statement); }
-        if (database != 0i64) { ignore_close(database); }
+        if (statement != 0i64) ignore_finalize(statement);
+        if (database != 0i64) ignore_close(database);
         echo("export failed");
         echo(error.message);
         return 1;
