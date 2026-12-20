@@ -13,7 +13,7 @@ use cranelift_codegen::{
     settings,
 };
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
-use cranelift_module::{DataDescription, FuncId, Linkage, Module, default_libcall_names};
+use cranelift_module::{DataDescription, DataId, FuncId, Linkage, Module, default_libcall_names};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 use std::{
     collections::{HashMap, HashSet},
@@ -62,6 +62,7 @@ fn emit_object_on_this_thread(program: &TypedProgram, output: &Path) -> Result<(
         ObjectBuilder::new(isa, "xenith", default_libcall_names())
             .map_err(|e| NativeError::not_implemented(e.to_string()))?,
     );
+    ERROR_SOURCES.with(|sources| sources.borrow_mut().clear());
     let mut synthetic = Vec::new();
     let mut closure_captures = HashMap::new();
     for f in &program.0.functions {
@@ -626,96 +627,10 @@ fn emit(
         b.append_block_params_for_function_params(block);
         b.switch_to_block(block);
         b.seal_block(block);
-        let source_data = m
-            .declare_data(
-                &format!(
-                    "xenith_source_{}",
-                    STRING_ID.fetch_add(1, Ordering::Relaxed)
-                ),
-                Linkage::Local,
-                true,
-                false,
-            )
-            .map_err(|e| NativeError::not_implemented(e.to_string()))?;
-        let mut source_description = DataDescription::new();
-        source_description.define(source.as_bytes().to_vec().into_boxed_slice());
-        m.define_data(source_data, &source_description)
-            .map_err(|e| NativeError::not_implemented(e.to_string()))?;
-        let source_global = m.declare_data_in_func(source_data, b.func);
-        let source_pointer = b
-            .ins()
-            .symbol_value(m.target_config().pointer_type(), source_global);
-        let source_length = b.ins().iconst(types::I64, source.len() as i64);
-        let _ = runtime_call(
-            &mut b,
-            m,
-            "xenith_error_set_source",
-            vec![AbiParam::new(types::I64), AbiParam::new(types::I64)],
-            vec![],
-            &[source_pointer, source_length],
-        );
-        let file_data = m
-            .declare_data(
-                &format!("xenith_file_{}", STRING_ID.fetch_add(1, Ordering::Relaxed)),
-                Linkage::Local,
-                true,
-                false,
-            )
-            .map_err(|e| NativeError::not_implemented(e.to_string()))?;
-        let mut file_description = DataDescription::new();
-        file_description.define(file.as_bytes().to_vec().into_boxed_slice());
-        m.define_data(file_data, &file_description)
-            .map_err(|e| NativeError::not_implemented(e.to_string()))?;
-        let file_global = m.declare_data_in_func(file_data, b.func);
-        let file_pointer = b
-            .ins()
-            .symbol_value(m.target_config().pointer_type(), file_global);
-        let file_length = b.ins().iconst(types::I64, file.len() as i64);
-        let _ = runtime_call(
-            &mut b,
-            m,
-            "xenith_error_set_file",
-            vec![AbiParam::new(types::I64), AbiParam::new(types::I64)],
-            vec![],
-            &[file_pointer, file_length],
-        );
-        let function_data = m
-            .declare_data(
-                &format!(
-                    "xenith_function_{}",
-                    STRING_ID.fetch_add(1, Ordering::Relaxed)
-                ),
-                Linkage::Local,
-                true,
-                false,
-            )
-            .map_err(|e| NativeError::not_implemented(e.to_string()))?;
-        let mut function_description = DataDescription::new();
-        function_description.define(f.name.as_bytes().to_vec().into_boxed_slice());
-        m.define_data(function_data, &function_description)
-            .map_err(|e| NativeError::not_implemented(e.to_string()))?;
-        let function_global = m.declare_data_in_func(function_data, b.func);
-        let function_pointer = b
-            .ins()
-            .symbol_value(m.target_config().pointer_type(), function_global);
-        let function_length = b.ins().iconst(types::I64, f.name.len() as i64);
-        let _ = runtime_call(
-            &mut b,
-            m,
-            "xenith_error_set_function",
-            vec![AbiParam::new(types::I64), AbiParam::new(types::I64)],
-            vec![],
-            &[function_pointer, function_length],
-        );
-        let function_offset = b.ins().iconst(types::I64, f.span.start as i64);
-        let _ = runtime_call(
-            &mut b,
-            m,
-            "xenith_error_set_offset",
-            vec![AbiParam::new(types::I64)],
-            vec![],
-            &[function_offset],
-        );
+        ERROR_SITES.with(|sites| sites.borrow_mut().clear());
+        let function = error_function(m, source, file, &f.name)?;
+        ERROR_FUNCTION.with(|current| current.set(Some(function)));
+        locate_errors(f.span);
         let incoming = b.block_params(block).to_vec();
         let return_area = indirect_return(&f.result, l).then(|| incoming[0]);
         FUNCTION_EXIT.with(|exit| {
@@ -770,6 +685,7 @@ fn emit(
         }
         let mut loops = Vec::new();
         for s in &f.body {
+            let raises = unchecked_raises();
             match s {
                 Stmt::Stop | Stmt::Skip => {
                     unreachable!("loop control is checked before native lowering")
@@ -906,7 +822,7 @@ fn emit(
                     break;
                 }
             }
-            emit_error_check(&mut b, &vals, None, m, l);
+            emit_needed_error_check(&mut b, &vals, raises, m, l);
         }
         FUNCTION_EXIT.with(|exit| exit.borrow_mut().take());
         b.finalize();
@@ -917,6 +833,128 @@ fn emit(
     Ok(())
 }
 type Values = HashMap<String, (Vec<Value>, Type)>;
+
+// Errors are located when they happen, not before. Every place that can raise
+// has a constant `XenithErrorSite` in the program's data, and the generated code
+// only points the runtime at it. The runtime works out the line and column if an
+// error is raised.
+
+thread_local! {
+    /// The source and file data of each module in the object, by file name.
+    static ERROR_SOURCES: std::cell::RefCell<HashMap<String, (DataId, DataId)>> =
+        std::cell::RefCell::new(HashMap::new());
+    /// The `XenithErrorFunction` of the function being lowered.
+    static ERROR_FUNCTION: std::cell::Cell<Option<DataId>> = const { std::cell::Cell::new(None) };
+    /// The `XenithErrorSite`s of the function being lowered, by offset.
+    static ERROR_SITES: std::cell::RefCell<HashMap<usize, DataId>> =
+        std::cell::RefCell::new(HashMap::new());
+    /// The source offset that an error raised by the code being lowered has.
+    static ERROR_OFFSET: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// How many operations that can raise were lowered without a check after them.
+    static UNCHECKED_RAISES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Errors raised from here on belong to `span`. `lower` restores the previous
+/// location, so an operand doesn't affect the location of its operator.
+fn locate_errors(span: Span) {
+    // Statements the compiler writes itself have no location of their own.
+    if span.end > 0 {
+        ERROR_OFFSET.with(|offset| offset.set(span.start));
+    }
+}
+
+fn note_raise() {
+    UNCHECKED_RAISES.with(|raises| raises.set(raises.get() + 1));
+}
+
+fn constant_data(
+    m: &mut ObjectModule,
+    kind: &str,
+    define: impl FnOnce(&mut ObjectModule, &mut DataDescription),
+) -> Result<DataId, NativeError> {
+    let name = format!("xenith_{kind}_{}", STRING_ID.fetch_add(1, Ordering::Relaxed));
+    let id = m
+        .declare_data(&name, Linkage::Local, false, false)
+        .map_err(|e| NativeError::not_implemented(e.to_string()))?;
+    let mut data = DataDescription::new();
+    define(m, &mut data);
+    m.define_data(id, &data)
+        .map_err(|e| NativeError::not_implemented(e.to_string()))?;
+    Ok(id)
+}
+
+/// Writes a `XenithErrorFunction`: the source, file and function name, each as a
+/// pointer and a length.
+fn error_function(
+    m: &mut ObjectModule,
+    source: &str,
+    file: &str,
+    name: &str,
+) -> Result<DataId, NativeError> {
+    let text = |m: &mut ObjectModule, kind: &str, text: &str| {
+        // An object file can't hold empty data.
+        let bytes = if text.is_empty() { "\0" } else { text };
+        constant_data(m, kind, |_, data| data.define(bytes.as_bytes().into()))
+    };
+    let known = ERROR_SOURCES.with(|sources| sources.borrow().get(file).copied());
+    let (source_data, file_data) = match known {
+        Some(known) => known,
+        None => {
+            let data = (text(m, "source", source)?, text(m, "file", file)?);
+            ERROR_SOURCES.with(|sources| sources.borrow_mut().insert(file.into(), data));
+            data
+        }
+    };
+    let name_data = text(m, "function", name)?;
+    constant_data(m, "error_function", |m, data| {
+        let mut bytes = [0; 48];
+        for (index, length) in [source.len(), file.len(), name.len()].into_iter().enumerate() {
+            bytes[index * 16 + 8..][..8].copy_from_slice(&(length as u64).to_ne_bytes());
+        }
+        data.define(bytes.into());
+        data.set_align(8);
+        for (index, text) in [source_data, file_data, name_data].into_iter().enumerate() {
+            let text = m.declare_data_in_data(text, data);
+            data.write_data_addr(index as u32 * 16, text, 0);
+        }
+    })
+}
+
+/// Tells the runtime where the next error happens, if there is one.
+fn emit_error_site(b: &mut FunctionBuilder, m: &mut ObjectModule) {
+    let Some(function) = ERROR_FUNCTION.with(|function| function.get()) else {
+        return;
+    };
+    let offset = ERROR_OFFSET.with(|offset| offset.get());
+    let known = ERROR_SITES.with(|sites| sites.borrow().get(&offset).copied());
+    let site = known.unwrap_or_else(|| {
+        let site = constant_data(m, "error_site", |m, data| {
+            let mut bytes = [0; 16];
+            bytes[8..].copy_from_slice(&(offset as u64).to_ne_bytes());
+            data.define(bytes.into());
+            data.set_align(8);
+            let function = m.declare_data_in_data(function, data);
+            data.write_data_addr(0, function, 0);
+        })
+        .expect("error site definition");
+        ERROR_SITES.with(|sites| sites.borrow_mut().insert(offset, site));
+        site
+    });
+    let pointer = m.target_config().pointer_type();
+    let site = m.declare_data_in_func(site, b.func);
+    let site = b.ins().symbol_value(pointer, site);
+    let current = runtime_data(b, m, "xenith_error_site");
+    b.ins().store(MemFlags::trusted(), site, current, 0);
+}
+
+/// The address of a global variable in the runtime.
+fn runtime_data(b: &mut FunctionBuilder, m: &mut ObjectModule, name: &str) -> Value {
+    let data = m
+        .declare_data(name, Linkage::Import, true, false)
+        .expect("runtime data declaration");
+    let data = m.declare_data_in_func(data, b.func);
+    b.ins().symbol_value(m.target_config().pointer_type(), data)
+}
 
 #[derive(Clone)]
 struct InFlightArgument {
@@ -1387,15 +1425,7 @@ fn emit_panic(
     layouts: &HashMap<String, StructLayout>,
     span: Span,
 ) {
-    let location = b.ins().iconst(types::I64, span.start as i64);
-    let _ = runtime_call(
-        b,
-        m,
-        "xenith_error_set_offset",
-        vec![AbiParam::new(types::I64)],
-        vec![],
-        &[location],
-    );
+    locate_errors(span);
     let (message, _) = lower(b, value, values, ids, m, layouts);
     let code = lower(b, &Expr::String("XEN300".into()), values, ids, m, layouts).0;
     let name = lower(b, &Expr::String("Panic".into()), values, ids, m, layouts).0;
@@ -1478,6 +1508,62 @@ fn emit_error_check(
     m: &mut ObjectModule,
     layouts: &HashMap<String, StructLayout>,
 ) {
+    // `pending` is the first field of the runtime's error.
+    let error = runtime_data(b, m, "xenith_error");
+    let pending = b.ins().load(types::I8, MemFlags::trusted(), error, 0);
+    let raised = b.create_block();
+    let next = b.create_block();
+    b.set_cold_block(raised);
+    b.ins().brif(pending, raised, &[], next, &[]);
+    b.switch_to_block(raised);
+    b.seal_block(raised);
+    emit_error_exit(b, values, in_flight, m, layouts);
+    b.switch_to_block(next);
+    b.seal_block(next);
+}
+
+/// Checks for an error only if something since `raises` can have raised one that
+/// nothing has checked for yet.
+fn emit_needed_error_check(
+    b: &mut FunctionBuilder,
+    values: &Values,
+    raises: usize,
+    m: &mut ObjectModule,
+    layouts: &HashMap<String, StructLayout>,
+) {
+    if unchecked_raises() != raises {
+        emit_error_check(b, values, None, m, layouts);
+        UNCHECKED_RAISES.with(|unchecked| unchecked.set(raises));
+    }
+}
+
+fn unchecked_raises() -> usize {
+    UNCHECKED_RAISES.with(|raises| raises.get())
+}
+
+/// Lowers a condition. An error in it must not decide which way to go.
+fn lower_condition(
+    b: &mut FunctionBuilder,
+    condition: &Expr,
+    values: &Values,
+    ids: &HashMap<String, (FuncId, Type)>,
+    m: &mut ObjectModule,
+    layouts: &HashMap<String, StructLayout>,
+) -> Value {
+    let raises = unchecked_raises();
+    let condition = lower(b, condition, values, ids, m, layouts).0[0];
+    emit_needed_error_check(b, values, raises, m, layouts);
+    condition
+}
+
+/// Leaves with an error that is certainly pending. Ends the current block.
+fn emit_error_exit(
+    b: &mut FunctionBuilder,
+    values: &Values,
+    in_flight: Option<(&[Value], &Type)>,
+    m: &mut ObjectModule,
+    layouts: &HashMap<String, StructLayout>,
+) {
     let target = TRY_TARGETS.with(|targets| {
         targets
             .borrow()
@@ -1489,22 +1575,6 @@ fn emit_error_check(
             .as_ref()
             .map(|exit| (exit.is_main, exit.return_area, exit.result.clone()))
     });
-    if target.is_none() && exit.is_none() {
-        return;
-    }
-    let pending = runtime_call(
-        b,
-        m,
-        "xenith_error_pending",
-        vec![],
-        vec![AbiParam::new(types::I8)],
-        &[],
-    )[0];
-    let raised = b.create_block();
-    let next = b.create_block();
-    b.ins().brif(pending, raised, &[], next, &[]);
-    b.switch_to_block(raised);
-    b.seal_block(raised);
     if let Some((lanes, ty)) = in_flight {
         emit_release_one_with_layouts(b, lanes, ty, m, layouts);
     }
@@ -1553,9 +1623,9 @@ fn emit_error_check(
                 .collect();
             b.ins().return_(&zeros);
         }
+    } else {
+        unreachable!("errors are only checked inside functions")
     }
-    b.switch_to_block(next);
-    b.seal_block(next);
 }
 
 /// A `return`. An error raised while evaluating the returned expression goes
@@ -1784,6 +1854,7 @@ fn lower_branch(
     shadowed: &mut HashSet<String>,
 ) -> LowerFlow {
     for statement in statements {
+        let raises = unchecked_raises();
         match statement {
             Stmt::Stop => {
                 let target = loops.last_mut().expect("checked loop control has a target");
@@ -1947,7 +2018,7 @@ fn lower_branch(
                 }
             }
         }
-        emit_error_check(b, values, None, m, layouts);
+        emit_needed_error_check(b, values, raises, m, layouts);
     }
     LowerFlow::FallsThrough
 }
@@ -2170,7 +2241,7 @@ fn lower_while(
         );
         offset += value_count;
     }
-    let condition = lower(b, condition, &loop_values, ids, m, layouts).0[0];
+    let condition = lower_condition(b, condition, &loop_values, ids, m, layouts);
     b.ins()
         .brif(condition, loop_body, &[], exit, &header_values);
     b.switch_to_block(loop_body);
@@ -2300,7 +2371,7 @@ fn lower_if(
     loops: &mut Vec<LoopTarget>,
     inherited_shadows: &HashSet<String>,
 ) -> LowerFlow {
-    let condition = lower(b, condition, values, ids, m, layouts).0[0];
+    let condition = lower_condition(b, condition, values, ids, m, layouts);
     let yes = b.create_block();
     let no = b.create_block();
     let merge = b.create_block();
@@ -2443,8 +2514,11 @@ fn lower(
     m: &mut ObjectModule,
     layouts: &HashMap<String, StructLayout>,
 ) -> (Vec<Value>, Type) {
+    let raises = unchecked_raises();
+    let offset = ERROR_OFFSET.with(|offset| offset.get());
     let lowered = lower_inner(b, expression, values, ids, m, layouts);
-    let may_raise = match unlocated(expression) {
+    ERROR_OFFSET.with(|current| current.set(offset));
+    let checks = match unlocated(expression) {
         Expr::Call { .. }
         | Expr::Index { .. }
         | Expr::Interpolated(_, _)
@@ -2457,8 +2531,11 @@ fn lower(
         }
         _ => false,
     };
-    if may_raise {
+    // A check covers everything lowered before it, so an expression whose parts
+    // were all checked doesn't need another.
+    if checks && unchecked_raises() != raises {
         emit_error_check(b, values, Some((&lowered.0, &lowered.1)), m, layouts);
+        UNCHECKED_RAISES.with(|unchecked| unchecked.set(raises));
     }
     lowered
 }
@@ -2508,7 +2585,10 @@ fn lower_inner(
     l: &HashMap<String, StructLayout>,
 ) -> (Vec<Value>, Type) {
     match x {
-        Expr::Located(inner, _) => lower(b, inner, v, ids, m, l),
+        Expr::Located(inner, span) => {
+            locate_errors(*span);
+            lower(b, inner, v, ids, m, l)
+        }
         Expr::Int(n, t, _) => (vec![b.ins().iconst(flat(t, l)[0], *n)], t.clone()),
         Expr::Float(value) => (vec![b.ins().f64const(*value)], Type::Float),
         Expr::Bool(value) => (
@@ -2640,15 +2720,7 @@ fn lower_inner(
             (values, Type::Tuple(types))
         }
         Expr::Interpolated(parts, span) => {
-            let location = b.ins().iconst(types::I64, span.start as i64);
-            let _ = runtime_call(
-                b,
-                m,
-                "xenith_error_set_offset",
-                vec![AbiParam::new(types::I64)],
-                vec![],
-                &[location],
-            );
+            locate_errors(*span);
             let mut current = lower(b, &Expr::String(String::new()), v, ids, m, l).0;
             for part in parts {
                 let next = match part {
@@ -2713,15 +2785,7 @@ fn lower_inner(
             (vec![pointer, length], Type::String)
         }
         Expr::Bytes(value, span) => {
-            let location = b.ins().iconst(types::I64, span.start as i64);
-            let _ = runtime_call(
-                b,
-                m,
-                "xenith_error_set_offset",
-                vec![AbiParam::new(types::I64)],
-                vec![],
-                &[location],
-            );
+            locate_errors(*span);
             let (data, _) = lower(b, &Expr::String(value.clone()), v, ids, m, l);
             let raw = runtime_call(
                 b,
@@ -2737,15 +2801,7 @@ fn lower_inner(
             (raw, Type::Bytes)
         }
         Expr::List(elements, span) => {
-            let location = b.ins().iconst(types::I64, span.start as i64);
-            let _ = runtime_call(
-                b,
-                m,
-                "xenith_error_set_offset",
-                vec![AbiParam::new(types::I64)],
-                vec![],
-                &[location],
-            );
+            locate_errors(*span);
             let element_type = match elements.first() {
                 Some(element) => infer_lowered_type(element, v, ids, l),
                 None => unreachable!("checked"),
@@ -2812,15 +2868,7 @@ fn lower_inner(
             (vec![raw], Type::List(Box::new(element_type)))
         }
         Expr::Map(pairs, span) => {
-            let location = b.ins().iconst(types::I64, span.start as i64);
-            let _ = runtime_call(
-                b,
-                m,
-                "xenith_error_set_offset",
-                vec![AbiParam::new(types::I64)],
-                vec![],
-                &[location],
-            );
+            locate_errors(*span);
             let (key_type, value_type) = match pairs.first() {
                 Some((key, value)) => (
                     infer_lowered_type(key, v, ids, l),
@@ -2924,7 +2972,7 @@ fn lower_inner(
             }
             let zero = b.ins().iconst(flat(&ty, l)[0], 0);
             let values = b.ins().ssub_overflow(zero, values[0]);
-            (vec![checked_integer_operation(b, m, values, &ty)], ty)
+            (vec![checked_integer_operation(b, m, v, l, values)], ty)
         }
         Expr::Not(value) => {
             let value = lower(b, value, v, ids, m, l).0[0];
@@ -2974,15 +3022,7 @@ fn lower_inner(
             body,
             span,
         } => {
-            let location = b.ins().iconst(types::I64, span.start as i64);
-            let _ = runtime_call(
-                b,
-                m,
-                "xenith_error_set_offset",
-                vec![AbiParam::new(types::I64)],
-                vec![],
-                &[location],
-            );
+            locate_errors(*span);
             let name = closure_name(x);
             let callee = m.declare_func_in_func(ids[&name].0, b.func);
             let mut capture_names = HashSet::new();
@@ -3099,15 +3139,7 @@ fn lower_inner(
             unreachable!()
         }
         Expr::Index { base, index, span } => {
-            let location = b.ins().iconst(types::I64, span.start as i64);
-            let _ = runtime_call(
-                b,
-                m,
-                "xenith_error_set_offset",
-                vec![AbiParam::new(types::I64)],
-                vec![],
-                &[location],
-            );
+            locate_errors(*span);
             let (raw, collection_type) = lower(b, base, v, ids, m, l);
             let base_is_owned = projection_is_owned(base);
             let base_type = collection_type.clone();
@@ -3217,15 +3249,7 @@ fn lower_inner(
             arguments,
             span,
         } => {
-            let location = b.ins().iconst(types::I64, span.start as i64);
-            let _ = runtime_call(
-                b,
-                m,
-                "xenith_error_set_offset",
-                vec![AbiParam::new(types::I64)],
-                vec![],
-                &[location],
-            );
+            locate_errors(*span);
             if name == "range" && !ids.contains_key(name) {
                 let (start, element) = lower(b, &arguments[0], v, ids, m, l);
                 let end = lower(b, &arguments[1], v, ids, m, l).0;
@@ -5740,6 +5764,7 @@ fn lower_inner(
                 }
                 let sig_ref = b.func.dfg.signatures.push(signature);
                 let call = b.ins().call_indirect(sig_ref, v[name].0[0], &args);
+                note_raise();
                 for (lowered, ty) in temporary_arguments {
                     release_managed_with_layouts(b, &lowered, &ty, m, l);
                 }
@@ -6599,6 +6624,7 @@ fn lower_inner(
             };
             let callee = m.declare_func_in_func(ids[callee_name].0, b.func);
             let call = b.ins().call(callee, &a);
+            note_raise();
             let values = if let Some(return_buffer) = return_buffer {
                 return_layout(result_type, l)
                     .1
@@ -6710,15 +6736,7 @@ fn lower_inner(
             }
             let x = left[0];
             let y = lower(b, c, v, ids, m, l).0[0];
-            let location = b.ins().iconst(types::I64, span.start as i64);
-            let _ = runtime_call(
-                b,
-                m,
-                "xenith_error_set_offset",
-                vec![AbiParam::new(types::I64)],
-                vec![],
-                &[location],
-            );
+            locate_errors(*span);
             (
                 vec![match o {
                     '+' if ty == Type::Float => b.ins().fadd(x, y),
@@ -6727,41 +6745,17 @@ fn lower_inner(
                     '/' if ty == Type::Float => b.ins().fdiv(x, y),
                     '+' => {
                         let values = b.ins().sadd_overflow(x, y);
-                        checked_integer_operation(b, m, values, &ty)
+                        checked_integer_operation(b, m, v, l, values)
                     }
                     '-' => {
                         let values = b.ins().ssub_overflow(x, y);
-                        checked_integer_operation(b, m, values, &ty)
+                        checked_integer_operation(b, m, v, l, values)
                     }
                     '*' => {
                         let values = b.ins().smul_overflow(x, y);
-                        checked_integer_operation(b, m, values, &ty)
+                        checked_integer_operation(b, m, v, l, values)
                     }
-                    _ => {
-                        let left = if ty == Type::I32 {
-                            b.ins().sextend(types::I64, x)
-                        } else {
-                            x
-                        };
-                        let right = if ty == Type::I32 {
-                            b.ins().sextend(types::I64, y)
-                        } else {
-                            y
-                        };
-                        let quotient = runtime_call(
-                            b,
-                            m,
-                            "xenith_int_divide",
-                            vec![AbiParam::new(types::I64), AbiParam::new(types::I64)],
-                            vec![AbiParam::new(types::I64)],
-                            &[left, right],
-                        )[0];
-                        if ty == Type::I32 {
-                            b.ins().ireduce(types::I32, quotient)
-                        } else {
-                            quotient
-                        }
-                    }
+                    _ => checked_integer_division(b, m, v, l, x, y, &ty),
                 }],
                 ty,
             )
@@ -6836,6 +6830,35 @@ fn infer_lowered_type(
     }
 }
 
+/// Runtime functions that can't raise an error, or that report one.
+const NEVER_RAISE: &[&str] = &[
+    "xenith_retain",
+    "xenith_release",
+    "xenith_string_equal",
+    "xenith_list_len",
+    "xenith_map_len",
+    "xenith_echo",
+    "xenith_error_abort_if_pending",
+    "xenith_error_catch",
+    "xenith_error_clear",
+    "xenith_error_forget",
+    "xenith_error_message",
+    "xenith_error_message_len",
+    "xenith_error_code",
+    "xenith_error_code_len",
+    "xenith_error_name",
+    "xenith_error_name_len",
+    "xenith_error_hint",
+    "xenith_error_hint_len",
+    "xenith_error_function",
+    "xenith_error_function_len",
+    "xenith_error_offset_value",
+    "xenith_error_line_value",
+    "xenith_error_column_value",
+    "xenith_error_file",
+    "xenith_error_file_len",
+];
+
 fn runtime_call(
     b: &mut FunctionBuilder,
     m: &mut ObjectModule,
@@ -6844,6 +6867,11 @@ fn runtime_call(
     returns: Vec<AbiParam>,
     arguments: &[Value],
 ) -> Vec<Value> {
+    let raises = !NEVER_RAISE.contains(&name);
+    if raises {
+        emit_error_site(b, m);
+        note_raise();
+    }
     let mut signature = m.make_signature();
     signature.params = params;
     signature.returns = returns;
@@ -6969,6 +6997,18 @@ fn managed_lane_metadata(
     )
 }
 
+/// Where an expression starts, if it or its leftmost operand says so.
+fn expression_span(expression: &Expr) -> Option<Span> {
+    match expression {
+        Expr::Located(_, span)
+        | Expr::Index { span, .. }
+        | Expr::Call { span, .. }
+        | Expr::Binary(_, _, _, span) => Some(*span),
+        Expr::Field { base, .. } => expression_span(base),
+        _ => None,
+    }
+}
+
 fn lower_index_assignment(
     b: &mut FunctionBuilder,
     base: &Expr,
@@ -6979,6 +7019,9 @@ fn lower_index_assignment(
     m: &mut ObjectModule,
     layouts: &HashMap<String, StructLayout>,
 ) {
+    if let Some(span) = expression_span(base).or_else(|| expression_span(index)) {
+        locate_errors(span);
+    }
     let (raw, collection_type) = lower(b, base, values, ids, m, layouts);
     let index = lower(b, index, values, ids, m, layouts).0;
     let (element_type, pointer) = match collection_type.clone() {
@@ -7151,30 +7194,69 @@ fn lower_binding(
     }
 }
 
+/// Runs `raise` out of line when `failed` is true, and leaves with its error.
+fn raise_if(
+    b: &mut FunctionBuilder,
+    m: &mut ObjectModule,
+    values: &Values,
+    layouts: &HashMap<String, StructLayout>,
+    failed: Value,
+    raise: impl FnOnce(&mut FunctionBuilder, &mut ObjectModule),
+) {
+    let raised = b.create_block();
+    let next = b.create_block();
+    b.set_cold_block(raised);
+    b.ins().brif(failed, raised, &[], next, &[]);
+    b.switch_to_block(raised);
+    b.seal_block(raised);
+    // Leaving checks this error, so it doesn't need another check.
+    let raises = unchecked_raises();
+    raise(b, m);
+    UNCHECKED_RAISES.with(|unchecked| unchecked.set(raises));
+    emit_error_exit(b, values, None, m, layouts);
+    b.switch_to_block(next);
+    b.seal_block(next);
+}
+
 fn checked_integer_operation(
     b: &mut FunctionBuilder,
     m: &mut ObjectModule,
+    values: &Values,
+    layouts: &HashMap<String, StructLayout>,
     (value, overflow): (Value, Value),
+) -> Value {
+    raise_if(b, m, values, layouts, overflow, raise_overflow);
+    value
+}
+
+fn raise_overflow(b: &mut FunctionBuilder, m: &mut ObjectModule) {
+    let _ = runtime_call(b, m, "xenith_raise_overflow", vec![], vec![], &[]);
+}
+
+fn checked_integer_division(
+    b: &mut FunctionBuilder,
+    m: &mut ObjectModule,
+    values: &Values,
+    layouts: &HashMap<String, StructLayout>,
+    left: Value,
+    right: Value,
     ty: &Type,
 ) -> Value {
-    let widened = if *ty == Type::I32 {
-        b.ins().sextend(types::I64, value)
+    let by_zero = b.ins().icmp_imm(IntCC::Equal, right, 0);
+    raise_if(b, m, values, layouts, by_zero, |b, m| {
+        let _ = runtime_call(b, m, "xenith_raise_division_by_zero", vec![], vec![], &[]);
+    });
+    // The smallest integer has no positive counterpart.
+    let smallest = if *ty == Type::I32 {
+        i64::from(i32::MIN)
     } else {
-        value
+        i64::MIN
     };
-    let checked = runtime_call(
-        b,
-        m,
-        "xenith_overflow_value",
-        vec![AbiParam::new(types::I64), AbiParam::new(types::I8)],
-        vec![AbiParam::new(types::I64)],
-        &[widened, overflow],
-    )[0];
-    if *ty == Type::I32 {
-        b.ins().ireduce(types::I32, checked)
-    } else {
-        checked
-    }
+    let is_smallest = b.ins().icmp_imm(IntCC::Equal, left, smallest);
+    let negates = b.ins().icmp_imm(IntCC::Equal, right, -1);
+    let overflow = b.ins().band(is_smallest, negates);
+    raise_if(b, m, values, layouts, overflow, raise_overflow);
+    b.ins().sdiv(left, right)
 }
 
 pub fn link_host(object: &Path, executable: &Path) -> Result<(), NativeError> {
