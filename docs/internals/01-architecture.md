@@ -39,12 +39,27 @@ be considered safe.
 
 `codegen.rs` lowers checked functions and data layouts through Cranelift. The
 compiler writes an object file and invokes the host linker. The runtime source
-is embedded in `runtime.rs` and emitted beside the object. Calls crossing the
+is embedded in `runtime.rs`. It is compiled with optimisations the first time a
+version of the compiler builds something, and kept in the user's cache folder:
+`$XENITH_CACHE_DIR`, `$XDG_CACHE_HOME/xenith`, `~/Library/Caches/xenith` on macOS
+or `~/.cache/xenith`. Deleting it is safe. Calls crossing the
 generated-code/runtime boundary must agree on names, argument layouts, return
 layouts, and ownership conventions.
 
 SQLite support links the bundled SQLite implementation. Other operating-system
 operations are provided by runtime functions exposed through standard modules.
+
+Work that succeeds shouldn't pay for errors:
+
+- A place that can raise has a constant `XenithErrorSite` in the object, with its
+  function and source offset. The runtime finds the line and column only when an
+  error is raised.
+- Overflow, division and index checks are inline, and raise out of line in a cold
+  block that leaves the function or goes to the `catch`.
+- Runtime functions can raise unless they are listed in `NEVER_RAISE`. The
+  compiler checks for an error after them.
+- `for` over `range(...)` counts without making the list, and `items =
+  append(items, value)` grows the list in place if nothing else uses it.
 
 ## Project and module loading
 
