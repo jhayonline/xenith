@@ -48,8 +48,9 @@ For every `.xen` file and every example in the docs:
 
 - Each field of a `struct` goes on its own line. Only an empty struct is one line.
 - A struct value with many or nested fields also gets a line for each field.
-- The body of an `if`, `else` or `for` goes on its own lines. Only a short early exit
-  such as `if (done) { return; }` may be one line.
+- A body of one short statement goes on the same line, without braces:
+  `if (done) return;` or `for (brick in bricks) despawn(brick.entity);`. A longer
+  body, or one of several statements, goes in braces on its own lines.
 - Blank lines separate the steps of a function: after early exits, between groups of
   `let`s and assignments, around blocks, and before the final `return`.
 
