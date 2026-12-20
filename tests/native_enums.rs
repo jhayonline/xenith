@@ -210,3 +210,26 @@ function main() -> i32 {
     xenith::native::codegen::link_host(&object, &executable).unwrap();
     assert_eq!(std::process::Command::new(executable).status().unwrap().code(), Some(42));
 }
+
+#[test]
+fn match_arms_can_call_built_in_functions() {
+    let source = r#"
+enum Found { Items(list<i32>), Nothing }
+function main() -> i32 {
+    let found = Found::Items([1, 2, 3])
+    match (found) { Items(list) => echo("found {len(list)}")  Nothing => echo("nothing") }
+    let size = match found { Items(list) => len(list)  Nothing => 0 }
+    return size + 39
+}
+"#;
+    let directory = tempfile::tempdir().unwrap();
+    let program = xenith::native::syntax::parse(std::path::Path::new("main.xen"), source).unwrap();
+    let checked = xenith::native::check::check(&program).unwrap();
+    let object = directory.path().join("main.o");
+    xenith::native::codegen::emit_object(&checked, &object).unwrap();
+    let executable = directory.path().join("main");
+    xenith::native::codegen::link_host(&object, &executable).unwrap();
+    let output = std::process::Command::new(executable).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "found 3\n");
+    assert_eq!(output.status.code(), Some(42));
+}

@@ -2655,11 +2655,7 @@ fn lower_inner(
                 }
                 arm_values
             };
-            let first_arm_values = values_for_arm(&arms[0]);
-            let result_type = infer_lowered_type(&arms[0].body, &first_arm_values, ids, l);
-            for ty in flat(&result_type, l) {
-                b.append_block_param(merge, ty);
-            }
+            let mut result_type = None;
             for _ in arms {
                 arm_blocks.push(b.create_block());
             }
@@ -2707,11 +2703,18 @@ fn lower_inner(
                 // What a match gives is a new value, while an arm like
                 // `Some(list) => list` only borrows from the subject.
                 emit_retain_borrowed_with_layouts(b, &arm.body, &body, &body_type, m, l);
+                if result_type.is_none() {
+                    for ty in flat(&body_type, l) {
+                        b.append_block_param(merge, ty);
+                    }
+                    result_type = Some(body_type);
+                }
                 b.ins().jump(merge, &body);
                 b.seal_block(arm_blocks[index]);
             }
             b.seal_block(merge);
             b.switch_to_block(merge);
+            let result_type = result_type.expect("a match has arms");
             (b.block_params(merge).to_vec(), result_type)
         }
         Expr::Tuple(elements) => {
