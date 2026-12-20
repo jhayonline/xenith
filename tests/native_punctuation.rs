@@ -87,3 +87,48 @@ fn editors_still_get_the_program_without_punctuation() {
     assert_eq!(program.unwrap().functions.len(), 1);
     assert_eq!(errors.len(), 3);
 }
+
+#[test]
+fn packages_of_the_previous_edition_still_build() {
+    let root = tempfile::tempdir().unwrap();
+    let write = |path: &str, text: &str| {
+        let path = root.path().join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    let manifest = |name: &str, edition: &str| {
+        format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"{edition}\"\n")
+    };
+    write("old/xenith.toml", &manifest("old", "2027"));
+    write(
+        "old/src/lib.xen",
+        "export const LIMIT: i32 = 3\nexport function cap(n: i32) -> i32 {\n    if n > LIMIT { return LIMIT }\n    return n\n}\n",
+    );
+    let main = "grab { cap } from \"old\";\nfunction main() -> i32 { echo(\"{cap(9)}\"); return 0; }\n";
+    let dependency = "\n[dependencies]\nold = { path = \"../old\" }\n";
+    write("app/xenith.toml", &(manifest("app", "2028") + dependency));
+    write("app/src/main.xen", main);
+
+    let check = || {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_xenith"))
+            .arg("run")
+            .current_dir(root.path().join("app"))
+            .output()
+            .unwrap();
+        (
+            output.status.success(),
+            String::from_utf8(output.stdout).unwrap(),
+            String::from_utf8(output.stderr).unwrap(),
+        )
+    };
+    let (ok, out, err) = check();
+    assert!(ok && out.ends_with("3\n"), "{out}{err}");
+
+    // The program itself follows its own edition.
+    write("app/src/main.xen", &main.replace(';', ""));
+    let (ok, _, err) = check();
+    assert!(!ok && err.contains(MISSING_SEMICOLON), "{err}");
+    write("app/xenith.toml", &(manifest("app", "2027") + dependency));
+    let (ok, out, err) = check();
+    assert!(ok && out.ends_with("3\n"), "{out}{err}");
+}

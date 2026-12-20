@@ -241,7 +241,7 @@ fn load_module(
     } else {
         fs::read_to_string(&path).map_err(NativeError::io)?
     };
-    let mut parsed = syntax::parse(&path, &source)
+    let mut parsed = parse_module(&path, &source)
         .map_err(|e| NativeError::diagnostics(path.clone(), source.clone(), e))?;
     if !root {
         keep_private_declarations(&mut parsed, &path);
@@ -1148,7 +1148,36 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// The newest language edition this compiler understands. A change that could
 /// stop an existing program from compiling ships behind a new edition, so a
 /// project keeps compiling with every later compiler of its edition.
-pub const EDITION: &str = "2027";
+pub const EDITION: &str = "2028";
+
+/// The first edition in which `;` and the parentheses around conditions are required.
+const PUNCTUATION_EDITION: u32 = 2028;
+
+/// Parse a file by the rules of the edition its package is written for. A file without
+/// a package, or in one that names no edition, follows the newest rules.
+pub fn parse_module(path: &Path, source: &str) -> Result<syntax::Program, Vec<syntax::Diagnostic>> {
+    let (program, mut errors) = syntax::parse_recovering(path, source);
+    if !errors.is_empty() && edition_of(path).is_some_and(|year| year < PUNCTUATION_EDITION) {
+        errors.retain(|error| {
+            ![syntax::MISSING_SEMICOLON, syntax::MISSING_PARENTHESES]
+                .contains(&error.message.as_str())
+        });
+    }
+    match program {
+        Some(program) if errors.is_empty() => Ok(program),
+        _ => Err(errors),
+    }
+}
+
+fn edition_of(path: &Path) -> Option<u32> {
+    let manifest = path
+        .ancestors()
+        .skip(1)
+        .map(|folder| folder.join("xenith.toml"))
+        .find(|manifest| manifest.is_file())?;
+    let table: toml::Table = fs::read_to_string(manifest).ok()?.parse().ok()?;
+    table.get("package")?.get("edition")?.as_str()?.parse().ok()
+}
 
 /// Refuse a project written for an edition newer than this compiler, so an
 /// old compiler says so instead of failing on syntax it has never seen.

@@ -11,7 +11,7 @@ fn project(root: &Path, files: &[(&str, &str)]) {
     fs::create_dir_all(root.join("src")).unwrap();
     fs::write(
         root.join("xenith.toml"),
-        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2027\"\n",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2028\"\n",
     )
     .unwrap();
     for (file, source) in files {

@@ -21,7 +21,7 @@ fn project(directory: &Path, main: &str) -> PathBuf {
     fs::create_dir_all(root.join("src")).unwrap();
     fs::write(
         root.join("xenith.toml"),
-        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2027\"\n",
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2028\"\n",
     )
     .unwrap();
     fs::write(root.join("src/main.xen"), main).unwrap();
@@ -141,7 +141,7 @@ fn version_names_the_compiler_and_its_edition() {
         assert!(output.status.success());
         assert_eq!(
             String::from_utf8_lossy(&output.stdout),
-            format!("xenith {} (edition 2027)\n", env!("CARGO_PKG_VERSION"))
+            format!("xenith {} (edition 2028)\n", env!("CARGO_PKG_VERSION"))
         );
     }
 }
@@ -158,7 +158,7 @@ fn a_project_for_a_newer_edition_is_refused_clearly() {
     let output = xenith(&root, &["build"]);
     assert_eq!(output.status.code(), Some(2));
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("edition 2031") && stderr.contains("supports editions up to 2027"), "{stderr}");
+    assert!(stderr.contains("edition 2031") && stderr.contains("supports editions up to 2028"), "{stderr}");
 
     fs::write(root.join("xenith.toml"), "[package]\nname = \"app\"\nedition = \"latest\"\n").unwrap();
     let stderr = String::from_utf8_lossy(&xenith(&root, &["check"]).stderr).into_owned();

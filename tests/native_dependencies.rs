@@ -12,7 +12,7 @@ use std::{
 /// files under `src/`.
 fn package(root: &Path, name: &str, dependencies: &[(&str, &str)], files: &[(&str, &str)]) -> PathBuf {
     fs::create_dir_all(root.join("src")).unwrap();
-    let mut manifest = format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2027\"\n");
+    let mut manifest = format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2028\"\n");
     if !dependencies.is_empty() {
         manifest.push_str("\n[dependencies]\n");
         for (dependency, path) in dependencies {

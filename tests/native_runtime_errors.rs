@@ -5,7 +5,7 @@ use std::{fs, path::Path, process::Command};
 
 fn build(root: &Path, files: &[(&str, &str)]) -> std::path::PathBuf {
     fs::create_dir_all(root.join("src")).unwrap();
-    fs::write(root.join("xenith.toml"), "[package]\nname = \"app\"\nedition = \"2027\"\n").unwrap();
+    fs::write(root.join("xenith.toml"), "[package]\nname = \"app\"\nedition = \"2028\"\n").unwrap();
     for (name, source) in files {
         fs::write(root.join("src").join(name), source).unwrap();
     }

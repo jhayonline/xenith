@@ -71,7 +71,7 @@ impl Backend {
 
     async fn refresh(&self, uri: Url, text: String, version: i32) {
         let current_path = uri.to_file_path().unwrap_or_default();
-        if let Err(errors) = syntax::parse(&current_path, &text) {
+        if let Err(errors) = project::parse_module(&current_path, &text) {
             let items = errors
                 .into_iter()
                 .map(|error| to_lsp(&text, error))
@@ -177,7 +177,7 @@ fn diagnostics(
     let path = uri
         .to_file_path()
         .unwrap_or_else(|_| PathBuf::from("<buffer>"));
-    match syntax::parse(&path, source) {
+    match project::parse_module(&path, source) {
         Ok(_) => {}
         Err(errors) => {
             return (vec![diagnostic_set(path, source, errors)], None);
