@@ -41,7 +41,11 @@ fn the_task_tracker_keeps_tasks() {
         .current_dir(&project)
         .output()
         .unwrap();
-    assert!(build.status.success(), "{}", String::from_utf8_lossy(&build.stderr));
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
 
     let run = |arguments: &[&str]| -> Output {
         Command::new(project.join("target/host/debug/task_tracker"))
@@ -56,5 +60,8 @@ fn the_task_tracker_keeps_tasks() {
     assert_eq!(run(&["done", "one"]).status.code(), Some(2));
 
     let list = run(&["list"]);
-    assert_eq!(String::from_utf8_lossy(&list.stdout), "[x] 1: first\n[ ] 2: second\n");
+    assert_eq!(
+        String::from_utf8_lossy(&list.stdout),
+        "[x] 1: first\n[ ] 2: second\n"
+    );
 }
