@@ -16,10 +16,14 @@ Items 1–16 shipped in 0.2.0 and the config style (items 17 and 18) in 0.3.0.
 0.4.0 adds what the first real configs asked for (items 19–23): modifiers as a
 `Mod` enum, suggestions for misspelled fields, top-level `const`, `flat_map`
 for building bind lists, and editor support for all of it. See "How configs
-are written (Xenith 0.4.0)" below. Install or upgrade with
+are written (edition 2028)" below. Install or upgrade with
 `brew install jhayonline/xenith/xenith` (or `brew upgrade xenith`), then run
-`xenith doctor` to check the toolchain. Require `xenith >= 0.4.0`, and write
-`edition = "2027"` in the config's `xenith.toml`.
+`xenith doctor` to check the toolchain.
+
+**Xenith 0.5.0 adds edition 2028 (2026-12-20)**, in which `grab`, `const` and
+statements end with `;`, and the conditions of `if` and `while` are in
+parentheses. Configs and libraries that say `edition = "2027"` still build as
+they are. Write new ones with `edition = "2028"` and require `xenith >= 0.5.0`.
 
 ### What OsXLand needs to know
 
@@ -93,12 +97,12 @@ One limit to design around: a string literal cannot appear inside `{…}` in an
 interpolated string, so `"{join(names, ", ")}"` does not compile. Put the
 separator in a variable first.
 
-### How configs are written (Xenith 0.4.0)
+### How configs are written (edition 2028)
 
 The owner chose this config style. Items 17 and 18 arrived in 0.3.0; `const`,
-`flat_map` and method calls on lists arrived in 0.4.0, which this example
-needs, so require `xenith >= 0.4.0`. Check with `xenith --version`, which
-prints `xenith 0.4.0 (edition 2027)`.
+`flat_map` and method calls on lists arrived in 0.4.0. The example uses edition
+2028, so require `xenith >= 0.5.0`. Check with `xenith --version`, which
+prints `xenith 0.5.0 (edition 2028)`.
 
 **The syntax.** The whole config is one `Config` value handed to `emit`:
 
@@ -707,7 +711,7 @@ binds instead of joining two with `+`. A mistyped variant is still caught
 
 Items 1–16 shipped in Xenith 0.2.0, items 17 and 18, the config style, in
 0.3.0, and items 19–23 in 0.4.0 (`brew install jhayonline/xenith/xenith`).
-OsXLand should require `xenith >= 0.4.0` with `edition = "2027"`. Nothing on
+OsXLand should require `xenith >= 0.5.0` with `edition = "2028"`. Nothing on
 this list is open.
 
 | #   | Feature                                                         | Status                     |
