@@ -834,6 +834,11 @@ fn namespace_expr(
             namespace_expr(base, namespace, exported_functions, exported_types);
             namespace_expr(index, namespace, exported_functions, exported_types);
         }
+        Expr::Conditional { condition, then, otherwise } => {
+            namespace_expr(condition, namespace, exported_functions, exported_types);
+            namespace_expr(then, namespace, exported_functions, exported_types);
+            namespace_expr(otherwise, namespace, exported_functions, exported_types);
+        }
         Expr::Neg(value) | Expr::Not(value) => {
             namespace_expr(value, namespace, exported_functions, exported_types);
         }

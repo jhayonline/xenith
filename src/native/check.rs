@@ -813,6 +813,7 @@ fn infer_generic_expr(
             enum_name: name, ..
         } => Some(Type::Named(name.clone())),
         Expr::Field { .. } => None,
+        Expr::Conditional { then, .. } => infer_generic_expr(then, env, signatures),
         Expr::Neg(e) | Expr::Not(e) => infer_generic_expr(e, env, signatures),
         Expr::Logical(_, _, _) | Expr::Compare(_, _, _) => Some(Type::Bool),
         Expr::Binary(left, _, _, _) => infer_generic_expr(left, env, signatures),
@@ -1040,6 +1041,11 @@ fn substitute_expr(expr: &mut Expr, substitutions: &HashMap<String, Type>) {
         Expr::Index { base, index, .. } => {
             substitute_expr(base, substitutions);
             substitute_expr(index, substitutions);
+        }
+        Expr::Conditional { condition, then, otherwise } => {
+            substitute_expr(condition, substitutions);
+            substitute_expr(then, substitutions);
+            substitute_expr(otherwise, substitutions);
         }
         Expr::Neg(e) | Expr::Not(e) => substitute_expr(e, substitutions),
         Expr::Logical(a, _, b) | Expr::Compare(a, _, b) | Expr::Binary(a, _, b, _) => {
@@ -1497,6 +1503,17 @@ fn specialize_expr(
         Expr::Not(e) => Expr::Not(Box::new(specialize_expr(
             e, env, generic, signatures, cache, generated, errors,
         ))),
+        Expr::Conditional { condition, then, otherwise } => Expr::Conditional {
+            condition: Box::new(specialize_expr(
+                condition, env, generic, signatures, cache, generated, errors,
+            )),
+            then: Box::new(specialize_expr(
+                then, env, generic, signatures, cache, generated, errors,
+            )),
+            otherwise: Box::new(specialize_expr(
+                otherwise, env, generic, signatures, cache, generated, errors,
+            )),
+        },
         Expr::Logical(a, op, b) => Expr::Logical(
             Box::new(specialize_expr(
                 a, env, generic, signatures, cache, generated, errors,
@@ -3361,6 +3378,9 @@ fn expr(
             }
             Some(Type::Bool)
         }
+        Expr::Conditional { condition, then, otherwise } => {
+            conditional_type(condition, then, otherwise, None, names, signatures, layouts, errors)
+        }
         Expr::Logical(left, operator, right) => {
             let left_type = expr(left, names, signatures, layouts, errors);
             if left_type != Some(Type::Bool) {
@@ -4252,6 +4272,9 @@ fn expect_type(
     layouts: &HashMap<String, StructLayout>,
     errors: &mut Vec<Diagnostic>,
 ) -> Option<Type> {
+    if let Expr::Conditional { condition, then, otherwise } = unlocated(expression) {
+        return conditional_type(condition, then, otherwise, expected, names, signatures, layouts, errors);
+    }
     if expected == Some(&Type::I64) && flexible_integer(expression) {
         widen_literals(expression);
         return Some(Type::I64);
@@ -4286,6 +4309,58 @@ fn expect_type(
         }
         _ => expr(expression, names, signatures, layouts, errors),
     }
+}
+
+/// The type of `condition ? then : otherwise`. Both values have one type, which
+/// the place it is used in may give: `let key: Key = held ? A : B`. A value that
+/// is only an integer literal takes the other value's type.
+#[allow(clippy::too_many_arguments)]
+fn conditional_type(
+    condition: &Expr,
+    then: &Expr,
+    otherwise: &Expr,
+    expected: Option<&Type>,
+    names: &HashMap<String, (Type, bool)>,
+    signatures: &HashMap<String, FunctionSignature>,
+    layouts: &HashMap<String, StructLayout>,
+    errors: &mut Vec<Diagnostic>,
+) -> Option<Type> {
+    let condition_type = expr(condition, names, signatures, layouts, errors);
+    if condition_type.is_some() && condition_type != Some(Type::Bool) {
+        errors.push(Diagnostic {
+            message: format!(
+                "the condition of `? :` must be `bool`, found `{}`",
+                display_optional_type(condition_type.as_ref())
+            ),
+            span: expression_span(condition),
+        });
+    }
+    let swapped = expected.is_none() && flexible_integer(then);
+    let (first, second) = if swapped { (otherwise, then) } else { (then, otherwise) };
+    let first_type = expect_type(first, expected, names, signatures, layouts, errors);
+    let second_type = expect_type(
+        second,
+        expected.or(first_type.as_ref()),
+        names,
+        signatures,
+        layouts,
+        errors,
+    );
+    if let (Some(first_type), Some(second_type)) = (&first_type, &second_type)
+        && first_type != second_type
+    {
+        let (then_type, otherwise_type) =
+            if swapped { (second_type, first_type) } else { (first_type, second_type) };
+        errors.push(Diagnostic {
+            message: format!(
+                "both values of `? :` must have the same type, found `{}` and `{}`",
+                super::analyzer::display_type(then_type),
+                super::analyzer::display_type(otherwise_type),
+            ),
+            span: expression_span(second),
+        });
+    }
+    first_type
 }
 
 /// Type one part of a literal against the type its place requires.
@@ -4718,6 +4793,7 @@ pub(crate) fn visit_expr_post_mut(expression: &mut Expr, visit: &mut dyn FnMut(&
 pub(super) fn children_mut(expression: &mut Expr) -> Vec<&mut Expr> {
     match expression {
         Expr::Located(inner, _) | Expr::Neg(inner) | Expr::Not(inner) => vec![&mut **inner],
+        Expr::Conditional { condition, then, otherwise } => vec![&mut **condition, &mut **then, &mut **otherwise],
         Expr::Field { base, .. } => vec![&mut **base],
         Expr::Closure { body, .. } => vec![&mut **body],
         Expr::Interpolated(parts, _) => parts
@@ -5270,6 +5346,11 @@ fn collect_expr_names(expression: &Expr, names: &mut HashSet<String>) {
         Expr::Index { base, index, .. } => {
             collect_expr_names(base, names);
             collect_expr_names(index, names);
+        }
+        Expr::Conditional { condition, then, otherwise } => {
+            collect_expr_names(condition, names);
+            collect_expr_names(then, names);
+            collect_expr_names(otherwise, names);
         }
         Expr::Neg(value) | Expr::Not(value) => collect_expr_names(value, names),
         Expr::Interpolated(parts, _) => {

@@ -208,6 +208,12 @@ pub enum Expr {
     Neg(Box<Expr>),
     Not(Box<Expr>),
     Logical(Box<Expr>, String, Box<Expr>),
+    /// `condition ? then : otherwise`
+    Conditional {
+        condition: Box<Expr>,
+        then: Box<Expr>,
+        otherwise: Box<Expr>,
+    },
     Compare(Box<Expr>, String, Box<Expr>),
     Binary(Box<Expr>, char, Box<Expr>, Span),
     Located(Box<Expr>, Span),
@@ -357,7 +363,7 @@ fn lex(source: &str) -> Vec<Token> {
                     span: Span::new(word_start, index),
                 });
             }
-        } else if "{}[](),:;=+-*/.<>!&|".contains(c) {
+        } else if "{}[](),:;=+-*/.<>!&|?".contains(c) {
             if !word.is_empty() {
                 out.push(Token {
                     text: std::mem::take(&mut word),
@@ -1284,7 +1290,7 @@ impl Parser {
     }
     fn expr(&mut self) -> Result<Expr, Vec<Diagnostic>> {
         let start = self.location().start;
-        let expression = self.logical_or()?;
+        let expression = self.conditional()?;
         let end = self.previous_location().end;
         Ok(Expr::Located(
             Box::new(expression),
@@ -1338,6 +1344,26 @@ impl Parser {
             }
         }
         false
+    }
+    /// `condition ? then : otherwise`. Both values are full expressions, so
+    /// `a ? b : c ? d : e` reads as `a ? b : (c ? d : e)`.
+    fn conditional(&mut self) -> Result<Expr, Vec<Diagnostic>> {
+        let start = self.location().start;
+        let condition = self.logical_or()?;
+        if self.peek() != Some("?") {
+            return Ok(condition);
+        }
+        let end = self.previous_location().end;
+        let condition = Expr::Located(Box::new(condition), Span::new(start, end.max(start)));
+        self.take();
+        let then = self.expr()?;
+        self.need(":")?;
+        let otherwise = self.expr()?;
+        Ok(Expr::Conditional {
+            condition: Box::new(condition),
+            then: Box::new(then),
+            otherwise: Box::new(otherwise),
+        })
     }
     fn logical_or(&mut self) -> Result<Expr, Vec<Diagnostic>> {
         let mut left = self.logical_and()?;
@@ -2162,6 +2188,11 @@ fn genericize_expr(expression: &mut Expr, names: &std::collections::HashSet<Stri
         Expr::Index { base, index, .. } => {
             genericize_expr(base, names);
             genericize_expr(index, names);
+        }
+        Expr::Conditional { condition, then, otherwise } => {
+            genericize_expr(condition, names);
+            genericize_expr(then, names);
+            genericize_expr(otherwise, names);
         }
         Expr::Neg(value) | Expr::Not(value) => genericize_expr(value, names),
         Expr::Logical(left, _, right)

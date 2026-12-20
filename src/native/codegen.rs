@@ -428,6 +428,7 @@ fn capture_expr_type(
             capture_expr_type(value, scope, signatures, layouts)
         }
         Expr::Not(_) | Expr::Compare(_, _, _) | Expr::Logical(_, _, _) => Some(Type::Bool),
+        Expr::Conditional { then, .. } => capture_expr_type(then, scope, signatures, layouts),
         Expr::Match { arms, .. } => {
             capture_expr_type(&arms.first()?.body, scope, signatures, layouts)
         }
@@ -513,6 +514,11 @@ fn collect_closure_expr(
             collect_closure_expr(base, out, captures, scope);
             collect_closure_expr(index, out, captures, scope);
         }
+        Expr::Conditional { condition, then, otherwise } => {
+            collect_closure_expr(condition, out, captures, scope);
+            collect_closure_expr(then, out, captures, scope);
+            collect_closure_expr(otherwise, out, captures, scope);
+        }
         Expr::Neg(value) | Expr::Not(value) => collect_closure_expr(value, out, captures, scope),
         Expr::Logical(left, _, right)
         | Expr::Compare(left, _, right)
@@ -581,6 +587,11 @@ fn collect_names(expression: &Expr, names: &mut HashSet<String>) {
         Expr::Index { base, index, .. } => {
             collect_names(base, names);
             collect_names(index, names);
+        }
+        Expr::Conditional { condition, then, otherwise } => {
+            collect_names(condition, names);
+            collect_names(then, names);
+            collect_names(otherwise, names);
         }
         Expr::Neg(value) | Expr::Not(value) => collect_names(value, names),
         Expr::Logical(left, _, right)
@@ -3438,6 +3449,32 @@ fn lower_inner(
             let zero = b.ins().iconst(flat(&ty, l)[0], 0);
             let values = b.ins().ssub_overflow(zero, values[0]);
             (vec![checked_integer_operation(b, m, v, l, values)], ty)
+        }
+        Expr::Conditional { condition, then, otherwise } => {
+            let condition = lower(b, condition, v, ids, m, l).0[0];
+            let then_block = b.create_block();
+            let otherwise_block = b.create_block();
+            let merge = b.create_block();
+            b.ins().brif(condition, then_block, &[], otherwise_block, &[]);
+            let mut result_type = None;
+            for (block, branch) in [(then_block, then), (otherwise_block, otherwise)] {
+                b.switch_to_block(block);
+                b.seal_block(block);
+                let (values, ty) = lower(b, branch, v, ids, m, l);
+                // Like a match arm, a value that only borrows is retained, so
+                // `? :` always gives a new value.
+                emit_retain_borrowed_with_layouts(b, branch, &values, &ty, m, l);
+                if result_type.is_none() {
+                    for lane in flat(&ty, l) {
+                        b.append_block_param(merge, lane);
+                    }
+                    result_type = Some(ty);
+                }
+                b.ins().jump(merge, &values);
+            }
+            b.seal_block(merge);
+            b.switch_to_block(merge);
+            (b.block_params(merge).to_vec(), result_type.expect("`? :` has two values"))
         }
         Expr::Not(value) => {
             let value = lower(b, value, v, ids, m, l).0[0];
@@ -7228,6 +7265,7 @@ fn infer_lowered_type(
                 .1
                 .clone()
         }
+        Expr::Conditional { then, .. } => infer_lowered_type(then, values, ids, layouts),
         Expr::Neg(value) | Expr::Not(value) => infer_lowered_type(value, values, ids, layouts),
         Expr::Logical(_, _, _) | Expr::Compare(_, _, _) => Type::Bool,
         Expr::Binary(left, _, _, _) => infer_lowered_type(left, values, ids, layouts),
