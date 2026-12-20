@@ -25,6 +25,30 @@ Variables can infer their type, and `let mut` declares a reassignable binding:
 let label: string = "items"
 let mut count = 0
 count = count + 1
+count += 1
+```
+
+`+=`, `-=`, `*=` and `/=` also work on fields and elements. The variable that holds
+them must be `mut`:
+
+```xenith
+let mut player = Player { name: "Ama", position: Point { x: 0.0, y: 0.0 } }
+player.position.x += 1.5
+scores[0] -= 10
+```
+
+A function can change a variable of its caller through a `mut` parameter. It works on a
+copy, which replaces the caller's value when the function returns. If it panics, nothing
+changes. Such a call needs a statement of its own, so that changes are easy to spot. A
+function that returns nothing needs no result type:
+
+```xenith
+function move(mut player: Player, seconds: float) {
+    player.position.x += player.speed * seconds
+}
+
+move(player, 0.5)
+player.move(0.5)
 ```
 
 Types are explicit where inference is not enough. `i32`, `i64`, `float`,
@@ -232,6 +256,23 @@ The standard modules currently offer `std::fs`, `std::env`, `std::config`,
 `std::json`, `std::db`, `std::net`, `std::time`, `std::random`, and
 `std::text`. See
 [standard modules](20-standard-library.md).
+
+## Libraries
+
+A project whose `main.xen` has no `main` but exports functions is a library. `xenith build`
+turns it into a shared library, which a program in another language can load. Functions
+declared with `external` come from that program:
+
+```xenith
+external function play_sound(name: string)
+
+export function hit(mut lives: i32) {
+    lives -= 1
+    play_sound("hit")
+}
+```
+
+[Compiler architecture](../internals/01-architecture.md#libraries) explains how to load one.
 
 ## Current limits
 

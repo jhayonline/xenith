@@ -61,6 +61,29 @@ Work that succeeds shouldn't pay for errors:
 - `for` over `range(...)` counts without making the list, and `items =
   append(items, value)` grows the list in place if nothing else uses it.
 
+`mut` parameters exist only up to code generation, where `mutation.rs` turns them into
+return values. Before that, `shadow.rs` gives variables that hide others their own names.
+
+## Libraries
+
+A program without `main` that exports functions from its main file builds as a shared
+library with these symbols:
+
+| Symbol | Meaning |
+| --- | --- |
+| `const char xenith_interface[]` | JSON that lists the exported functions, the external ones and the layout of every struct |
+| `int64_t xenith_export_NAME(int64_t count, void **arguments, const int64_t *strides, void *result)` | Runs the function `count` times and returns how often it ran without an error |
+| `void (*xenith_host)(int64_t function, void **arguments, void *result)` | Set by the program that loads the library, to provide external functions |
+
+`arguments` points to each argument. After each run, an argument moves on by its stride in
+bytes, so one call can go over a whole array. `mut` parameters are written back in place. If
+the function panics, `xenith_error_message` and its siblings describe the error until
+`xenith_error_clear`.
+
+`xenith_host` gets the position of the function in `externals`. Generic external functions
+are listed once for each type they are used with. The host owns the lists and maps it is
+given. `tests/native_library.rs` shows all of this in Rust.
+
 ## Project and module loading
 
 `project.rs` locates `xenith.toml`, loads imported source and standard modules,
