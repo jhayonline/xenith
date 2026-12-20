@@ -96,6 +96,16 @@ for (brick in bricks) despawn(brick.entity);
 while (lives < 3) lives += 1;
 ```
 
+`condition ? then : otherwise` gives one of two values, and works out only the one it
+gives. Both have the same type, which the place it's used in may set, so bare variants
+and `Some(…)` work too. It nests from the right:
+
+```xenith
+let size = count > 2 ? "big" : "small";
+let key: Key = held ? Shift : Ctrl;
+let grade = score >= 90 ? "A" : score >= 80 ? "B" : "C";
+```
+
 Strings support `\"`, `\\`, `\n`, `\r`, and `\t` escapes. `{...}` inside a
 string interpolates an expression, such as `{name}`, `{bind.key}`, `{i + 1}` or
 `{len(items)}`, whose value is a `string`, `i32`, `i64`, `float` or `bool`.
