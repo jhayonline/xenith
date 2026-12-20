@@ -325,12 +325,6 @@ fn lex(source: &str) -> Vec<Token> {
                     span: Span::new(word_start, index),
                 });
             }
-        } else if c == '>' && word == "-" {
-            word.push(c);
-            out.push(Token {
-                text: std::mem::take(&mut word),
-                span: Span::new(word_start, index + c.len_utf8()),
-            });
         } else if "{}[](),:;=+-*/.<>!&|".contains(c) {
             if !word.is_empty() {
                 out.push(Token {
@@ -338,15 +332,10 @@ fn lex(source: &str) -> Vec<Token> {
                     span: Span::new(word_start, index),
                 });
             }
-            if c == '-' {
-                word_start = index;
-                word.push(c);
-            } else {
-                out.push(Token {
-                    text: c.to_string(),
-                    span: Span::new(index, index + c.len_utf8()),
-                });
-            }
+            out.push(Token {
+                text: c.to_string(),
+                span: Span::new(index, index + c.len_utf8()),
+            });
         } else {
             if word.is_empty() {
                 word_start = index;
@@ -377,7 +366,7 @@ fn lex(source: &str) -> Vec<Token> {
                 span: Span::new(out[index].span.start, out[index + 1].span.end),
             });
             index += 2;
-        } else if out[index].text == "="
+        } else if matches!(out[index].text.as_str(), "=" | "-")
             && out[index].span.end
                 == out
                     .get(index + 1)
@@ -386,7 +375,7 @@ fn lex(source: &str) -> Vec<Token> {
             && out.get(index + 1).map(|token| token.text.as_str()) == Some(">")
         {
             merged.push(Token {
-                text: "=>".into(),
+                text: format!("{}>", out[index].text),
                 span: Span::new(out[index].span.start, out[index + 1].span.end),
             });
             index += 2;
@@ -1280,7 +1269,7 @@ impl Parser {
         self.postfix(atom)
     }
     fn atom(&mut self) -> Result<Expr, Vec<Diagnostic>> {
-        let s = self.take().ok_or_else(|| {
+        let mut s = self.take().ok_or_else(|| {
             vec![Diagnostic {
                 message: "expected expression".into(),
                 span: Some(self.location()),
@@ -1320,16 +1309,22 @@ impl Parser {
             });
         }
         if s == "-" {
-            return Ok(Expr::Neg(Box::new(self.unary_operand()?)));
-        }
-        if let Some(name) = s.strip_prefix('-') {
-            if is_identifier(name) {
-                if self.tokens.get(self.i).map(String::as_str) == Some("(") {
-                    let call = self.call(name.into())?;
-                    return Ok(Expr::Neg(Box::new(self.postfix(call)?)));
-                }
-                return Ok(Expr::Neg(Box::new(self.postfix(Expr::Name(name.into()))?)));
+            let number = self
+                .peek()
+                .is_some_and(|next| next.starts_with(|c: char| c.is_ascii_digit()));
+            if !number {
+                return Ok(Expr::Neg(Box::new(self.unary_operand()?)));
             }
+            let fraction = self.tokens.get(self.i + 1).map(String::as_str) == Some(".");
+            if fraction {
+                return Ok(match self.atom()? {
+                    Expr::Float(value) => Expr::Float(-value),
+                    operand => Expr::Neg(Box::new(self.postfix(operand)?)),
+                });
+            }
+            // The smallest integers have no positive counterpart, so the sign belongs to
+            // the literal.
+            s.push_str(&self.take().expect("peeked"));
         }
         if s == "(" {
             let expression = self.expr()?;
