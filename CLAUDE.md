@@ -32,6 +32,27 @@ Imports resolve in one place, `project::resolve_import`: a declared
 the same function, so editor features see the modules a build loads. Never
 resolve an import path anywhere else.
 
+## Language changes
+
+A change to the language is finished only when these know it too:
+
+- `xenith-analyzer`: diagnostics, completion, hover, `KEYWORDS` and quick fixes
+- the Neovim syntax and indent files in `editors/nvim`
+- the standard modules, code that `check.rs` generates, `examples` and `docs/tutorial`
+
+Then run `cargo build --release`: the Neovim plugin starts that analyzer.
+
+## Xenith style
+
+For every `.xen` file and every example in the docs:
+
+- Each field of a `struct` goes on its own line. Only an empty struct is one line.
+- A struct value with many or nested fields also gets a line for each field.
+- The body of an `if`, `else` or `for` goes on its own lines. Only a short early exit
+  such as `if (done) { return; }` may be one line.
+- Blank lines separate the steps of a function: after early exits, between groups of
+  `let`s and assignments, around blocks, and before the final `return`.
+
 ## Runtime caution
 
 The generated C runtime and Cranelift lowering share ABI and memory-layout
