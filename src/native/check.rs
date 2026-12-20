@@ -135,7 +135,9 @@ fn check_with_stats(
         .iter()
         .filter(|f| f.name == "main")
         .collect();
-    if mains.len() != 1 {
+    if super::interface::is_library(&program) {
+        // Another program calls its functions.
+    } else if mains.len() != 1 {
         errors.push(Diagnostic {
             message: "expected exactly one main".into(),
             span: None,
@@ -2376,6 +2378,9 @@ fn check_function(
             });
         }
         declared.insert(parameter.name.clone());
+    }
+    if function.external {
+        return;
     }
     let mut returned = false;
     for statement in &function.body {

@@ -1,6 +1,7 @@
 use super::{
     check::{StructLayout, TypedProgram},
     error::NativeError,
+    interface,
     syntax::{Expr, Function, InterpolationPart, MatchArm, Span, Stmt, Type, unlocated},
 };
 use cranelift_codegen::{
@@ -47,6 +48,23 @@ pub fn emit_object(program: &TypedProgram, output: &Path) -> Result<(), NativeEr
 }
 
 fn emit_object_on_this_thread(program: &TypedProgram, output: &Path) -> Result<(), NativeError> {
+    let library = interface::is_library(&program.0);
+    let external_numbers: HashMap<String, i64> = interface::externals(&program.0)
+        .zip(0..)
+        .map(|(function, number)| (function.name.clone(), number))
+        .collect();
+    let description = library.then(|| {
+        interface::describe(program, |ty| {
+            let (size, lanes) = return_layout(ty, &program.2);
+            (size, lanes.into_iter().map(|(_, offset)| offset).collect())
+        })
+    });
+    let original_results: HashMap<String, Type> = program
+        .0
+        .functions
+        .iter()
+        .map(|function| (function.name.clone(), function.result.clone()))
+        .collect();
     let mut program = program.clone();
     super::shadow::separate_names(&mut program.0);
     super::mutation::write_back(&mut program);
@@ -114,6 +132,11 @@ fn emit_object_on_this_thread(program: &TypedProgram, output: &Path) -> Result<(
             .collect();
     });
     for f in &all_functions {
+        if let Some(number) = external_numbers.get(&f.name) {
+            let result = &original_results[&f.name];
+            emit_external(&mut module, f, *number, result, &ids, &program.2)?;
+            continue;
+        }
         emit(
             &mut module,
             f,
@@ -123,6 +146,17 @@ fn emit_object_on_this_thread(program: &TypedProgram, output: &Path) -> Result<(
             &f.source,
             &f.file,
         )?;
+    }
+    if let Some(description) = description {
+        for f in interface::exports(&program.0) {
+            emit_export(&mut module, f, &original_results[&f.name], &ids, &program.2)?;
+        }
+        let mut data = DataDescription::new();
+        data.define([description.as_bytes(), b"\0"].concat().into());
+        module
+            .declare_data("xenith_interface", Linkage::Export, false, false)
+            .and_then(|id| module.define_data(id, &data))
+            .map_err(|e| NativeError::not_implemented(e.to_string()))?;
     }
     fs::write(
         output,
@@ -437,6 +471,7 @@ fn collect_closure_expr(
                     source: String::new(),
                     span: Span::new(0, 0),
                     exported: false,
+                    external: false,
                     type_params: Vec::new(),
                     params: params.clone(),
                     result: result.clone(),
@@ -619,6 +654,219 @@ fn signature(m: &ObjectModule, f: &Function, l: &HashMap<String, StructLayout>) 
     }
     s
 }
+/// Emits a function that the program which loaded this library provides. It gets a
+/// pointer to each argument and one to the place for the result, and owns the lists and
+/// maps it is given.
+fn emit_external(
+    m: &mut ObjectModule,
+    f: &Function,
+    number: i64,
+    result: &Type,
+    ids: &HashMap<String, (FuncId, Type)>,
+    l: &HashMap<String, StructLayout>,
+) -> Result<(), NativeError> {
+    let mut c = m.make_context();
+    c.func.signature = signature(m, f, l);
+    let mut bc = FunctionBuilderContext::new();
+    let mut b = FunctionBuilder::new(&mut c.func, &mut bc);
+    let block = b.create_block();
+    b.append_block_params_for_function_params(block);
+    b.switch_to_block(block);
+    b.seal_block(block);
+    ERROR_SITES.with(|sites| sites.borrow_mut().clear());
+    let function = error_function(m, &f.source, &f.file, &f.name)?;
+    ERROR_FUNCTION.with(|current| current.set(Some(function)));
+    locate_errors(f.span);
+    let incoming = b.block_params(block).to_vec();
+    let return_area = indirect_return(&f.result, l).then(|| incoming[0]);
+    FUNCTION_EXIT.with(|exit| {
+        *exit.borrow_mut() = Some(FunctionExit {
+            is_main: false,
+            return_area,
+            result: f.result.clone(),
+        })
+    });
+    let slot = |b: &mut FunctionBuilder, size: u32| {
+        let data = StackSlotData::new(StackSlotKind::ExplicitSlot, size.max(8), 3);
+        let slot = b.create_sized_stack_slot(data);
+        b.ins().stack_addr(types::I64, slot, 0)
+    };
+    let mut lanes = incoming[usize::from(return_area.is_some()) + 1..].iter();
+    let arguments = slot(&mut b, f.params.len() as u32 * 8);
+    let mut changed = Vec::new();
+    for (index, parameter) in f.params.iter().enumerate() {
+        let (size, layout) = return_layout(&parameter.ty, l);
+        let place = slot(&mut b, size);
+        for (_, offset) in &layout {
+            let value = *lanes.next().expect("a value for each lane");
+            b.ins().store(MemFlags::new(), value, place, *offset);
+        }
+        b.ins().store(MemFlags::new(), place, arguments, index as i32 * 8);
+        if parameter.mutable {
+            changed.push((place, layout));
+        }
+    }
+    let (size, layout) = return_layout(result, l);
+    let place = slot(&mut b, size);
+    for (ty, offset) in &layout {
+        let zero = zero_lane(&mut b, *ty);
+        b.ins().store(MemFlags::new(), zero, place, *offset);
+    }
+    let number = b.ins().iconst(types::I64, number);
+    runtime_call(
+        &mut b,
+        m,
+        "xenith_host_call",
+        vec![AbiParam::new(types::I64); 3],
+        vec![],
+        &[number, arguments, place],
+    );
+    emit_error_check(&mut b, &HashMap::new(), None, m, l);
+    let mut results = Vec::new();
+    if *result != Type::Null {
+        results.push((place, layout));
+    }
+    results.extend(changed);
+    let values: Vec<Value> = if f.result == Type::Null {
+        vec![zero_lane(&mut b, flat(&Type::Null, l)[0])]
+    } else {
+        results
+            .into_iter()
+            .flat_map(|(place, layout)| layout.into_iter().map(move |lane| (place, lane)))
+            .map(|(place, (ty, offset))| b.ins().load(ty, MemFlags::new(), place, offset))
+            .collect()
+    };
+    if let Some(area) = return_area {
+        for (value, (_, offset)) in values.into_iter().zip(return_layout(&f.result, l).1) {
+            b.ins().store(MemFlags::new(), value, area, offset);
+        }
+        b.ins().return_(&[]);
+    } else {
+        b.ins().return_(&values);
+    }
+    FUNCTION_EXIT.with(|exit| exit.borrow_mut().take());
+    b.finalize();
+    m.define_function(ids[&f.name].0, &mut c)
+        .map_err(|e| NativeError::not_implemented(e.to_string()))
+}
+
+/// Emits `int64_t xenith_export_name(int64_t count, void **arguments, const int64_t
+/// *strides, void *result)`, which other programs can call. It runs the function `count`
+/// times, moving on by each argument's stride, and writes `mut` parameters back in place.
+/// It returns how often the function ran without an error.
+fn emit_export(
+    m: &mut ObjectModule,
+    f: &Function,
+    result: &Type,
+    ids: &HashMap<String, (FuncId, Type)>,
+    l: &HashMap<String, StructLayout>,
+) -> Result<(), NativeError> {
+    let mut c = m.make_context();
+    c.func.signature.params = vec![AbiParam::new(types::I64); 4];
+    c.func.signature.returns = vec![AbiParam::new(types::I64)];
+    c.func.signature.call_conv = m.target_config().default_call_conv;
+    let id = m
+        .declare_function(&interface::export_symbol(&f.name), Linkage::Export, &c.func.signature)
+        .map_err(|e| NativeError::not_implemented(e.to_string()))?;
+    let mut bc = FunctionBuilderContext::new();
+    let mut b = FunctionBuilder::new(&mut c.func, &mut bc);
+    let [entry, header, body, failed, next, done] = std::array::from_fn(|_| b.create_block());
+    b.append_block_params_for_function_params(entry);
+    b.switch_to_block(entry);
+    let [count, arguments, strides, result_place] =
+        std::array::from_fn(|index| b.block_params(entry)[index]);
+    let load = |b: &mut FunctionBuilder, from: Value, index: usize| {
+        b.ins().load(types::I64, MemFlags::new(), from, index as i32 * 8)
+    };
+    let mut start = vec![b.ins().iconst(types::I64, 0)];
+    let mut steps = vec![b.ins().iconst(types::I64, 1)];
+    for index in 0..f.params.len() {
+        start.push(load(&mut b, arguments, index));
+        steps.push(load(&mut b, strides, index));
+    }
+    for _ in &start {
+        b.append_block_param(header, types::I64);
+    }
+    b.ins().jump(header, &start);
+
+    b.switch_to_block(header);
+    let current = b.block_params(header).to_vec();
+    let more = b.ins().icmp(IntCC::SignedLessThan, current[0], count);
+    b.ins().brif(more, body, &[], done, &[]);
+
+    b.switch_to_block(body);
+    let mut values = vec![b.ins().iconst(types::I64, 0)];
+    let mut old = Vec::new();
+    for (parameter, place) in f.params.iter().zip(&current[1..]) {
+        let lanes: Vec<Value> = return_layout(&parameter.ty, l)
+            .1
+            .into_iter()
+            .map(|(ty, offset)| b.ins().load(ty, MemFlags::new(), *place, offset))
+            .collect();
+        // The function releases its parameters.
+        adjust_managed_value(&mut b, &lanes, &parameter.ty, true, m, l);
+        values.extend(&lanes);
+        if parameter.mutable {
+            old.push((*place, lanes, &parameter.ty));
+        }
+    }
+    let returned = return_layout(&f.result, l);
+    let area = indirect_return(&f.result, l).then(|| {
+        let data = StackSlotData::new(StackSlotKind::ExplicitSlot, returned.0, 3);
+        let slot = b.create_sized_stack_slot(data);
+        let area = b.ins().stack_addr(types::I64, slot, 0);
+        values.insert(0, area);
+        area
+    });
+    let callee = m.declare_func_in_func(ids[&f.name].0, b.func);
+    let call = b.ins().call(callee, &values);
+    let direct = b.inst_results(call).to_vec();
+    let error = runtime_data(&mut b, m, "xenith_error");
+    let pending = b.ins().load(types::I8, MemFlags::new(), error, 0);
+    b.set_cold_block(failed);
+    b.ins().brif(pending, failed, &[], next, &[]);
+
+    b.switch_to_block(failed);
+    b.ins().return_(&[current[0]]);
+
+    b.switch_to_block(next);
+    let mut values = match area {
+        Some(area) => returned
+            .1
+            .into_iter()
+            .map(|(ty, offset)| b.ins().load(ty, MemFlags::new(), area, offset))
+            .collect(),
+        None => direct,
+    }
+    .into_iter();
+    if *result != Type::Null {
+        for (_, offset) in return_layout(result, l).1 {
+            let value = values.next().expect("a value for each lane");
+            b.ins().store(MemFlags::new(), value, result_place, offset);
+        }
+    }
+    for (place, lanes, ty) in old {
+        adjust_managed_value(&mut b, &lanes, ty, false, m, l);
+        for (_, offset) in return_layout(ty, l).1 {
+            let value = values.next().expect("a value for each lane");
+            b.ins().store(MemFlags::new(), value, place, offset);
+        }
+    }
+    let after: Vec<Value> = current
+        .iter()
+        .zip(&steps)
+        .map(|(value, step)| b.ins().iadd(*value, *step))
+        .collect();
+    b.ins().jump(header, &after);
+
+    b.switch_to_block(done);
+    b.ins().return_(&[count]);
+    b.seal_all_blocks();
+    b.finalize();
+    m.define_function(id, &mut c)
+        .map_err(|e| NativeError::not_implemented(e.to_string()))
+}
+
 fn emit(
     m: &mut ObjectModule,
     f: &Function,
@@ -7575,8 +7823,13 @@ fn checked_integer_division(
 }
 
 pub fn link_host(object: &Path, executable: &Path) -> Result<(), NativeError> {
+    link(object, executable, &[])
+}
+
+fn link(object: &Path, executable: &Path, options: &[&str]) -> Result<(), NativeError> {
     let runtime = super::runtime::compiled(object.parent().unwrap())?;
     let out = Command::new("cc")
+        .args(options)
         .arg(object)
         .arg(runtime)
         .args(super::runtime::host_link_args())
@@ -7592,6 +7845,12 @@ pub fn link_host(object: &Path, executable: &Path) -> Result<(), NativeError> {
             String::from_utf8_lossy(&out.stderr).trim_end()
         )))
     }
+}
+
+/// Links a program without `main` as a library that another program can load.
+pub fn link_library(object: &Path, library: &Path) -> Result<(), NativeError> {
+    let kind = if cfg!(target_os = "macos") { "-dynamiclib" } else { "-shared" };
+    link(object, library, &[kind])
 }
 
 pub(super) fn compiler_error(error: std::io::Error) -> NativeError {

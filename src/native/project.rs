@@ -479,7 +479,7 @@ fn load_module(
         paths.push(path.clone());
     }
     let program = Program {
-        file: "project".into(),
+        file: parsed.file,
         source: String::new(),
         imports: vec![],
         structs,

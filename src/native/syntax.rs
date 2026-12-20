@@ -85,6 +85,9 @@ pub struct Function {
     pub source: String,
     pub span: Span,
     pub exported: bool,
+    /// Whether the program that loads this one as a library provides the function, so
+    /// that there is no body.
+    pub external: bool,
     pub type_params: Vec<String>,
     pub params: Vec<Parameter>,
     pub result: Type,
@@ -847,6 +850,11 @@ impl Parser {
                 });
                 continue;
             }
+            // `external` is a keyword only here, like `const`.
+            let external = self.peek() == Some("external");
+            if external {
+                self.take();
+            }
             if !matches!(self.peek(), Some("function" | "fn")) {
                 if errors.is_empty() {
                     errors.push(Diagnostic::at("expected `function`", self.location()));
@@ -905,20 +913,35 @@ impl Parser {
                 }
             }
             self.need(")")?;
-            let mut result = if self.peek() == Some("{") {
+            let returns_nothing = if external {
+                self.peek() != Some("->")
+            } else {
+                self.peek() == Some("{")
+            };
+            let mut result = if returns_nothing {
                 Type::Null
             } else {
                 self.need("->")?;
                 self.ty()?
             };
-            let mut body = match self.block() {
-                Ok(body) => body,
-                Err(mut block_errors) => {
-                    errors.append(&mut block_errors);
-                    vec![]
+            let mut body = if external {
+                if self.peek() == Some("{") {
+                    return Err(vec![Diagnostic::at(
+                        "an external function has no body",
+                        self.location(),
+                    )]);
+                }
+                vec![]
+            } else {
+                match self.block() {
+                    Ok(body) => body,
+                    Err(mut block_errors) => {
+                        errors.append(&mut block_errors);
+                        vec![]
+                    }
                 }
             };
-            if result == Type::Null {
+            if result == Type::Null && !external {
                 body.push(Stmt::Return(Expr::Null));
             }
             let generic_names = type_params
@@ -936,6 +959,7 @@ impl Parser {
                 source: self.source.clone(),
                 span: function_span,
                 exported,
+                external,
                 type_params,
                 params,
                 result,
@@ -976,7 +1000,7 @@ impl Parser {
         }
     }
     fn synchronize_top_level(&mut self) {
-        while !matches!(self.peek(), Some("fn" | "function" | "struct" | "enum" | "const" | "export"))
+        while !matches!(self.peek(), Some("fn" | "function" | "struct" | "enum" | "const" | "export" | "external"))
             && self.peek().is_some()
         {
             self.take();

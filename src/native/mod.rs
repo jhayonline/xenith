@@ -4,6 +4,7 @@ pub mod check;
 pub mod codegen;
 pub mod doctor;
 pub mod error;
+pub mod interface;
 mod mutation;
 pub mod project;
 pub mod runtime;
@@ -12,7 +13,9 @@ pub mod syntax;
 pub use error::NativeError;
 use std::{collections::HashMap, ffi::OsString, fs, path::PathBuf, process::Command};
 pub struct BuildArtifact {
+    /// The program, or the library if there is no `main`.
     pub executable: PathBuf,
+    pub library: bool,
     pub reused: bool,
 }
 pub fn check_project(p: &project::Project) -> Result<check::TypedProgram, NativeError> {
@@ -246,23 +249,34 @@ pub fn build(p: &project::Project) -> Result<BuildArtifact, NativeError> {
     let d = p.target_dir.join("host/debug");
     fs::create_dir_all(&d).map_err(NativeError::io)?;
     let n = p.root.file_name().unwrap().to_string_lossy();
-    let x = d.join(n.as_ref());
+    let library = interface::is_library(&t.0);
+    let x = d.join(if library {
+        format!("{}{n}{}", std::env::consts::DLL_PREFIX, std::env::consts::DLL_SUFFIX)
+    } else {
+        n.to_string()
+    });
     let stamp = d.join(".xenith-fingerprint");
     let f = cache::fingerprint(&p.manifest_path, &sources)?;
     if x.is_file() && fs::read_to_string(&stamp).ok().as_deref() == Some(&f) {
         return Ok(BuildArtifact {
             executable: x,
+            library,
             reused: true,
         });
     }
     let o = d.join("main.o.tmp");
     let tmp = d.join(format!("{n}.tmp"));
     codegen::emit_object(&t, &o)?;
-    codegen::link_host(&o, &tmp)?;
+    if library {
+        codegen::link_library(&o, &tmp)?;
+    } else {
+        codegen::link_host(&o, &tmp)?;
+    }
     fs::rename(tmp, &x).map_err(NativeError::io)?;
     fs::write(stamp, f).map_err(NativeError::io)?;
     Ok(BuildArtifact {
         executable: x,
+        library,
         reused: false,
     })
 }
@@ -274,6 +288,11 @@ pub fn run_with_args(
     arguments: impl IntoIterator<Item = OsString>,
 ) -> Result<i32, NativeError> {
     let a = build(p)?;
+    if a.library {
+        return Err(NativeError::usage(
+            "this project has no `main`, so it is a library for another program to load",
+        ));
+    }
     let mut arguments = arguments.into_iter().peekable();
     if arguments.peek().is_some_and(|argument| argument == "--") {
         arguments.next();

@@ -17,8 +17,11 @@ cranelift-native = "0.116"
 # xenith.toml manifests
 toml = "0.8"
 
-[dev-dependencies]
+# Descriptions of libraries
 serde_json = "1"
+
+[dev-dependencies]
+libloading = "0.8"
 tempfile = "3.15"
 
 [profile.release]

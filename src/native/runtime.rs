@@ -710,6 +710,12 @@ int32_t xenith_map_len(void *raw) { return (int32_t)((XenithMap *)raw)->length; 
 const unsigned char *xenith_map_key_at(void *raw, int64_t index) { XenithMap *map = raw; if (index < 0 || index >= map->length) { const unsigned char message[] = "index out of bounds"; const unsigned char code[] = "XEN004"; const unsigned char name[] = "Index Out of Bounds"; xenith_error_raise(message, sizeof(message) - 1, code, sizeof(code) - 1, name, sizeof(name) - 1); return (const unsigned char *)""; } int64_t length = map->entries[index].key_len; unsigned char *copy = malloc((size_t)length + 1); if (!copy) { xenith_allocation_failure(); return (const unsigned char *)""; } memcpy(copy, map->entries[index].key, (size_t)length); copy[length] = 0; return copy; }
 int64_t xenith_map_key_len_at(void *raw, int64_t index) { XenithMap *map = raw; if (index < 0 || index >= map->length) { const unsigned char message[] = "index out of bounds"; const unsigned char code[] = "XEN004"; const unsigned char name[] = "Index Out of Bounds"; xenith_error_raise(message, sizeof(message) - 1, code, sizeof(code) - 1, name, sizeof(name) - 1); return 0; } return map->entries[index].key_len; }
 void *xenith_list_append(void *raw, int64_t width, const void *value) { XenithList *old = raw; XenithList *list = xenith_list_new(old->length + 1, width); if (xenith_error_pending()) return list; memcpy(list->data, old->data, old->length * width); memcpy(list->data + old->length * width, value, width); XenithRcHeader *old_header = xenith_rc_find(old); if (old_header && old_header->kind == 4 && old->owner) { XenithManagedDescriptor *source = old->owner; XenithManagedDescriptor *descriptor = calloc(1, sizeof(XenithManagedDescriptor)); if (!descriptor) { xenith_release(list); return &xenith_error_list; } descriptor->count = source->count; descriptor->offsets = malloc((size_t)descriptor->count * sizeof(int64_t)); descriptor->kinds = malloc((size_t)descriptor->count * sizeof(int64_t)); if (!descriptor->offsets || !descriptor->kinds) { free(descriptor->offsets); free(descriptor->kinds); free(descriptor); xenith_allocation_failure(); xenith_release(list); return &xenith_error_list; } memcpy(descriptor->offsets, source->offsets, (size_t)descriptor->count * sizeof(int64_t)); memcpy(descriptor->kinds, source->kinds, (size_t)descriptor->count * sizeof(int64_t)); list->owner = descriptor; XenithRcHeader *header = ((XenithRcHeader *)list) - 1; header->kind = 4; for (int64_t i = 0; i < list->length; i++) for (int64_t lane = 0; lane < descriptor->count; lane++) { unsigned char *slot = list->data + i * list->width + descriptor->offsets[lane]; void *pointer = NULL; memcpy(&pointer, slot, 8); if (!pointer) continue; if (descriptor->kinds[lane] == 2) xenith_retain(pointer); } } return list; }
+// The program that loads a library sets this, to provide its external functions.
+void (*xenith_host)(int64_t function, void **arguments, void *result) = NULL;
+void xenith_host_call(int64_t function, void **arguments, void *result) {
+    if (!xenith_host) { xenith_raise("external functions only work in a library that another program has loaded", "XEN000", "Missing Host"); return; }
+    xenith_host(function, arguments, result);
+}
 // Lists and maps own the references in their elements, if they know where those are.
 // This replaces one of them. A collection that doesn't know keeps the old one
 // alive, as something else may still use it.
@@ -854,7 +860,8 @@ pub fn compiled(directory: &Path) -> Result<PathBuf, NativeError> {
     compiled.map(|()| object)
 }
 
-const COMPILE_ARGS: &[&str] = &["-O2", "-w"];
+// Position-independent, so that it can be part of a library.
+const COMPILE_ARGS: &[&str] = &["-O2", "-w", "-fPIC"];
 
 fn cache_directory() -> Option<PathBuf> {
     let folder = |name: &str| std::env::var_os(name).filter(|value| !value.is_empty());

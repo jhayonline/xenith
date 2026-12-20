@@ -370,6 +370,11 @@ pub fn diagnostic_help(message: &str) -> Option<(&'static str, Option<&'static s
             "a change in the middle of an expression would be easy to miss",
             Some("write `let result = f(x)` first, then use `result`"),
         ))
+    } else if message == "an external function has no body" {
+        Some((
+            "the program that loads this library provides the function",
+            Some("remove the body, or remove `external`"),
+        ))
     } else if message == "tuple elements cannot be changed" {
         Some((
             "a tuple keeps the values it was created with",
