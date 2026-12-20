@@ -2,8 +2,12 @@
 
 use std::{
     fs,
+    io::{Read, Write},
+    net::{TcpListener, TcpStream},
     path::Path,
-    process::{Command, Output},
+    process::{Child, Command, Output, Stdio},
+    thread,
+    time::Duration,
 };
 
 #[test]
@@ -64,4 +68,73 @@ fn the_task_tracker_keeps_tasks() {
         String::from_utf8_lossy(&list.stdout),
         "[x] 1: first\n[ ] 2: second\n"
     );
+}
+
+#[test]
+fn the_http_example_says_hello() {
+    let root = tempfile::tempdir().unwrap();
+    let project = root.path().join("http_hello");
+    let example = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/http_hello");
+    fs::create_dir_all(project.join("src")).unwrap();
+    for file in ["xenith.toml", "src/main.xen"] {
+        fs::copy(example.join(file), project.join(file)).unwrap();
+    }
+    let build = Command::new(env!("CARGO_BIN_EXE_xenith"))
+        .arg("build")
+        .current_dir(&project)
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "{}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let address = format!("127.0.0.1:{port}");
+    let server = Server(
+        Command::new(project.join("target/host/debug/http_hello"))
+            .arg(&address)
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let get = |path: &str| -> String {
+        let mut stream = (0..100)
+            .find_map(|_| {
+                TcpStream::connect(&address)
+                    .map_err(|_| thread::sleep(Duration::from_millis(50)))
+                    .ok()
+            })
+            .expect("the server listens");
+        let request = format!("GET {path} HTTP/1.0\r\nHost: localhost\r\n\r\n");
+        stream.write_all(request.as_bytes()).unwrap();
+        let mut response = String::new();
+        stream.read_to_string(&mut response).unwrap();
+        response
+    };
+    let hello = get("/");
+    let missing = get("/missing");
+    drop(server);
+
+    assert!(hello.starts_with("HTTP/1.1 200 OK\r\n"), "{hello:?}");
+    assert!(hello.ends_with("\r\n\r\nHello, World!"), "{hello:?}");
+    assert!(
+        missing.starts_with("HTTP/1.1 404 Not Found\r\n"),
+        "{missing:?}"
+    );
+}
+
+/// Stops the server when the test ends, also when it fails.
+struct Server(Child);
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
 }

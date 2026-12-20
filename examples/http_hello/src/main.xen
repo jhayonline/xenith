@@ -1,0 +1,42 @@
+grab { args } from "std::env";
+grab { bind, accept, read, write, close } from "std::net";
+
+# A hello world HTTP server, one request per connection, one connection at a time.
+
+# Whether `data` begins with `prefix`.
+function starts_with(data: bytes, prefix: bytes) -> bool {
+    if (len(data) < len(prefix)) return false;
+
+    for (i in range(0, len(prefix))) if (data[i] != prefix[i]) return false;
+
+    return true;
+}
+
+function serve(listener: i64, hello: bytes, missing: bytes) -> null {
+    let route = bytes("GET / ");
+
+    while (true) {
+        let connection = accept(listener);
+        try {
+            let request = read(connection, 4096i64);
+            write(connection, starts_with(request, route) ? hello : missing);
+        } catch (error) {
+            echo("dropped a connection: {error.message}");
+        }
+        close(connection);
+    }
+}
+
+function main() -> i32 {
+    let arguments = args();
+    let address = len(arguments) > 1 ? arguments[1] : "127.0.0.1:8080";
+
+    # `bytes` takes only a literal, so each whole response is written out.
+    let hello = bytes("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 13\r\nConnection: close\r\n\r\nHello, World!");
+    let missing = bytes("HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found");
+
+    let listener = bind(address, 1024i64);
+    echo("listening on http://{address}");
+    serve(listener, hello, missing);
+    return 0;
+}
