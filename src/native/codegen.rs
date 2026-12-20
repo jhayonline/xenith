@@ -3374,7 +3374,7 @@ fn lower_inner(
                 }
                 _ => unreachable!(),
             };
-            if element_type == Type::Bytes {
+            if base_type == Type::Bytes {
                 let byte = b.ins().load(types::I8, MemFlags::new(), pointer, 0);
                 if base_is_owned {
                     release_owned_temporary_with_layouts(b, base, &raw, &base_type, m, l);
@@ -7221,7 +7221,7 @@ fn lower_index_assignment(
         );
         return;
     }
-    if element_type == Type::Bytes {
+    if collection_type == Type::Bytes {
         let byte = lowered_value.0[0];
         let narrowed = b.ins().ireduce(types::I8, byte);
         b.ins().store(MemFlags::new(), narrowed, pointer, 0);
