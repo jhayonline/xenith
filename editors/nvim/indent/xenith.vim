@@ -1,6 +1,7 @@
 " Indent rules for Xenith.
 "
-" Braces delimit every block, so only brackets change the indent.
+" Brackets change the indent, and so does the one statement that an `if`, `else`,
+" `while` or `for` may have as its body without braces.
 
 if exists("b:did_indent")
   finish
@@ -45,6 +46,12 @@ function! s:StripTrailingComment(line) abort
   return substitute(l:result, '\s\+$', '', '')
 endfunction
 
+" An `if`, `else`, `while` or `for` line whose body is the next statement.
+function! s:OpensStatement(line) abort
+  return a:line =~# '^\s*\(}\s*\)\=\(\(else\s\+\)\=if\|while\|for\)\s*(.*)$'
+        \ || a:line =~# '^\s*\(}\s*\)\=else$'
+endfunction
+
 function! GetXenithIndent() abort
   let l:current = v:lnum
   let l:previous = prevnonblank(l:current - 1)
@@ -59,6 +66,21 @@ function! GetXenithIndent() abort
   " Opening a block indents the lines inside it.
   if l:previous_text =~# '[{[(]$'
     let l:indent += shiftwidth()
+  endif
+
+  " The statement after `if (ready)` on its own line is indented once, and the
+  " line after that statement goes back to the `if`.
+  if s:OpensStatement(l:previous_text)
+    let l:indent += shiftwidth()
+  else
+    let l:before = prevnonblank(l:previous - 1)
+    if l:previous_text !~# '[{[(]$'
+      " Go back past every header in a row: `for (…)` then `if (…)`.
+      while l:before > 0 && s:OpensStatement(s:StripTrailingComment(getline(l:before)))
+        let l:indent = indent(l:before)
+        let l:before = prevnonblank(l:before - 1)
+      endwhile
+    endif
   endif
 
   " A closing bracket lines up with the line that opened it.
