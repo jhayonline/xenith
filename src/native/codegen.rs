@@ -7240,12 +7240,88 @@ fn lower_index_assignment(
         b.ins().store(MemFlags::new(), narrowed, pointer, 0);
         return;
     }
-    for (item, (_, offset)) in lowered_value
-        .0
-        .into_iter()
-        .zip(return_layout(&element_type, layouts).1)
-    {
-        b.ins().store(MemFlags::new(), item, pointer, offset);
+    let (_, lanes) = return_layout(&element_type, layouts);
+    store_in_collection(
+        b,
+        value,
+        &lowered_value,
+        raw[0],
+        pointer,
+        &lanes,
+        values,
+        m,
+        layouts,
+    );
+}
+
+/// Stores a value in an element of a list or map, or in part of one, at the offsets in
+/// `lanes`. The collection gets its own copies of strings and its own references.
+fn store_in_collection(
+    b: &mut FunctionBuilder,
+    value: &Expr,
+    (lowered, ty): &(Vec<Value>, Type),
+    collection: Value,
+    pointer: Value,
+    lanes: &[(ClifType, i32)],
+    values: &Values,
+    m: &mut ObjectModule,
+    layouts: &HashMap<String, StructLayout>,
+) {
+    let raises = unchecked_raises();
+    let kinds = managed_lane_kinds(ty, layouts);
+    // Collections don't track what functions and enums hold, so those only need to
+    // keep it alive.
+    let tracked = !holds_untracked(ty, layouts) && kinds.len() == lowered.len();
+    if !tracked {
+        emit_retain_borrowed_with_layouts(b, value, lowered, ty, m, layouts);
+    }
+    for (lane, (item, (_, offset))) in lowered.iter().zip(lanes).enumerate() {
+        match kinds.get(lane) {
+            Some(1) if tracked => {
+                let slot = b.ins().iadd_imm(pointer, i64::from(*offset));
+                let _ = runtime_call(
+                    b,
+                    m,
+                    "xenith_replace_string",
+                    vec![AbiParam::new(types::I64); 4],
+                    vec![],
+                    &[collection, slot, *item, lowered[lane + 1]],
+                );
+            }
+            Some(2) if tracked => {
+                let slot = b.ins().iadd_imm(pointer, i64::from(*offset));
+                let _ = runtime_call(
+                    b,
+                    m,
+                    "xenith_replace_reference",
+                    vec![AbiParam::new(types::I64); 3],
+                    vec![],
+                    &[collection, slot, *item],
+                );
+            }
+            _ => {
+                b.ins().store(MemFlags::new(), *item, pointer, *offset);
+            }
+        }
+    }
+    if tracked {
+        release_owned_temporary_with_layouts(b, value, lowered, ty, m, layouts);
+    }
+    emit_needed_error_check(b, values, raises, m, layouts);
+}
+
+fn holds_untracked(ty: &Type, layouts: &HashMap<String, StructLayout>) -> bool {
+    match ty {
+        Type::Function(_, _) => true,
+        Type::Tuple(elements) => elements.iter().any(|ty| holds_untracked(ty, layouts)),
+        Type::Named(name) => {
+            layouts[name].variants.is_some()
+                || layouts[name]
+                    .fields
+                    .iter()
+                    .any(|(_, ty)| holds_untracked(ty, layouts))
+        }
+        _ => false,
     }
 }
 

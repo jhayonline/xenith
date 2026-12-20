@@ -708,6 +708,23 @@ int32_t xenith_map_len(void *raw) { return (int32_t)((XenithMap *)raw)->length; 
 const unsigned char *xenith_map_key_at(void *raw, int64_t index) { XenithMap *map = raw; if (index < 0 || index >= map->length) { const unsigned char message[] = "index out of bounds"; const unsigned char code[] = "XEN004"; const unsigned char name[] = "Index Out of Bounds"; xenith_error_raise(message, sizeof(message) - 1, code, sizeof(code) - 1, name, sizeof(name) - 1); return (const unsigned char *)""; } return map->entries[index].key; }
 int64_t xenith_map_key_len_at(void *raw, int64_t index) { XenithMap *map = raw; if (index < 0 || index >= map->length) { const unsigned char message[] = "index out of bounds"; const unsigned char code[] = "XEN004"; const unsigned char name[] = "Index Out of Bounds"; xenith_error_raise(message, sizeof(message) - 1, code, sizeof(code) - 1, name, sizeof(name) - 1); return 0; } return map->entries[index].key_len; }
 void *xenith_list_append(void *raw, int64_t width, const void *value) { XenithList *old = raw; XenithList *list = xenith_list_new(old->length + 1, width); if (xenith_error_pending()) return list; memcpy(list->data, old->data, old->length * width); memcpy(list->data + old->length * width, value, width); XenithRcHeader *old_header = xenith_rc_find(old); if (old_header && old_header->kind == 4 && old->owner) { XenithManagedDescriptor *source = old->owner; XenithManagedDescriptor *descriptor = calloc(1, sizeof(XenithManagedDescriptor)); if (!descriptor) { xenith_release(list); return &xenith_error_list; } descriptor->count = source->count; descriptor->offsets = malloc((size_t)descriptor->count * sizeof(int64_t)); descriptor->kinds = malloc((size_t)descriptor->count * sizeof(int64_t)); if (!descriptor->offsets || !descriptor->kinds) { free(descriptor->offsets); free(descriptor->kinds); free(descriptor); xenith_allocation_failure(); xenith_release(list); return &xenith_error_list; } memcpy(descriptor->offsets, source->offsets, (size_t)descriptor->count * sizeof(int64_t)); memcpy(descriptor->kinds, source->kinds, (size_t)descriptor->count * sizeof(int64_t)); list->owner = descriptor; XenithRcHeader *header = ((XenithRcHeader *)list) - 1; header->kind = 4; for (int64_t i = 0; i < list->length; i++) for (int64_t lane = 0; lane < descriptor->count; lane++) { unsigned char *slot = list->data + i * list->width + descriptor->offsets[lane]; void *pointer = NULL; memcpy(&pointer, slot, 8); if (!pointer) continue; if (descriptor->kinds[lane] == 1) { int64_t length = 0; memcpy(&length, slot + 8, 8); unsigned char *copy = length ? malloc((size_t)length) : NULL; if (length && !copy) { xenith_allocation_failure(); xenith_release(list); return &xenith_error_list; } if (length) memcpy(copy, pointer, (size_t)length); memcpy(slot, &copy, 8); } else if (descriptor->kinds[lane] == 2) xenith_retain(pointer); } } return list; }
+// Lists and maps own the strings and references in their elements, if they know where
+// those are. These replace one of them. A collection that doesn't know keeps the old one
+// alive, as something else may still use it.
+static int xenith_owns_elements(void *raw) { XenithRcHeader *header = xenith_rc_find(raw); return header && (header->kind == 3 || header->kind == 4 || header->kind == 5); }
+void xenith_replace_string(void *collection, unsigned char **slot, const unsigned char *value, int64_t length) {
+    unsigned char *copy = length > 0 ? malloc((size_t)length) : NULL;
+    if (length > 0 && !copy) { xenith_allocation_failure(); return; }
+    if (length > 0) memcpy(copy, value, (size_t)length);
+    if (xenith_owns_elements(collection)) free(*slot);
+    *slot = copy;
+}
+void xenith_replace_reference(void *collection, void **slot, void *value) {
+    void *old = *slot;
+    xenith_retain(value);
+    *slot = value;
+    if (xenith_owns_elements(collection)) xenith_release(old);
+}
 // Releases a temporary that was just appended, if the list holds its own reference to it.
 void xenith_list_release_appended(void *raw, void *value) {
     XenithList *list = raw;
