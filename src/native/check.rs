@@ -4687,7 +4687,7 @@ pub(crate) fn visit_expr_post_mut(expression: &mut Expr, visit: &mut dyn FnMut(&
 }
 
 /// The expressions directly inside `expression`.
-fn children_mut(expression: &mut Expr) -> Vec<&mut Expr> {
+pub(super) fn children_mut(expression: &mut Expr) -> Vec<&mut Expr> {
     match expression {
         Expr::Located(inner, _) | Expr::Neg(inner) | Expr::Not(inner) => vec![&mut **inner],
         Expr::Field { base, .. } => vec![&mut **base],

@@ -6,6 +6,7 @@ pub mod doctor;
 pub mod error;
 pub mod project;
 pub mod runtime;
+mod shadow;
 pub mod syntax;
 pub use error::NativeError;
 use std::{collections::HashMap, ffi::OsString, fs, path::PathBuf, process::Command};

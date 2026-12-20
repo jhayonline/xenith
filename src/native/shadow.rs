@@ -1,0 +1,158 @@
+//! Gives a variable that hides another one its own name, such as `n@1`, so that code
+//! generation can tell variables apart by name alone.
+
+use super::check::children_mut;
+use super::syntax::{Expr, Program, Stmt};
+use std::collections::HashMap;
+
+pub fn separate_names(program: &mut Program) {
+    for function in &mut program.functions {
+        let mut scope = Scope::default();
+        for parameter in &function.params {
+            scope.names.insert(parameter.name.clone(), parameter.name.clone());
+        }
+        scope.block(&mut function.body, &mut 0);
+    }
+}
+
+/// The variables visible at some point, and the names they go by from now on.
+#[derive(Clone, Default)]
+struct Scope {
+    names: HashMap<String, String>,
+}
+
+impl Scope {
+    fn declare(&mut self, name: &mut String, count: &mut usize) {
+        let source_name = name.clone();
+        if self.names.contains_key(name) {
+            *count += 1;
+            // `@` can't be part of a name in source code.
+            *name = format!("{source_name}@{count}");
+        }
+        self.names.insert(source_name, name.clone());
+    }
+
+    fn rename(&self, name: &mut String) {
+        if let Some(current) = self.names.get(name) {
+            name.clone_from(current);
+        }
+    }
+
+    /// Renames inside a nested block, whose own variables end with it.
+    fn nested(&self, body: &mut [Stmt], count: &mut usize) {
+        self.clone().block(body, count);
+    }
+
+    fn block(&mut self, statements: &mut [Stmt], count: &mut usize) {
+        for statement in statements {
+            self.statement(statement, count);
+        }
+    }
+
+    fn statement(&mut self, statement: &mut Stmt, count: &mut usize) {
+        match statement {
+            Stmt::Stop | Stmt::Skip => {}
+            Stmt::Let { name, value, .. } => {
+                // The value still sees the variable that is about to be hidden.
+                self.expression(value);
+                self.declare(name, count);
+            }
+            Stmt::Assign { name, value } => {
+                self.rename(name);
+                self.expression(value);
+            }
+            Stmt::IndexAssign { base, index, value } => {
+                self.expression(base);
+                self.expression(index);
+                self.expression(value);
+            }
+            Stmt::FieldAssign { target, value } => {
+                self.expression(target);
+                self.expression(value);
+            }
+            Stmt::Return(value) | Stmt::Expr(value) | Stmt::Panic { value, .. } => {
+                self.expression(value);
+            }
+            Stmt::While { condition, body } => {
+                self.expression(condition);
+                self.nested(body, count);
+            }
+            Stmt::If {
+                condition,
+                then_body,
+                else_body,
+            } => {
+                self.expression(condition);
+                self.nested(then_body, count);
+                self.nested(else_body, count);
+            }
+            Stmt::For {
+                init,
+                condition,
+                step,
+                body,
+            } => {
+                let mut inside = self.clone();
+                inside.statement(init, count);
+                inside.expression(condition);
+                inside.statement(step, count);
+                inside.nested(body, count);
+            }
+            Stmt::ForIn {
+                names,
+                iterable,
+                body,
+            } => {
+                self.expression(iterable);
+                let mut inside = self.clone();
+                for name in names {
+                    inside.declare(name, count);
+                }
+                inside.nested(body, count);
+            }
+            Stmt::TryCatch {
+                body,
+                binding,
+                catch_body,
+            } => {
+                self.nested(body, count);
+                let mut inside = self.clone();
+                inside.declare(binding, count);
+                inside.nested(catch_body, count);
+            }
+        }
+    }
+
+    fn expression(&self, expression: &mut Expr) {
+        match expression {
+            Expr::Name(name) => self.rename(name),
+            // Parameters of closures and what match arms bind are only visible there,
+            // and can't be assigned to, so they may keep hiding other names.
+            Expr::Closure { params, body, .. } => {
+                let mut inside = self.clone();
+                for parameter in params {
+                    inside.names.remove(&parameter.name);
+                }
+                inside.expression(body);
+            }
+            Expr::Match { subject, arms } => {
+                self.expression(subject);
+                for arm in arms {
+                    let mut inside = self.clone();
+                    if let Some(binding) = &arm.binding {
+                        inside.names.remove(binding);
+                    }
+                    inside.expression(&mut arm.body);
+                }
+            }
+            _ => {
+                if let Expr::Call { name, .. } = expression {
+                    self.rename(name);
+                }
+                for child in children_mut(expression) {
+                    self.expression(child);
+                }
+            }
+        }
+    }
+}
