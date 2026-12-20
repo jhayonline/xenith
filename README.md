@@ -4,7 +4,7 @@ Xenith is a strictly typed, compiled language. Programs are checked, compiled
 to native code through Cranelift, and linked against a small generated C
 runtime.
 
-It is the gameplay language of **Khadi**, a 2D game engine, and the config
+It is the gameplay language of **Khadi**, a 3D game engine, and the config
 language of **[OsXLand](https://github.com/jhayonline/OsXLand)**, a tiling
 window manager for macOS. It also builds command line tools and programs that
 work with data.
@@ -39,20 +39,24 @@ function main() -> i32 {
 
 ## Games in Khadi
 
-Khadi is a 2D game engine with a Rust core and a wgpu renderer. Games are
+Khadi is a 3D game engine with a Rust core and a wgpu renderer. Games are
 written only in Xenith, so making one never needs a Rust toolchain.
 Components are plain structs and systems are functions that receive the
 components they change as `mut` parameters. Saving a file reloads the code
 while the game keeps running, and its world keeps its state.
 
 ```xenith
-export function steer(mut transform: Transform, sprite: Sprite, paddle: Paddle, frame: Frame) -> null {
-    if (key_down(Left) || key_down(A)) transform.x -= PADDLE_SPEED * frame.delta;
-    if (key_down(Right) || key_down(D)) transform.x += PADDLE_SPEED * frame.delta;
+# Flies the camera through a yard of shipping containers.
+export function fly(mut place: Transform3D, camera: Camera3D, frame: Frame) -> null {
+    if (key_down(Left)) place.yaw += TURN * frame.delta;
+    if (key_down(Right)) place.yaw -= TURN * frame.delta;
 
-    let limit = (WIDTH - sprite.width) / 2.0;
+    let speed = key_down(Space) ? SPEED * 4.0 : SPEED;
 
-    transform.x = clamp(transform.x, -limit, limit);
+    if (key_down(W)) {
+        place.x -= sin(place.yaw) * speed * frame.delta;
+        place.z -= cos(place.yaw) * speed * frame.delta;
+    }
 }
 ```
 
