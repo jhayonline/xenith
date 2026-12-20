@@ -503,6 +503,8 @@ struct Parser {
 /// What is wrong when a statement or declaration has no `;`.
 pub const MISSING_SEMICOLON: &str = "expected `;`";
 /// What is wrong when a condition isn't in parentheses.
+pub const LET_AS_BODY: &str =
+    "a `let` would be gone as soon as it was made: put the body in braces";
 pub const MISSING_PARENTHESES: &str = "a condition needs parentheses: `(condition)`";
 
 impl Parser {
@@ -1085,6 +1087,21 @@ impl Parser {
             Err(errors)
         }
     }
+    /// The body of an `if`, `else`, `while` or `for`: a block, or one statement
+    /// such as `if (done) return;`.
+    fn body(&mut self) -> Result<Vec<Stmt>, Vec<Diagnostic>> {
+        if self.peek() == Some("{") {
+            return self.block();
+        }
+        if self.peek() == Some("let") {
+            return Err(vec![Diagnostic::at(LET_AS_BODY, self.location())]);
+        }
+        let statement = self.stmt()?;
+        if !ends_with_block(&statement) {
+            self.semicolon();
+        }
+        Ok(vec![statement])
+    }
     fn stmt(&mut self) -> Result<Stmt, Vec<Diagnostic>> {
         match self.tokens.get(self.i).map(String::as_str) {
             Some("try") => {
@@ -1120,7 +1137,7 @@ impl Parser {
             Some("while") => {
                 self.take();
                 let condition = self.condition()?;
-                let body = self.block()?;
+                let body = self.body()?;
                 Ok(Stmt::While { condition, body })
             }
             Some("for") => {
@@ -1137,7 +1154,7 @@ impl Parser {
                     self.need("in")?;
                     let iterable = self.expr()?;
                     self.need(")")?;
-                    let body = self.block()?;
+                    let body = self.body()?;
                     return Ok(Stmt::ForIn {
                         names,
                         iterable,
@@ -1150,7 +1167,7 @@ impl Parser {
                 self.need(";")?;
                 let step = self.stmt()?;
                 self.need(")")?;
-                let body = self.block()?;
+                let body = self.body()?;
                 Ok(Stmt::For {
                     init: Box::new(init),
                     condition,
@@ -1161,13 +1178,13 @@ impl Parser {
             Some("if") => {
                 self.take();
                 let condition = self.condition()?;
-                let then_body = self.block()?;
+                let then_body = self.body()?;
                 let else_body = if self.peek() == Some("else") {
                     self.take();
                     if self.peek() == Some("if") {
                         vec![self.stmt()?]
                     } else {
-                        self.block()?
+                        self.body()?
                     }
                 } else {
                     vec![]
