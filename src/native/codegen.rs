@@ -2031,9 +2031,75 @@ fn lower_branch(
     LowerFlow::FallsThrough
 }
 
-fn lower_for_in(
+/// An operator that only the compiler writes: adding to a loop counter that is
+/// known to be below its end.
+const UNCHECKED_ADD: char = '\u{2295}';
+
+/// `for (i in range(start, end))` counts without making the list.
+fn lower_for_range(
     b: &mut FunctionBuilder,
-    names: &[String],
+    binding: &str,
+    bounds: [&Expr; 2],
+    body: &[Stmt],
+    values: &mut Values,
+    ids: &HashMap<String, (FuncId, Type)>,
+    m: &mut ObjectModule,
+    layouts: &HashMap<String, StructLayout>,
+    return_area: Option<Value>,
+    loops: &mut Vec<LoopTarget>,
+    shadowed: &HashSet<String>,
+) -> LowerFlow {
+    let raises = unchecked_raises();
+    let (start, ty) = lower(b, bounds[0], values, ids, m, layouts);
+    let end = lower(b, bounds[1], values, ids, m, layouts).0;
+    emit_needed_error_check(b, values, raises, m, layouts);
+    // Named by nesting depth, so an inner loop leaves its enclosing loop's alone.
+    let depth = values
+        .keys()
+        .filter(|name| name.starts_with("__xenith_count"))
+        .count();
+    let count_name = format!("__xenith_count{depth}");
+    let end_name = format!("__xenith_end{depth}");
+    values.insert(count_name.clone(), (start, ty.clone()));
+    values.insert(end_name.clone(), (end, ty.clone()));
+    let count = || Box::new(Expr::Name(count_name.clone()));
+    let condition = Expr::Compare(count(), "<".into(), Box::new(Expr::Name(end_name.clone())));
+    let step = Stmt::Assign {
+        name: count_name.clone(),
+        value: Expr::Binary(
+            count(),
+            UNCHECKED_ADD,
+            Box::new(Expr::Int(1, ty.clone(), true)),
+            Span::new(0, 0),
+        ),
+    };
+    let mut lowered_body = vec![Stmt::Let {
+        name: binding.into(),
+        mutable: false,
+        ty: Some(ty),
+        value: *count(),
+    }];
+    lowered_body.extend_from_slice(body);
+    let flow = lower_while(
+        b,
+        &condition,
+        &lowered_body,
+        values,
+        ids,
+        m,
+        layouts,
+        return_area,
+        loops,
+        shadowed,
+        Some(&step),
+    );
+    values.remove(&count_name);
+    values.remove(&end_name);
+    flow
+}
+
+fn lower_for_in(
+    b: &mut FunctionBuilder,    names: &[String],
     iterable: &Expr,
     body: &[Stmt],
     values: &mut Values,
@@ -2047,9 +2113,28 @@ fn lower_for_in(
     if names.len() != 1 {
         return LowerFlow::FallsThrough;
     }
+    if let Expr::Call {
+        name, arguments, ..
+    } = unlocated(iterable)
+    {
+        if name == "range" && !ids.contains_key(name) {
+            return lower_for_range(
+                b,
+                &names[0],
+                [&arguments[0], &arguments[1]],
+                body,
+                values,
+                ids,
+                m,
+                layouts,
+                return_area,
+                loops,
+                shadowed,
+            );
+        }
+    }
     let (iter_values, iterable_type) = lower(b, iterable, values, ids, m, layouts);
-    emit_retain_borrowed_with_layouts(b, iterable, &iter_values, &iterable_type, m, layouts);
-    // Each loop's hidden iterator and index are named by nesting depth, so an
+    emit_retain_borrowed_with_layouts(b, iterable, &iter_values, &iterable_type, m, layouts);    // Each loop's hidden iterator and index are named by nesting depth, so an
     // inner loop neither overwrites nor removes its enclosing loop's.
     let depth = values.keys().filter(|name| name.starts_with("__xenith_iter")).count();
     let iter_name = format!("__xenith_iter{depth}");
@@ -2096,10 +2181,9 @@ fn lower_for_in(
         name: index_name.clone(),
         value: Expr::Binary(
             Box::new(Expr::Name(index_name.clone())),
-            '+',
+            UNCHECKED_ADD,
             Box::new(Expr::Int(1, Type::I32, true)),
-            Span::new(0, 0),
-        ),
+            Span::new(0, 0),        ),
     };
     let mut lowered_body = vec![Stmt::Let {
         name: binding,
@@ -6731,14 +6815,14 @@ fn lower_inner(
             let y = lower(b, c, v, ids, m, l).0[0];
             locate_errors(*span);
             (
-                vec![match o {
+                vec![match *o {
                     '+' if ty == Type::Float => b.ins().fadd(x, y),
                     '-' if ty == Type::Float => b.ins().fsub(x, y),
                     '*' if ty == Type::Float => b.ins().fmul(x, y),
                     '/' if ty == Type::Float => b.ins().fdiv(x, y),
+                    UNCHECKED_ADD => b.ins().iadd(x, y),
                     '+' => {
-                        let values = b.ins().sadd_overflow(x, y);
-                        checked_integer_operation(b, m, v, l, values)
+                        let values = b.ins().sadd_overflow(x, y);                        checked_integer_operation(b, m, v, l, values)
                     }
                     '-' => {
                         let values = b.ins().ssub_overflow(x, y);
