@@ -53,9 +53,14 @@ fn emit_object_on_this_thread(program: &TypedProgram, output: &Path) -> Result<(
     let mut flags = settings::builder();
     flags
         .set("is_pic", "true")
+        .and_then(|()| flags.set("opt_level", "speed"))
+        // Checks the compiler itself, so only its own debug builds need it.
+        .and_then(|()| {
+            let verify = if cfg!(debug_assertions) { "true" } else { "false" };
+            flags.set("enable_verifier", verify)
+        })
         .map_err(|e| NativeError::not_implemented(e.to_string()))?;
-    let isa = cranelift_native::builder()
-        .map_err(|e| NativeError::not_implemented(e.to_string()))?
+    let isa = cranelift_native::builder()        .map_err(|e| NativeError::not_implemented(e.to_string()))?
         .finish(settings::Flags::new(flags))
         .map_err(|e| NativeError::not_implemented(e.to_string()))?;
     let mut module = ObjectModule::new(
