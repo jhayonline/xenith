@@ -2,11 +2,13 @@
 
 use std::path::Path;
 
-use xenith::native::syntax::{MISSING_PARENTHESES, MISSING_SEMICOLON, parse, parse_recovering};
+use xenith::native::syntax::{parse, parse_recovering, MISSING_PARENTHESES, MISSING_SEMICOLON};
 
 /// The message of each error, and the source it points at.
 fn errors(source: &str) -> Vec<(String, &str)> {
-    let errors = parse(Path::new("main.xen"), source).err().unwrap_or_default();
+    let errors = parse(Path::new("main.xen"), source)
+        .err()
+        .unwrap_or_default();
     errors
         .into_iter()
         .map(|error| {
@@ -33,7 +35,9 @@ function main() -> i32 {
 }
 "#;
     let found = errors(source);
-    assert!(found.iter().all(|(message, _)| message == MISSING_SEMICOLON));
+    assert!(found
+        .iter()
+        .all(|(message, _)| message == MISSING_SEMICOLON));
     let places: Vec<_> = found.iter().map(|(_, place)| *place).collect();
     assert_eq!(
         places,
@@ -67,10 +71,17 @@ function main() -> i32 {
 #[test]
 fn conditions_need_parentheses() {
     let check = |condition: &str| {
-        let source = format!("function main() -> i32 {{ if {condition} {{ }} while {condition} {{ }} return 0; }}");
+        let source = format!(
+            "function main() -> i32 {{ if {condition} {{ }} while {condition} {{ }} return 0; }}"
+        );
         let found = errors(&source);
-        assert!(found.iter().all(|(message, _)| message == MISSING_PARENTHESES));
-        assert!(found.iter().all(|(_, place)| *place == condition), "{found:?}");
+        assert!(found
+            .iter()
+            .all(|(message, _)| message == MISSING_PARENTHESES));
+        assert!(
+            found.iter().all(|(_, place)| *place == condition),
+            "{found:?}"
+        );
         found.len()
     };
     assert_eq!(check("true"), 2);
@@ -104,7 +115,8 @@ fn packages_of_the_previous_edition_still_build() {
         "old/src/lib.xen",
         "export const LIMIT: i32 = 3\nexport function cap(n: i32) -> i32 {\n    if n > LIMIT { return LIMIT }\n    return n\n}\n",
     );
-    let main = "grab { cap } from \"old\";\nfunction main() -> i32 { echo(\"{cap(9)}\"); return 0; }\n";
+    let main =
+        "grab { cap } from \"old\";\nfunction main() -> i32 { echo(\"{cap(9)}\"); return 0; }\n";
     let dependency = "\n[dependencies]\nold = { path = \"../old\" }\n";
     write("app/xenith.toml", &(manifest("app", "2028") + dependency));
     write("app/src/main.xen", main);
@@ -131,4 +143,12 @@ fn packages_of_the_previous_edition_still_build() {
     write("app/xenith.toml", &(manifest("app", "2027") + dependency));
     let (ok, out, err) = check();
     assert!(ok && out.ends_with("3\n"), "{out}{err}");
+}
+
+#[test]
+fn bytes_literals_read_escapes_like_text() {
+    let source = "function main() -> i32 { let data = bytes(\"a\\r\\n\\\"b\\\\\"); return 0; }";
+    let program = parse(Path::new("main.xen"), source).unwrap();
+    let text = format!("{:?}", program.functions[0].body);
+    assert!(text.contains(r#"Bytes("a\r\n\"b\\""#), "{text}");
 }

@@ -485,6 +485,21 @@ pub fn parse_recovering(file: &Path, source: &str) -> (Option<Program>, Vec<Diag
     }
 }
 /// Whether a statement ends with `}` and so needs no `;`.
+/// The character an escape such as `\n` in a literal stands for.
+fn escaped_character(escaped: char) -> Option<char> {
+    Some(match escaped {
+        '"' => '"',
+        '\\' => '\\',
+        'n' => '\n',
+        'r' => '\r',
+        't' => '\t',
+        '0' => '\0',
+        '{' => '{',
+        '}' => '}',
+        _ => return None,
+    })
+}
+
 fn ends_with_block(statement: &Stmt) -> bool {
     match statement {
         Stmt::If { .. }
@@ -1680,22 +1695,10 @@ impl Parser {
                         let Some((_, escaped)) = characters.next() else {
                             return Err(vec![Diagnostic::at("incomplete string escape", span)]);
                         };
-                        text.push(match escaped {
-                            '"' => '"',
-                            '\\' => '\\',
-                            'n' => '\n',
-                            'r' => '\r',
-                            't' => '\t',
-                            '0' => '\0',
-                            '{' => '{',
-                            '}' => '}',
-                            _ => {
-                                return Err(vec![Diagnostic::at(
-                                    "unsupported string escape",
-                                    span,
-                                )]);
-                            }
-                        });
+                        let Some(character) = escaped_character(escaped) else {
+                            return Err(vec![Diagnostic::at("unsupported string escape", span)]);
+                        };
+                        text.push(character);
                     }
                     '{' if characters.peek().map(|(_, next)| *next) == Some('{') => {
                         characters.next();
@@ -1993,11 +1996,21 @@ impl Parser {
                     self.previous_location(),
                 )]);
             }
+            let literal = self.previous_location();
+            let mut data = String::new();
+            let mut characters = value[1..value.len() - 1].chars();
+            while let Some(character) = characters.next() {
+                if character != '\\' {
+                    data.push(character);
+                    continue;
+                }
+                match characters.next().and_then(escaped_character) {
+                    Some(character) => data.push(character),
+                    None => return Err(vec![Diagnostic::at("unsupported string escape", literal)]),
+                }
+            }
             self.need(")")?;
-            Ok(Expr::Bytes(
-                value.trim_matches('"').to_owned(),
-                self.previous_location(),
-            ))
+            Ok(Expr::Bytes(data, self.previous_location()))
         } else if self.tokens.get(self.i).map(String::as_str) == Some("(") {
             self.call(s)
         } else {
