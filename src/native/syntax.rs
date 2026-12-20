@@ -898,8 +898,12 @@ impl Parser {
                 }
             }
             self.need(")")?;
-            self.need("->")?;
-            let mut result = self.ty()?;
+            let mut result = if self.peek() == Some("{") {
+                Type::Null
+            } else {
+                self.need("->")?;
+                self.ty()?
+            };
             let mut body = match self.block() {
                 Ok(body) => body,
                 Err(mut block_errors) => {
@@ -907,6 +911,9 @@ impl Parser {
                     vec![]
                 }
             };
+            if result == Type::Null {
+                body.push(Stmt::Return(Expr::Null));
+            }
             let generic_names = type_params
                 .iter()
                 .cloned()
@@ -1113,6 +1120,9 @@ impl Parser {
             }
             Some("return") => {
                 self.take();
+                if self.peek() == Some("}") {
+                    return Ok(Stmt::Return(Expr::Null));
+                }
                 Ok(Stmt::Return(self.expr()?))
             }
             Some(_) => {
