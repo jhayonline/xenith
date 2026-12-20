@@ -12,6 +12,6 @@ xenith build
 time target/host/debug/loop_bench
 ```
 
-Use `benches/fib.xen` in place of `counting_loop.xen` to measure recursive
-calls. Build first and time the executable separately so compilation time is
+In place of `counting_loop.xen`, use `fib.xen` to measure recursive calls,
+`floats.xen` for floating-point arithmetic, or `bodies.xen` for structs in a list. Build first and time the executable separately so compilation time is
 not included in the program measurement.
