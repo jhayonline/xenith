@@ -377,6 +377,7 @@ fn capture_expr_type(
         Expr::Call {
             name, arguments, ..
         } => match name.as_str() {
+            "float" => Some(Type::Float),
             "i32" => Some(Type::I32),
             "i64" => Some(Type::I64),
             "map" if arguments.len() == 2 => {
@@ -3700,8 +3701,18 @@ fn lower_inner(
                 )[0];
                 return (vec![list], Type::List(Box::new(element)));
             }
-            if name == "i32" || name == "i64" {
+            if super::check::conversion(name).is_some() && !ids.contains_key(name) {
                 let (value, source_type) = lower(b, &arguments[0], v, ids, m, l);
+                // Towards zero, and to the nearest integer that fits.
+                let whole = |b: &mut FunctionBuilder| b.ins().fcvt_to_sint_sat(types::I64, value[0]);
+                let (value, source_type) = match (name.as_str(), source_type) {
+                    ("float", Type::Float) => return (value, Type::Float),
+                    ("float", _) => {
+                        return (vec![b.ins().fcvt_from_sint(types::F64, value[0])], Type::Float);
+                    }
+                    (_, Type::Float) => (vec![whole(b)], Type::I64),
+                    (_, source_type) => (value.clone(), source_type),
+                };
                 return match (name.as_str(), source_type) {
                     ("i32", Type::I32) => (value, Type::I32),
                     ("i64", Type::I64) => (value, Type::I64),
@@ -7200,7 +7211,10 @@ fn infer_lowered_type(
         Expr::Call { name, arguments, .. } if name == "range" && !ids.contains_key(name) => {
             Type::List(Box::new(infer_lowered_type(&arguments[0], values, ids, layouts)))
         }
-        Expr::Call { name, .. } => ids[name].1.clone(),
+        Expr::Call { name, .. } => match super::check::conversion(name) {
+            Some(target) if !ids.contains_key(name) => target,
+            _ => ids[name].1.clone(),
+        },
         Expr::StructLiteral { name, .. } => Type::Named(name.clone()),
         Expr::Field { base, name } => {
             let Type::Named(structure) = infer_lowered_type(base, values, ids, layouts) else {

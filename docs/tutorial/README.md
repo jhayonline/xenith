@@ -55,7 +55,8 @@ Types are explicit where inference is not enough. `i32`, `i64`, `float`,
 `bool`, `string`, and `bytes` are distinct. Conversions must be written
 explicitly. Use `i64(value)` to widen an integer or `i32(value)` to narrow it;
 narrowing checks the range and raises a catchable integer overflow if the value
-does not fit. Integer casts accept only `i32` and `i64`.
+does not fit. `float(value)` turns an integer into a `float`, and `i32` and `i64` drop
+the fraction of a `float`.
 
 An integer literal without a suffix takes its type from where it is used: it
 is an `i64` beside an `i64` value, in an `i64` field or argument, or where an

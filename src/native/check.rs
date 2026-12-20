@@ -801,7 +801,10 @@ fn infer_generic_expr(
             Type::Bytes => Some(Type::I32),
             _ => None,
         },
-        Expr::Call { name, .. } => signatures.get(name).map(|s| s.result.clone()),
+        Expr::Call { name, .. } => signatures
+            .get(name)
+            .map(|s| s.result.clone())
+            .or_else(|| conversion(name)),
         Expr::StructLiteral { name, .. }
         | Expr::EnumVariant {
             enum_name: name, ..
@@ -2350,6 +2353,16 @@ fn signatures(
     signatures
 }
 
+/// The type that `i32(x)`, `i64(x)` or `float(x)` converts to.
+pub(super) fn conversion(name: &str) -> Option<Type> {
+    match name {
+        "i32" => Some(Type::I32),
+        "i64" => Some(Type::I64),
+        "float" => Some(Type::Float),
+        _ => None,
+    }
+}
+
 fn check_function(
     function: &Function,
     signatures: &HashMap<String, FunctionSignature>,
@@ -3419,22 +3432,22 @@ fn expr(
                 }
                 return Some((**result).clone());
             }
-            if name == "i32" || name == "i64" {
+            if let Some(target) = conversion(name).filter(|_| !signatures.contains_key(name)) {
                 if arguments.len() != 1 {
                     errors.push(Diagnostic {
-                        message: format!("{name} conversion expects one integer argument"),
+                        message: format!("{name} conversion expects one number"),
                         span: None,
                     });
-                    return Some(if name == "i32" { Type::I32 } else { Type::I64 });
+                    return Some(target);
                 }
                 let argument_type = expr(&arguments[0], names, signatures, layouts, errors);
-                if !matches!(argument_type, Some(Type::I32 | Type::I64)) {
+                if !matches!(argument_type, Some(Type::I32 | Type::I64 | Type::Float)) {
                     errors.push(Diagnostic {
-                        message: format!("{name} conversion expects i32 or i64"),
+                        message: format!("{name} conversion expects i32, i64 or float"),
                         span: None,
                     });
                 }
-                return Some(if name == "i32" { Type::I32 } else { Type::I64 });
+                return Some(target);
             }
             if matches!(name.as_str(), "map" | "filter" | "find" | "contains") {
                 if let Some(signature) = signatures.get(name) {

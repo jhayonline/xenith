@@ -257,11 +257,11 @@ fn native_program_converts_integer_widths_explicitly() {
 fn integer_casts_reject_non_integer_and_wrong_arity() {
     assert_error(
         "fn main() -> i32 { return i32(true) }",
-        "expects i32 or i64",
+        "expects i32, i64 or float",
     );
     assert_error(
         "fn main() -> i32 { return i64(1, 2) }",
-        "expects one integer argument",
+        "expects one number",
     );
 }
 
