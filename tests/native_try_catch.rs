@@ -508,7 +508,6 @@ fn native_runtime_rejects_closure_reference_cycles() {
         const unsigned char *xenith_error_code(void);
         int64_t xenith_error_code_len(void);
         void xenith_error_clear(void);
-        void xenith_release(void *);
         int main(void) {
             void *closure = xenith_closure_new(1);
             xenith_closure_set(closure, 0, (int64_t)(intptr_t)closure);
@@ -516,7 +515,6 @@ fn native_runtime_rejects_closure_reference_cycles() {
             if (!xenith_error_pending() || xenith_error_code_len() != 6) return 1;
             if (__builtin_memcmp(xenith_error_code(), "XEN006", 6) != 0) return 2;
             xenith_error_clear();
-            xenith_release(closure);
             return 0;
         }
         "#,
