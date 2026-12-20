@@ -1,7 +1,7 @@
-grab { args } from "std::env"
-grab { JsonError, i64 as parse_i64 } from "std::json"
-grab { Outcome } from "std::outcome"
-grab { bind, accept, connect, read, write, close, local_address, peer_address, timeout } from "std::net"
+grab { args } from "std::env";
+grab { JsonError, i64 as parse_i64 } from "std::json";
+grab { Outcome } from "std::outcome";
+grab { bind, accept, connect, read, write, close, local_address, peer_address, timeout } from "std::net";
 
 struct NetError {
     code: string,
@@ -14,206 +14,206 @@ function net_error(error: Error, help: string) -> NetError {
         code: error.code,
         message: error.message,
         help: help
-    }
+    };
 }
 
 function open_listener(address: string) -> Outcome<i64, NetError> {
     try {
-        return Outcome<i64, NetError>::Pass(bind(address, 16i64))
+        return Outcome<i64, NetError>::Pass(bind(address, 16i64));
     } catch (error) {
-        return Outcome<i64, NetError>::Fail(net_error(error, "check that the address is valid and the port is available"))
+        return Outcome<i64, NetError>::Fail(net_error(error, "check that the address is valid and the port is available"));
     }
 }
 
 function accept_client(listener: i64) -> Outcome<i64, NetError> {
     try {
-        return Outcome<i64, NetError>::Pass(accept(listener))
+        return Outcome<i64, NetError>::Pass(accept(listener));
     } catch (error) {
-        return Outcome<i64, NetError>::Fail(net_error(error, "check that the listener is open and a client can connect"))
+        return Outcome<i64, NetError>::Fail(net_error(error, "check that the listener is open and a client can connect"));
     }
 }
 
 function connect_to(address: string) -> Outcome<i64, NetError> {
     try {
-        return Outcome<i64, NetError>::Pass(connect(address))
+        return Outcome<i64, NetError>::Pass(connect(address));
     } catch (error) {
-        return Outcome<i64, NetError>::Fail(net_error(error, "check the server address, port, and network reachability"))
+        return Outcome<i64, NetError>::Fail(net_error(error, "check the server address, port, and network reachability"));
     }
 }
 
 function apply_timeout(connection: i64, milliseconds: i64) -> Outcome<null, NetError> {
     try {
-        timeout(connection, milliseconds, milliseconds)
-        return Outcome<null, NetError>::Pass(null)
+        timeout(connection, milliseconds, milliseconds);
+        return Outcome<null, NetError>::Pass(null);
     } catch (error) {
-        return Outcome<null, NetError>::Fail(net_error(error, "use a nonnegative timeout in milliseconds and a valid socket"))
+        return Outcome<null, NetError>::Fail(net_error(error, "use a nonnegative timeout in milliseconds and a valid socket"));
     }
 }
 
 function receive(connection: i64, maximum: i64) -> tuple<bytes, string> {
     try {
-        return (read(connection, maximum), "")
+        return (read(connection, maximum), "");
     } catch (error) {
-        return (bytes(""), error.message)
+        return (bytes(""), error.message);
     }
 }
 
 function send(connection: i64, data: bytes) -> Outcome<null, NetError> {
     try {
-        write(connection, data)
-        return Outcome<null, NetError>::Pass(null)
+        write(connection, data);
+        return Outcome<null, NetError>::Pass(null);
     } catch (error) {
-        return Outcome<null, NetError>::Fail(net_error(error, "check that the peer is still connected and the socket has not timed out"))
+        return Outcome<null, NetError>::Fail(net_error(error, "check that the peer is still connected and the socket has not timed out"));
     }
 }
 
 function close_socket(connection: i64) -> null {
-    try { close(connection) } catch (error) {
-        let message: string = error.message
-        echo("warning: {message}")
+    try { close(connection); } catch (error) {
+        let message: string = error.message;
+        echo("warning: {message}");
     }
-    return null
+    return null;
 }
 
 function report(error: NetError) -> i32 {
-    let code: string = error.code
-    let message: string = error.message
-    let help: string = error.help
-    echo("{code}: {message}")
-    echo("help: {help}")
-    return 1
+    let code: string = error.code;
+    let message: string = error.message;
+    let help: string = error.help;
+    echo("{code}: {message}");
+    echo("help: {help}");
+    return 1;
 }
 
 function connection_or_report(result: Outcome<i64, NetError>) -> i64 {
     return match (result) {
         Pass(value) => value
         Fail(error) => report_connection(error)
-    }
+    };
 }
 
 function report_connection(error: NetError) -> i64 {
-    report(error)
-    return -1i64
+    report(error);
+    return -1i64;
 }
 
 function succeeded(result: Outcome<null, NetError>) -> bool {
     return match (result) {
         Pass(_) => true
         Fail(error) => report_bool(error)
-    }
+    };
 }
 
 function report_bool(error: NetError) -> bool {
-    report(error)
-    return false
+    report(error);
+    return false;
 }
 
 function parse_timeout(value: string) -> i64 {
-    let parsed: Outcome<i64, JsonError> = parse_i64(value)
+    let parsed: Outcome<i64, JsonError> = parse_i64(value);
     return match (parsed) {
         Pass(milliseconds) => milliseconds
         Fail(_) => -1i64
-    }
+    };
 }
 
 function run_server(address: string, timeout_ms: i64) -> i32 {
-    let listener_result = open_listener(address)
-    let listener: i64 = connection_or_report(listener_result)
-    if (listener < 0i64) { return 1 }
-    let listening_address: string = local_address(listener)
-    echo("listening on {listening_address}")
-    echo("waiting for one client")
+    let listener_result = open_listener(address);
+    let listener: i64 = connection_or_report(listener_result);
+    if (listener < 0i64) { return 1; }
+    let listening_address: string = local_address(listener);
+    echo("listening on {listening_address}");
+    echo("waiting for one client");
 
-    let client_result = accept_client(listener)
-    let client: i64 = connection_or_report(client_result)
-    if (client < 0i64) { close_socket(listener); return 1 }
-    let timeout_result = apply_timeout(client, timeout_ms)
-    if (!succeeded(timeout_result)) { close_socket(client); close_socket(listener); return 1 }
+    let client_result = accept_client(listener);
+    let client: i64 = connection_or_report(client_result);
+    if (client < 0i64) { close_socket(listener); return 1; }
+    let timeout_result = apply_timeout(client, timeout_ms);
+    if (!succeeded(timeout_result)) { close_socket(client); close_socket(listener); return 1; }
 
-    let peer: string = peer_address(client)
-    let data_result: tuple<bytes, string> = receive(client, 4096i64)
+    let peer: string = peer_address(client);
+    let data_result: tuple<bytes, string> = receive(client, 4096i64);
     if (len(data_result[1]) > 0) {
-        let error_message: string = data_result[1]
-        close_socket(client)
-        close_socket(listener)
-        echo("XEN300: {error_message}")
-        echo("help: increase timeout_ms or check whether the client is still connected")
-        return 1
+        let error_message: string = data_result[1];
+        close_socket(client);
+        close_socket(listener);
+        echo("XEN300: {error_message}");
+        echo("help: increase timeout_ms or check whether the client is still connected");
+        return 1;
     }
-    let data: bytes = data_result[0]
+    let data: bytes = data_result[0];
     if (len(data) == 0) {
-        close_socket(client)
-        close_socket(listener)
-        return 1
+        close_socket(client);
+        close_socket(listener);
+        return 1;
     }
 
-    let reply: bytes = bytes("pong")
-    let send_result = send(client, reply)
-    if (!succeeded(send_result)) { close_socket(client); close_socket(listener); return 1 }
-    echo("received client data from {peer}; replied with pong")
-    close_socket(client)
-    close_socket(listener)
-    return 0
+    let reply: bytes = bytes("pong");
+    let send_result = send(client, reply);
+    if (!succeeded(send_result)) { close_socket(client); close_socket(listener); return 1; }
+    echo("received client data from {peer}; replied with pong");
+    close_socket(client);
+    close_socket(listener);
+    return 0;
 }
 
 function run_client(address: string, timeout_ms: i64) -> i32 {
-    let client_result = connect_to(address)
-    let client: i64 = connection_or_report(client_result)
-    if (client < 0i64) { return 1 }
-    let timeout_result = apply_timeout(client, timeout_ms)
-    if (!succeeded(timeout_result)) { close_socket(client); return 1 }
+    let client_result = connect_to(address);
+    let client: i64 = connection_or_report(client_result);
+    if (client < 0i64) { return 1; }
+    let timeout_result = apply_timeout(client, timeout_ms);
+    if (!succeeded(timeout_result)) { close_socket(client); return 1; }
 
-    let send_result = send(client, bytes("ping"))
-    if (!succeeded(send_result)) { close_socket(client); return 1 }
-    let reply_result: tuple<bytes, string> = receive(client, 4096i64)
+    let send_result = send(client, bytes("ping"));
+    if (!succeeded(send_result)) { close_socket(client); return 1; }
+    let reply_result: tuple<bytes, string> = receive(client, 4096i64);
     if (len(reply_result[1]) > 0) {
-        let error_message: string = reply_result[1]
-        close_socket(client)
-        echo("XEN300: {error_message}")
-        echo("help: increase timeout_ms or check whether the server is still connected")
-        return 1
+        let error_message: string = reply_result[1];
+        close_socket(client);
+        echo("XEN300: {error_message}");
+        echo("help: increase timeout_ms or check whether the server is still connected");
+        return 1;
     }
-    let reply: bytes = reply_result[0]
-    close_socket(client)
+    let reply: bytes = reply_result[0];
+    close_socket(client);
     if (len(reply) == 0) {
-        echo("server closed early or sent an invalid reply; expected pong")
-        return 1
+        echo("server closed early or sent an invalid reply; expected pong");
+        return 1;
     }
-    echo("sent ping; received server reply")
-    return 0
+    echo("sent ping; received server reply");
+    return 0;
 }
 
 function main() -> i32 {
-    let arguments = args()
+    let arguments = args();
     if (len(arguments) < 2) {
-        echo("usage:")
-        echo("  tcp_exchange server [address] [timeout_ms]")
-        echo("  tcp_exchange client <address> [timeout_ms]")
-        return 2
+        echo("usage:");
+        echo("  tcp_exchange server [address] [timeout_ms]");
+        echo("  tcp_exchange client <address> [timeout_ms]");
+        return 2;
     }
-    let command: string = arguments[1]
+    let command: string = arguments[1];
     if (command == "server") {
-        let mut address: string = "127.0.0.1:9000"
-        if (len(arguments) > 2) { address = arguments[2] }
-        let mut timeout_ms: i64 = 5000i64
+        let mut address: string = "127.0.0.1:9000";
+        if (len(arguments) > 2) { address = arguments[2]; }
+        let mut timeout_ms: i64 = 5000i64;
         if (len(arguments) > 3) {
-            timeout_ms = parse_timeout(arguments[3])
+            timeout_ms = parse_timeout(arguments[3]);
         }
-        if (timeout_ms <= 0i64) { echo("timeout_ms must be a positive integer"); return 2 }
-        return run_server(address, timeout_ms)
+        if (timeout_ms <= 0i64) { echo("timeout_ms must be a positive integer"); return 2; }
+        return run_server(address, timeout_ms);
     }
     if (command == "client") {
         if (len(arguments) < 3) {
-            echo("usage: tcp_exchange client <address> [timeout_ms]")
-            return 2
+            echo("usage: tcp_exchange client <address> [timeout_ms]");
+            return 2;
         }
-        let mut timeout_ms: i64 = 5000i64
+        let mut timeout_ms: i64 = 5000i64;
         if (len(arguments) > 3) {
-            timeout_ms = parse_timeout(arguments[3])
+            timeout_ms = parse_timeout(arguments[3]);
         }
-        if (timeout_ms <= 0i64) { echo("timeout_ms must be a positive integer"); return 2 }
-        return run_client(arguments[2], timeout_ms)
+        if (timeout_ms <= 0i64) { echo("timeout_ms must be a positive integer"); return 2; }
+        return run_client(arguments[2], timeout_ms);
     }
-    echo("unknown command: {command}")
-    return 2
+    echo("unknown command: {command}");
+    return 2;
 }

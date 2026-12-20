@@ -1,13 +1,13 @@
 # Native compiler benchmark: recursive calls and integer arithmetic.
 function fib(n: i32) -> i32 {
-    if n < 2 {
-        return n
+    if (n < 2) {
+        return n;
     }
-    return fib(n - 1) + fib(n - 2)
+    return fib(n - 1) + fib(n - 2);
 }
 
 function main() -> i32 {
-    let answer: i32 = fib(25)
-    echo("fib(25) = {answer}")
-    return 0
+    let answer: i32 = fib(25);
+    echo("fib(25) = {answer}");
+    return 0;
 }

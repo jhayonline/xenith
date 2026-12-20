@@ -10,11 +10,11 @@ fn native_try_catch_is_parsed_and_checked() {
     let source = r#"
     fn main() -> i32 {
         try {
-            panic("boom")
+            panic("boom");
         } catch (error) {
-            return 42
+            return 42;
         }
-        return 0
+        return 0;
     }"#;
     let program = parse(Path::new("main.xen"), source).expect("source should parse");
     check(&program).expect("try/catch should type-check");
@@ -22,7 +22,7 @@ fn native_try_catch_is_parsed_and_checked() {
 
 #[test]
 fn native_function_keyword_declares_a_function() {
-    let source = "function main() -> i32 { return 42 }";
+    let source = "function main() -> i32 { return 42; }";
     let program = parse(Path::new("main.xen"), source).unwrap();
     let typed = check(&program).unwrap();
     let directory = tempfile::tempdir().unwrap();
@@ -36,8 +36,8 @@ fn native_function_keyword_declares_a_function() {
 #[test]
 fn native_try_catch_runs_the_handler_after_panic() {
     let source = r#"fn main() -> i32 {
-        try { panic("boom") } catch (error) { return 42 }
-        return 0
+        try { panic("boom"); } catch (error) { return 42; }
+        return 0;
     }"#;
     let program = parse(Path::new("main.xen"), source).unwrap();
     let typed = check(&program).unwrap();
@@ -52,10 +52,10 @@ fn native_try_catch_runs_the_handler_after_panic() {
 #[test]
 fn native_catch_exposes_error_code() {
     let source = r#"fn main() -> i32 {
-        try { panic("boom") } catch (error) {
-            if (error.code == "XEN300") { return 42 } else { return 1 }
+        try { panic("boom"); } catch (error) {
+            if (error.code == "XEN300") { return 42; } else { return 1; }
         }
-        return 0
+        return 0;
     }"#;
     let program = parse(Path::new("main.xen"), source).unwrap();
     let typed = check(&program).unwrap();
@@ -70,10 +70,10 @@ fn native_catch_exposes_error_code() {
 #[test]
 fn native_catch_exposes_error_hint() {
     let source = r#"fn main() -> i32 {
-        try { panic("boom") } catch (error) {
-            if (len(error.hint) > 0) { return 42 } else { return 1 }
+        try { panic("boom"); } catch (error) {
+            if (len(error.hint) > 0) { return 42; } else { return 1; }
         }
-        return 0
+        return 0;
     }"#;
     let program = parse(Path::new("main.xen"), source).unwrap();
     let typed = check(&program).unwrap();
@@ -88,10 +88,10 @@ fn native_catch_exposes_error_hint() {
 #[test]
 fn native_catch_exposes_error_function() {
     let source = r#"fn main() -> i32 {
-        try { panic("boom") } catch (error) {
-            if (error.function == "main" && error.file == "main.xen") { return 42 } else { return 1 }
+        try { panic("boom"); } catch (error) {
+            if (error.function == "main" && error.file == "main.xen") { return 42; } else { return 1; }
         }
-        return 0
+        return 0;
     }"#;
     let program = parse(Path::new("main.xen"), source).unwrap();
     let typed = check(&program).unwrap();
@@ -107,10 +107,10 @@ fn native_catch_exposes_error_function() {
 fn native_catch_exposes_error_source_offset() {
     let source = r#"
     fn main() -> i32 {
-        try { panic("boom") } catch (error) {
-            if (error.offset > 0i64) { return 42 } else { return 1 }
+        try { panic("boom"); } catch (error) {
+            if (error.offset > 0i64) { return 42; } else { return 1; }
         }
-        return 0
+        return 0;
     }"#;
     let program = parse(Path::new("main.xen"), source).unwrap();
     let typed = check(&program).unwrap();
@@ -125,9 +125,9 @@ fn native_catch_exposes_error_source_offset() {
 #[test]
 fn native_catch_handles_division_by_zero() {
     let source = r#"fn main() -> i32 {
-        let denominator: i32 = 0
-        try { return 10 / denominator } catch (error) {
-            return len(error.code)
+        let denominator: i32 = 0;
+        try { return 10 / denominator; } catch (error) {
+            return len(error.code);
         }
     }"#;
     let program = parse(Path::new("main.xen"), source).unwrap();
@@ -143,10 +143,10 @@ fn native_catch_handles_division_by_zero() {
 #[test]
 fn native_catch_handles_i64_to_i32_overflow() {
     let source = r#"fn main() -> i32 {
-        try { return i32(2147483648i64) } catch (error) {
-            if (error.code == "XEN017") { return 42 } else { return 1 }
+        try { return i32(2147483648i64); } catch (error) {
+            if (error.code == "XEN017") { return 42; } else { return 1; }
         }
-        return 0
+        return 0;
     }"#;
     let program = parse(Path::new("main.xen"), source).unwrap();
     let typed = check(&program).unwrap();
@@ -161,9 +161,9 @@ fn native_catch_handles_i64_to_i32_overflow() {
 #[test]
 fn native_division_error_uses_operation_offset() {
     let source = r#"fn main() -> i32 {
-        let denominator: i32 = 0
-        try { return 10 / denominator } catch (error) {
-            if (error.line == 3i64 && error.column > 20i64) { return 42 } else { return 1 }
+        let denominator: i32 = 0;
+        try { return 10 / denominator; } catch (error) {
+            if (error.line == 3i64 && error.column > 20i64) { return 42; } else { return 1; }
         }
     }"#;
     let program = parse(Path::new("main.xen"), source).unwrap();
@@ -179,9 +179,9 @@ fn native_division_error_uses_operation_offset() {
 #[test]
 fn native_catch_handles_collection_bounds() {
     let source = r#"fn main() -> i32 {
-        let items: list<i32> = [1]
-        try { return items[2] } catch (error) {
-            return len(error.code)
+        let items: list<i32> = [1];
+        try { return items[2]; } catch (error) {
+            return len(error.code);
         }
     }"#;
     let program = parse(Path::new("main.xen"), source).unwrap();
@@ -197,9 +197,9 @@ fn native_catch_handles_collection_bounds() {
 #[test]
 fn native_catch_handles_missing_map_keys() {
     let source = r#"fn main() -> i32 {
-        let names: map<string, i32> = {"answer": 2}
-        try { return names["missing"] } catch (error) {
-            return len(error.code)
+        let names: map<string, i32> = {"answer": 2};
+        try { return names["missing"]; } catch (error) {
+            return len(error.code);
         }
     }"#;
     let program = parse(Path::new("main.xen"), source).unwrap();
@@ -539,8 +539,8 @@ fn native_runtime_rejects_closure_reference_cycles() {
 fn native_codegen_emits_arc_release_for_collection_locals() {
     let source = r#"
 function main() -> i32 {
-    let values: list<i32> = [1, 2, 3]
-    return 0
+    let values: list<i32> = [1, 2, 3];
+    return 0;
 }
 "#;
     let program = parse(Path::new("main.xen"), source).unwrap();
@@ -563,9 +563,9 @@ function main() -> i32 {
 fn native_codegen_retains_collection_aliases_before_releasing_locals() {
     let source = r#"
 function main() -> i32 {
-    let first: list<i32> = [1, 2, 3]
-    let second: list<i32> = first
-    return 0
+    let first: list<i32> = [1, 2, 3];
+    let second: list<i32> = first;
+    return 0;
 }
 "#;
     let program = parse(Path::new("main.xen"), source).unwrap();
@@ -582,12 +582,12 @@ function main() -> i32 {
 fn native_codegen_preserves_managed_values_returned_from_functions() {
     let source = r#"
 function make() -> list<i32> {
-    let values: list<i32> = [1, 2, 3]
-    return values
+    let values: list<i32> = [1, 2, 3];
+    return values;
 }
 function main() -> i32 {
-    let values: list<i32> = make()
-    return values[0]
+    let values: list<i32> = make();
+    return values[0];
 }
 "#;
     let program = parse(Path::new("main.xen"), source).unwrap();
@@ -604,11 +604,11 @@ function main() -> i32 {
 fn native_codegen_releases_collection_locals_on_nested_control_flow_returns() {
     let source = r#"
 function main() -> i32 {
-    let values: list<i32> = [1, 2, 3]
+    let values: list<i32> = [1, 2, 3];
     if (true) {
-        return 0
+        return 0;
     } else {
-        return 1
+        return 1;
     }
 }
 "#;
@@ -629,11 +629,11 @@ function main() -> i32 {
 fn native_codegen_releases_collection_locals_on_try_catch_returns() {
     let source = r#"
 function main() -> i32 {
-    let values: list<i32> = [1, 2, 3]
+    let values: list<i32> = [1, 2, 3];
     try {
-        return 0
+        return 0;
     } catch (error) {
-        return 1
+        return 1;
     }
 }
 "#;
@@ -655,12 +655,12 @@ fn native_codegen_releases_collection_locals_in_classic_for_loops() {
     let source = r#"
 function main() -> i32 {
     for (let mut i: i32 = 0; i < 1; i = i + 1) {
-        let values: list<i32> = [1, 2, 3]
+        let values: list<i32> = [1, 2, 3];
         if (i == 0) {
-            stop
+            stop;
         }
     }
-    return 0
+    return 0;
 }
 "#;
     let program = parse(Path::new("main.xen"), source).unwrap();
@@ -680,16 +680,16 @@ function main() -> i32 {
 fn native_codegen_releases_temporaries_on_stop_and_skip() {
     let source = r#"
 function main() -> i32 {
-    let mut total: i32 = 0
+    let mut total: i32 = 0;
     while (total < 2) {
-        let values: list<i32> = [1, 2, 3]
-        total = total + 1
+        let values: list<i32> = [1, 2, 3];
+        total = total + 1;
         if (total == 1) {
-            skip
+            skip;
         }
-        stop
+        stop;
     }
-    return 42
+    return 42;
 }
 
 "#;
@@ -707,7 +707,7 @@ function main() -> i32 {
 fn native_codegen_releases_temporary_collection_builtin_arguments() {
     let source = r#"
 function main() -> i32 {
-    return map([1, 2], fn(value: i32) -> i32 => value + 1)[0]
+    return map([1, 2], fn(value: i32) -> i32 => value + 1)[0];
 }
 "#;
     let program = parse(Path::new("main.xen"), source).unwrap();
@@ -729,9 +729,9 @@ fn native_codegen_releases_nested_managed_aggregate_lanes() {
     let source = r#"
 struct Bucket { values: list<i32> }
 function main() -> i32 {
-    let bucket: Bucket = Bucket { values: [1, 2, 3] }
-    let copy: Bucket = bucket
-    return len(copy.values)
+    let bucket: Bucket = Bucket { values: [1, 2, 3] };
+    let copy: Bucket = bucket;
+    return len(copy.values);
 }
 "#;
     let program = parse(Path::new("main.xen"), source).unwrap();
@@ -753,7 +753,7 @@ fn native_filesystem_builtins_read_and_write_text() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("message.txt");
     let source = format!(
-        "fn main() -> i32 {{ let write_error = fs_write(\"{}\", \"hello\") let result = fs_read(\"{}\") if (len(write_error) == 0 && len(result[1]) == 0 && result[0] == \"hello\") {{ return 42 }} else {{ return 1 }} }}",
+        "fn main() -> i32 {{ let write_error = fs_write(\"{}\", \"hello\"); let result = fs_read(\"{}\"); if (len(write_error) == 0 && len(result[1]) == 0 && result[0] == \"hello\") {{ return 42; }} else {{ return 1; }} }}",
         path.display(),
         path.display()
     );
@@ -768,7 +768,7 @@ fn native_filesystem_builtins_read_and_write_text() {
 
 #[test]
 fn native_filesystem_read_returns_an_error_string() {
-    let source = "fn main() -> i32 { let result = fs_read(\"/definitely/missing/xenith-file\") if (len(result[1]) > 0) { return 42 } else { return 1 } }";
+    let source = "fn main() -> i32 { let result = fs_read(\"/definitely/missing/xenith-file\"); if (len(result[1]) > 0) { return 42; } else { return 1; } }";
     let program = parse(Path::new("main.xen"), source).unwrap();
     let typed = check(&program).unwrap();
     let directory = tempfile::tempdir().unwrap();
@@ -784,7 +784,7 @@ fn native_filesystem_append_and_byte_io_round_trip() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("payload.bin");
     let source = format!(
-        "fn main() -> i32 {{ let first = fs_write_bytes(\"{}\", bytes(\"ab\")) let second = fs_append_bytes(\"{}\", bytes(\"cd\")) let result = fs_read_bytes(\"{}\") if (len(first) == 0 && len(second) == 0 && len(result[1]) == 0 && len(result[0]) == 4 && result[0][0] == 97 && result[0][3] == 100) {{ return 42 }} else {{ return 1 }} }}",
+        "fn main() -> i32 {{ let first = fs_write_bytes(\"{}\", bytes(\"ab\")); let second = fs_append_bytes(\"{}\", bytes(\"cd\")); let result = fs_read_bytes(\"{}\"); if (len(first) == 0 && len(second) == 0 && len(result[1]) == 0 && len(result[0]) == 4 && result[0][0] == 97 && result[0][3] == 100) {{ return 42; }} else {{ return 1; }} }}",
         path.display(),
         path.display(),
         path.display()
@@ -803,7 +803,7 @@ fn native_filesystem_append_text_round_trip() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("message.txt");
     let source = format!(
-        "fn main() -> i32 {{ let first = fs_write(\"{}\", \"hello\") let second = fs_append(\"{}\", \" world\") let result = fs_read(\"{}\") if (len(first) == 0 && len(second) == 0 && len(result[1]) == 0 && result[0] == \"hello world\") {{ return 42 }} else {{ return 1 }} }}",
+        "fn main() -> i32 {{ let first = fs_write(\"{}\", \"hello\"); let second = fs_append(\"{}\", \" world\"); let result = fs_read(\"{}\"); if (len(first) == 0 && len(second) == 0 && len(result[1]) == 0 && result[0] == \"hello world\") {{ return 42; }} else {{ return 1; }} }}",
         path.display(),
         path.display(),
         path.display()
@@ -822,7 +822,7 @@ fn native_filesystem_metadata_and_remove_work() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("metadata.txt");
     let source = format!(
-        "fn main() -> i32 {{ let write_error = fs_write(\"{}\", \"hello\") let size = fs_size(\"{}\") let file = fs_is_file(\"{}\") let exists = fs_exists(\"{}\") let remove_error = fs_remove(\"{}\") let gone = fs_exists(\"{}\") if (len(write_error) == 0 && size[0] == 5i64 && len(size[1]) == 0 && file && exists && len(remove_error) == 0 && !gone) {{ return 42 }} else {{ return 1 }} }}",
+        "fn main() -> i32 {{ let write_error = fs_write(\"{}\", \"hello\"); let size = fs_size(\"{}\"); let file = fs_is_file(\"{}\"); let exists = fs_exists(\"{}\"); let remove_error = fs_remove(\"{}\"); let gone = fs_exists(\"{}\"); if (len(write_error) == 0 && size[0] == 5i64 && len(size[1]) == 0 && file && exists && len(remove_error) == 0 && !gone) {{ return 42; }} else {{ return 1; }} }}",
         path.display(),
         path.display(),
         path.display(),
@@ -842,13 +842,13 @@ fn native_filesystem_metadata_and_remove_work() {
 #[test]
 fn native_environment_builtins_round_trip() {
     let source = r#"fn main() -> i32 {
-        env_set("XENITH_NATIVE_TEST", "present")
-        let found = env_get("XENITH_NATIVE_TEST")
-        let cwd = env_cwd()
-        let args = env_args()
-        let vars = env_vars()
-        env_unset("XENITH_NATIVE_TEST")
-        if (found[0] == "present" && found[1] && contains(vars, "XENITH_NATIVE_TEST") && len(cwd[0]) > 0 && len(cwd[1]) == 0 && len(args) > 0) { return 42 } else { return 1 }
+        env_set("XENITH_NATIVE_TEST", "present");
+        let found = env_get("XENITH_NATIVE_TEST");
+        let cwd = env_cwd();
+        let args = env_args();
+        let vars = env_vars();
+        env_unset("XENITH_NATIVE_TEST");
+        if (found[0] == "present" && found[1] && contains(vars, "XENITH_NATIVE_TEST") && len(cwd[0]) > 0 && len(cwd[1]) == 0 && len(args) > 0) { return 42; } else { return 1; }
     }"#;
     let program = parse(Path::new("main.xen"), source).unwrap();
     let typed = check(&program).unwrap();
@@ -866,7 +866,7 @@ fn native_filesystem_directory_operations_work() {
     let child = directory.path().join("nested");
     let file = child.join("entry.txt");
     let source = format!(
-        "fn main() -> i32 {{ let made = fs_create_dir(\"{}\") let wrote = fs_write(\"{}\", \"x\") let listed = fs_list(\"{}\") let removed = fs_remove(\"{}\") let removed_dir = fs_remove_dir(\"{}\") if (len(made) == 0 && len(wrote) == 0 && len(listed[1]) == 0 && len(listed[0]) == 1 && listed[0][0] == \"entry.txt\" && len(removed) == 0 && len(removed_dir) == 0) {{ return 42 }} else {{ return 1 }} }}",
+        "fn main() -> i32 {{ let made = fs_create_dir(\"{}\"); let wrote = fs_write(\"{}\", \"x\"); let listed = fs_list(\"{}\"); let removed = fs_remove(\"{}\"); let removed_dir = fs_remove_dir(\"{}\"); if (len(made) == 0 && len(wrote) == 0 && len(listed[1]) == 0 && len(listed[0]) == 1 && listed[0][0] == \"entry.txt\" && len(removed) == 0 && len(removed_dir) == 0) {{ return 42; }} else {{ return 1; }} }}",
         child.display(),
         file.display(),
         child.display(),
@@ -885,8 +885,8 @@ fn native_filesystem_directory_operations_work() {
 #[test]
 fn native_uncaught_errors_print_a_diagnostic() {
     let source = r#"fn main() -> i32 {
-        panic("boom")
-        return 0
+        panic("boom");
+        return 0;
     }"#;
     let program = parse(Path::new("main.xen"), source).unwrap();
     let typed = check(&program).unwrap();
@@ -973,14 +973,14 @@ fn try_body_stops_at_the_statement_that_raised() {
     // Statements after a raise must not run: steps stays 1, and the catch
     // sees the value assigned before the raise.
     let source = r#"fn main() -> i32 {
-        let mut steps: i32 = 0
+        let mut steps: i32 = 0;
         try {
-            steps = 1
-            let value: string = config_required(0i64, "MISSING")
-            steps = 100
-            return 1
+            steps = 1;
+            let value: string = config_required(0i64, "MISSING");
+            steps = 100;
+            return 1;
         } catch (error) {
-            return steps + 40
+            return steps + 40;
         }
     }"#;
     assert_eq!(run_single_file(source), Some(41));
@@ -989,15 +989,15 @@ fn try_body_stops_at_the_statement_that_raised() {
 #[test]
 fn try_body_stops_after_panic() {
     let source = r#"fn main() -> i32 {
-        let mut steps: i32 = 0
+        let mut steps: i32 = 0;
         try {
-            steps = 2
-            panic("boom")
-            steps = 100
+            steps = 2;
+            panic("boom");
+            steps = 100;
         } catch (error) {
-            steps = steps + 40
+            steps = steps + 40;
         }
-        return steps
+        return steps;
     }"#;
     assert_eq!(run_single_file(source), Some(42));
 }
@@ -1005,21 +1005,21 @@ fn try_body_stops_after_panic() {
 #[test]
 fn try_body_stops_inside_nested_loops_and_branches() {
     let source = r#"fn main() -> i32 {
-        let mut steps: i32 = 0
+        let mut steps: i32 = 0;
         try {
-            let mut i: i32 = 0
+            let mut i: i32 = 0;
             while (i < 3) {
-                steps = steps + 1
+                steps = steps + 1;
                 if (i == 1) {
-                    let label: string = "inside"
-                    let value: string = config_required(0i64, "MISSING")
-                    steps = steps + 100
+                    let label: string = "inside";
+                    let value: string = config_required(0i64, "MISSING");
+                    steps = steps + 100;
                 }
-                i = i + 1
+                i = i + 1;
             }
-            return 1
+            return 1;
         } catch (error) {
-            return steps + 40
+            return steps + 40;
         }
     }"#;
     assert_eq!(run_single_file(source), Some(42));
@@ -1028,18 +1028,18 @@ fn try_body_stops_inside_nested_loops_and_branches() {
 #[test]
 fn catch_assignments_survive_the_try() {
     let source = r#"fn main() -> i32 {
-        let mut status: i32 = 0
-        let mut label: string = "start"
+        let mut status: i32 = 0;
+        let mut label: string = "start";
         try {
-            label = "body"
-            let value: string = config_required(0i64, "MISSING")
-            status = 1
+            label = "body";
+            let value: string = config_required(0i64, "MISSING");
+            status = 1;
         } catch (error) {
-            status = 40
-            label = "caught"
+            status = 40;
+            label = "caught";
         }
-        if (label == "caught") { return status + 2 }
-        return status
+        if (label == "caught") { return status + 2; }
+        return status;
     }"#;
     assert_eq!(run_single_file(source), Some(42));
 }
@@ -1047,14 +1047,14 @@ fn catch_assignments_survive_the_try() {
 #[test]
 fn try_without_a_raise_falls_through_with_its_assignments() {
     let source = r#"fn main() -> i32 {
-        let mut total: i32 = 0
+        let mut total: i32 = 0;
         try {
-            let text: string = "kept"
-            total = len(text) + 38
+            let text: string = "kept";
+            total = len(text) + 38;
         } catch (error) {
-            total = 1
+            total = 1;
         }
-        return total
+        return total;
     }"#;
     assert_eq!(run_single_file(source), Some(42));
 }
@@ -1062,20 +1062,20 @@ fn try_without_a_raise_falls_through_with_its_assignments() {
 #[test]
 fn errors_raised_in_a_catch_reach_the_enclosing_try() {
     let source = r#"fn main() -> i32 {
-        let mut steps: i32 = 0
+        let mut steps: i32 = 0;
         try {
             try {
-                panic("inner")
+                panic("inner");
             } catch (error) {
-                steps = 1
-                panic("again")
-                steps = 100
+                steps = 1;
+                panic("again");
+                steps = 100;
             }
-            steps = 200
+            steps = 200;
         } catch (error) {
-            return steps + 41
+            return steps + 41;
         }
-        return 0
+        return 0;
     }"#;
     assert_eq!(run_single_file(source), Some(42));
 }
@@ -1084,16 +1084,16 @@ fn errors_raised_in_a_catch_reach_the_enclosing_try() {
 fn try_catches_an_error_raised_in_a_called_function() {
     let source = r#"
     fn lookup() -> string {
-        let value: string = config_required(0i64, "MISSING")
-        return value
+        let value: string = config_required(0i64, "MISSING");
+        return value;
     }
     fn main() -> i32 {
         try {
-            let value: string = lookup()
-            return 1
+            let value: string = lookup();
+            return 1;
         } catch (error) {
-            if (error.code == "XEN300") { return 42 }
-            return 2
+            if (error.code == "XEN300") { return 42; }
+            return 2;
         }
     }"#;
     assert_eq!(run_single_file(source), Some(42));
@@ -1103,25 +1103,25 @@ fn try_catches_an_error_raised_in_a_called_function() {
 fn an_error_skips_the_rest_of_every_function_it_leaves() {
     let source = r#"
     fn inner() -> i32 {
-        panic("deep")
-        env_set("XENITH_AFTER_INNER", "ran")
-        return 1
+        panic("deep");
+        env_set("XENITH_AFTER_INNER", "ran");
+        return 1;
     }
     fn middle() -> i32 {
-        let n: i32 = inner()
-        env_set("XENITH_AFTER_MIDDLE", "ran")
-        return n + 1
+        let n: i32 = inner();
+        env_set("XENITH_AFTER_MIDDLE", "ran");
+        return n + 1;
     }
     fn main() -> i32 {
         try {
-            let n: i32 = middle()
-            return 1
+            let n: i32 = middle();
+            return 1;
         } catch (error) {
-            let inner_ran = env_get("XENITH_AFTER_INNER")
-            let middle_ran = env_get("XENITH_AFTER_MIDDLE")
-            if (inner_ran[1]) { return 10 }
-            if (middle_ran[1]) { return 11 }
-            return 42
+            let inner_ran = env_get("XENITH_AFTER_INNER");
+            let middle_ran = env_get("XENITH_AFTER_MIDDLE");
+            if (inner_ran[1]) { return 10; }
+            if (middle_ran[1]) { return 11; }
+            return 42;
         }
     }"#;
     assert_eq!(run_single_file(source), Some(42));
@@ -1133,20 +1133,20 @@ fn a_failed_call_inside_an_expression_never_uses_its_result() {
     // either in the rest of the expression would dereference garbage.
     let source = r#"
     fn numbers() -> list<i32> {
-        panic("no list")
-        let values: list<i32> = [1, 2]
-        return values
+        panic("no list");
+        let values: list<i32> = [1, 2];
+        return values;
     }
     fn lookup() -> string {
-        let value: string = config_required(0i64, "MISSING")
-        return value
+        let value: string = config_required(0i64, "MISSING");
+        return value;
     }
     fn main() -> i32 {
         try {
-            if (len(numbers()) + len(lookup()) > 0) { return 1 }
-            return 2
+            if (len(numbers()) + len(lookup()) > 0) { return 1; }
+            return 2;
         } catch (error) {
-            return 42
+            return 42;
         }
     }"#;
     assert_eq!(run_single_file(source), Some(42));
@@ -1155,12 +1155,12 @@ fn a_failed_call_inside_an_expression_never_uses_its_result() {
 #[test]
 fn a_callback_that_raises_is_caught_by_the_callers_try() {
     let source = r#"fn main() -> i32 {
-        let values: list<i32> = [1, 2, 3]
+        let values: list<i32> = [1, 2, 3];
         try {
-            let halved = map(values, fn(x: i32) -> i32 => x / (x - x))
-            return 1
+            let halved = map(values, fn(x: i32) -> i32 => x / (x - x));
+            return 1;
         } catch (error) {
-            return 42
+            return 42;
         }
     }"#;
     assert_eq!(run_single_file(source), Some(42));
@@ -1170,14 +1170,14 @@ fn a_callback_that_raises_is_caught_by_the_callers_try() {
 fn an_uncaught_error_from_a_called_function_ends_the_program_at_once() {
     let source = r#"
     fn lookup() -> string {
-        let value: string = config_required(0i64, "MISSING")
-        echo("lookup continued")
-        return value
+        let value: string = config_required(0i64, "MISSING");
+        echo("lookup continued");
+        return value;
     }
     fn main() -> i32 {
-        let value: string = lookup()
-        echo("main continued")
-        return 0
+        let value: string = lookup();
+        echo("main continued");
+        return 0;
     }"#;
     let program = parse(Path::new("main.xen"), source).unwrap();
     let typed = check(&program).unwrap();
@@ -1206,22 +1206,22 @@ fn a_catch_can_read_the_error_message() {
     // error.message pointed at freed memory and printed garbage.
     let source = r#"
     fn fail(reason: string) -> i32 {
-        panic(reason)
-        return 0
+        panic(reason);
+        return 0;
     }
     fn main() -> i32 {
         try {
-            let n: i32 = fail("disk is full")
-            return 1
+            let n: i32 = fail("disk is full");
+            return 1;
         } catch (error) {
-            echo(error.message)
+            echo(error.message);
         }
         try {
-            panic("second failure")
+            panic("second failure");
         } catch (error) {
-            echo(error.message)
+            echo(error.message);
         }
-        return 0
+        return 0;
     }"#;
     let program = parse(Path::new("main.xen"), source).unwrap();
     let typed = check(&program).unwrap();

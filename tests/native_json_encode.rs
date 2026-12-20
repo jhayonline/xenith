@@ -44,9 +44,9 @@ fn a_config_encodes_with_field_names_as_keys() {
         let config: Config = Config {
             binds: [Bind { mods: "SUPER", key: "1", action: Action::Workspace(1) }, Bind { mods: "SUPER", key: "H", action: Action::MoveFocus(Dir::Left) }, Bind { mods: "SUPER", key: "Q", action: Action::Close }],
             rules: [Rule { app: "Finder" }, Rule { app: "Safari", title: Some("Downloads"), float: true }]
-        }
-        echo(json_encode(config))
-        return 0
+        };
+        echo(json_encode(config));
+        return 0;
     }"##);
     let value: serde_json::Value = serde_json::from_str(stdout.trim_end()).unwrap();
     assert_eq!(
@@ -73,17 +73,17 @@ fn scalars_lists_maps_and_optional_values_encode() {
     let stdout = run(r#"
     struct Node { name: string, kids: list<Node> = [] }
     fn main() -> i32 {
-        let nothing: Option<i32> = None
-        let something: Option<i32> = Some(4)
-        let scores: map<string, i64> = {"a": 1}
-        let tree: Node = Node { name: "root", kids: [Node { name: "leaf" }] }
-        echo(json_encode(nothing))
-        echo(json_encode(something))
-        echo(json_encode(scores))
-        echo(json_encode(tree))
-        echo(json_encode("tab\there"))
-        echo(json_encode(true))
-        return 0
+        let nothing: Option<i32> = None;
+        let something: Option<i32> = Some(4);
+        let scores: map<string, i64> = {"a": 1};
+        let tree: Node = Node { name: "root", kids: [Node { name: "leaf" }] };
+        echo(json_encode(nothing));
+        echo(json_encode(something));
+        echo(json_encode(scores));
+        echo(json_encode(tree));
+        echo(json_encode("tab\there"));
+        echo(json_encode(true));
+        return 0;
     }"#);
     let lines: Vec<serde_json::Value> = stdout
         .lines()
@@ -99,11 +99,11 @@ fn scalars_lists_maps_and_optional_values_encode() {
 
 #[test]
 fn types_without_a_json_form_are_reported() {
-    let found = errors(r#"fn main() -> i32 { let data: bytes = bytes("x") echo(json_encode(data)) return 0 }"#);
+    let found = errors(r#"fn main() -> i32 { let data: bytes = bytes("x"); echo(json_encode(data)); return 0; }"#);
     assert!(found.iter().any(|m| m.contains("cannot encode `bytes` as JSON: bytes have no JSON form")), "{found:?}");
-    let found = errors("fn main() -> i32 { let m: map<i32, i32> = {1: 2} echo(json_encode(m)) return 0 }");
+    let found = errors("fn main() -> i32 { let m: map<i32, i32> = {1: 2}; echo(json_encode(m)); return 0; }");
     assert!(found.iter().any(|m| m.contains("JSON object keys are strings")), "{found:?}");
-    let found = errors("enum Shape { Rect(i32, i32) } fn main() -> i32 { echo(json_encode(Shape::Rect(1, 2))) return 0 }");
+    let found = errors("enum Shape { Rect(i32, i32) } fn main() -> i32 { echo(json_encode(Shape::Rect(1, 2))); return 0; }");
     assert!(found.iter().any(|m| m.contains("variant `Rect` holds several values")), "{found:?}");
 }
 
@@ -113,11 +113,11 @@ fn std_json_encode_works_through_grab() {
     let main = directory.path().join("main.xen");
     fs::write(
         &main,
-        r#"grab { encode } from "std::json"
+        r#"grab { encode } from "std::json";
 struct Gaps { inner: i32 = 4, outer: i32 = 8 }
 function main() -> i32 {
-    echo(encode(Gaps { outer: 10 }))
-    return 0
+    echo(encode(Gaps { outer: 10 }));
+    return 0;
 }
 "#,
     )

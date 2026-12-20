@@ -37,19 +37,19 @@ fn left_out_fields_take_their_defaults() {
     struct Notch { screenshots: bool = false, side: Dir = Dir::Left, apps: list<string> = [] }
     struct Config { general: General = General {}, name: string }
     fn describe(general: General) -> string {
-        return "in={general.gaps_in} out={general.gaps_out} follow={general.focus_follows_mouse}"
+        return "in={general.gaps_in} out={general.gaps_out} follow={general.focus_follows_mouse}";
     }
     fn main() -> i32 {
-        echo(describe(General { gaps_in: 4 }))
-        echo(describe(General {}))
-        let decoration: Decoration = Decoration { border: "#00d5ff" }
-        echo("rounding={decoration.rounding} border={decoration.border} opacity={decoration.opacity}")
-        let notch: Notch = Notch { screenshots: true }
-        echo("screenshots={notch.screenshots} apps={len(notch.apps)}")
-        let config: Config = Config { name: "mine" }
-        echo("{config.name} {describe(config.general)}")
-        let explicit: Notch = Notch { apps: [] }
-        return len(explicit.apps)
+        echo(describe(General { gaps_in: 4 }));
+        echo(describe(General {}));
+        let decoration: Decoration = Decoration { border: "#00d5ff" };
+        echo("rounding={decoration.rounding} border={decoration.border} opacity={decoration.opacity}");
+        let notch: Notch = Notch { screenshots: true };
+        echo("screenshots={notch.screenshots} apps={len(notch.apps)}");
+        let config: Config = Config { name: "mine" };
+        echo("{config.name} {describe(config.general)}");
+        let explicit: Notch = Notch { apps: [] };
+        return len(explicit.apps);
     }"##);
     assert_eq!(output.status.code(), Some(0));
     assert_eq!(
@@ -60,15 +60,15 @@ fn left_out_fields_take_their_defaults() {
 
 #[test]
 fn a_field_without_a_default_is_still_required() {
-    let found = errors("struct Config { name: string, gaps: i32 = 4 } fn main() -> i32 { let c: Config = Config { gaps: 1 } return 0 }");
+    let found = errors("struct Config { name: string, gaps: i32 = 4 } fn main() -> i32 { let c: Config = Config { gaps: 1 }; return 0; }");
     assert!(found.iter().any(|m| m == "missing field `name`"), "{found:?}");
 }
 
 #[test]
 fn defaults_must_be_constants_of_the_field_type() {
-    let found = errors("fn size() -> i32 { return 4 } struct G { gaps: i32 = size() } fn main() -> i32 { return 0 }");
+    let found = errors("fn size() -> i32 { return 4; } struct G { gaps: i32 = size() } fn main() -> i32 { return 0; }");
     assert!(found.iter().any(|m| m.contains("default for field `gaps` of `G` must be a constant")), "{found:?}");
-    let found = errors("struct G { gaps: i32 = \"wide\" } fn main() -> i32 { return 0 }");
+    let found = errors("struct G { gaps: i32 = \"wide\" } fn main() -> i32 { return 0; }");
     assert!(
         found.iter().any(|m| m.contains("default for field `gaps` of `G` has type `string`, but the field is `i32`")),
         "{found:?}"
@@ -80,7 +80,7 @@ fn a_default_that_contains_its_own_struct_is_an_error_not_a_hang() {
     // Node {} inside Node's own default would need another Node {} for its
     // kids, forever. This used to overflow the compiler's stack.
     let found = errors(
-        "struct Node { value: i32 = 1, kids: list<Node> = [Node {}] } fn main() -> i32 { let root: Node = Node { value: 2 } return root.value }",
+        "struct Node { value: i32 = 1, kids: list<Node> = [Node {}] } fn main() -> i32 { let root: Node = Node { value: 2 }; return root.value; }",
     );
     assert!(
         found.iter().any(|m| m.contains("default for field `kids` of `Node` builds a `Node` from its own defaults")),
@@ -88,14 +88,14 @@ fn a_default_that_contains_its_own_struct_is_an_error_not_a_hang() {
     );
     // A self-referencing type is fine when the default does not build one.
     let output = run(
-        "struct Node { value: i32 = 1, kids: list<Node> = [] } fn main() -> i32 { let root: Node = Node { value: 2 } return root.value + len(root.kids) }",
+        "struct Node { value: i32 = 1, kids: list<Node> = [] } fn main() -> i32 { let root: Node = Node { value: 2 }; return root.value + len(root.kids); }",
     );
     assert_eq!(output.status.code(), Some(2));
 }
 
 #[test]
 fn an_empty_block_after_a_lowercase_name_is_still_a_block() {
-    let output = run("fn main() -> i32 { let ready: bool = true if ready {} return 7 }");
+    let output = run("fn main() -> i32 { let ready: bool = true; if (ready) {} return 7; }");
     assert_eq!(output.status.code(), Some(7));
 }
 
@@ -104,7 +104,7 @@ fn a_nested_literal_of_the_same_struct_gets_its_defaults() {
     // Only defaults the compiler inserts can expand forever. A Node the
     // program writes inside another Node's kids must still be filled.
     let output = run(
-        "struct Node { value: i32 = 1, kids: list<Node> = [] } fn main() -> i32 { let root: Node = Node { kids: [Node { value: 5 }, Node {}] } return root.value + root.kids[0].value + root.kids[1].value + len(root.kids[0].kids) }",
+        "struct Node { value: i32 = 1, kids: list<Node> = [] } fn main() -> i32 { let root: Node = Node { kids: [Node { value: 5 }, Node {}] }; return root.value + root.kids[0].value + root.kids[1].value + len(root.kids[0].kids); }",
     );
     assert_eq!(output.status.code(), Some(7));
 }

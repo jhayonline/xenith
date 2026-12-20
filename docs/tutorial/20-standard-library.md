@@ -3,16 +3,16 @@
 Import only the names a program uses:
 
 ```xenith
-grab { Outcome } from "std::outcome"
-grab { Value, JsonError, parse, get, at, kind, as_string, as_i64, stringify } from "std::json"
-grab { connect, read, write, close } from "std::net"
-grab { unix_millis, monotonic_millis, sleep_millis } from "std::time"
-grab { integer, byte_array } from "std::random"
-grab { open, execute, prepare, bind_i64, bind_string, step, column_i64, column_string, finalize, close } from "std::db"
-grab { parse as parse_args, has_flag, option } from "std::cli"
-grab { read_stdin, write_stdout_line, write_stderr_line } from "std::io"
-grab { run as run_process } from "std::process"
-grab { join } from "std::text"
+grab { Outcome } from "std::outcome";
+grab { Value, JsonError, parse, get, at, kind, as_string, as_i64, stringify } from "std::json";
+grab { connect, read, write, close } from "std::net";
+grab { unix_millis, monotonic_millis, sleep_millis } from "std::time";
+grab { integer, byte_array } from "std::random";
+grab { open, execute, prepare, bind_i64, bind_string, step, column_i64, column_string, finalize, close } from "std::db";
+grab { parse as parse_args, has_flag, option } from "std::cli";
+grab { read_stdin, write_stdout_line, write_stderr_line } from "std::io";
+grab { run as run_process } from "std::process";
+grab { join } from "std::text";
 ```
 
 Modules are checked and compiled as part of the project. Their exports are
@@ -33,7 +33,7 @@ Tuples remain appropriate for ordinary multi-part data such as `(value, found)`
 or `(status, stdout, stderr)`.
 
 ```xenith
-let parsed = parse(input)
+let parsed = parse(input);
 match (parsed) {
     Pass(value) => echo("JSON is valid")
     Fail(error) => echo("{error.code}: {error.message} — {error.help}")

@@ -1,87 +1,87 @@
-grab { args } from "std::env"
-grab { open, execute, prepare, bind_i64, bind_string, step, column_i64, column_string, finalize, close } from "std::db"
-grab { i64 as parse_i64 } from "std::json"
+grab { args } from "std::env";
+grab { open, execute, prepare, bind_i64, bind_string, step, column_i64, column_string, finalize, close } from "std::db";
+grab { i64 as parse_i64 } from "std::json";
 
 function main() -> i32 {
-    let arguments = args()
+    let arguments = args();
     if (len(arguments) < 2) {
-        echo("usage: task_tracker <init|add|list|done> [arguments]")
-        return 2
+        echo("usage: task_tracker <init|add|list|done> [arguments]");
+        return 2;
     }
 
     try {
-        let database: i64 = open("tasks.db")
-        let command = arguments[1]
+        let database: i64 = open("tasks.db");
+        let command = arguments[1];
 
         if (command == "init") {
-            execute(database, "CREATE TABLE IF NOT EXISTS tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, description TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0)")
-            close(database)
-            echo("initialized tasks.db")
-            return 0
+            execute(database, "CREATE TABLE IF NOT EXISTS tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, description TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0)");
+            close(database);
+            echo("initialized tasks.db");
+            return 0;
         }
 
-        execute(database, "CREATE TABLE IF NOT EXISTS tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, description TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0)")
+        execute(database, "CREATE TABLE IF NOT EXISTS tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, description TEXT NOT NULL, done INTEGER NOT NULL DEFAULT 0)");
         if (command == "add") {
             if (len(arguments) != 3) {
-                close(database)
-                echo("usage: task_tracker add <description>")
-                return 2
+                close(database);
+                echo("usage: task_tracker add <description>");
+                return 2;
             }
-            let statement: i64 = prepare(database, "INSERT INTO tasks (description, done) VALUES (?1, ?2)")
-            bind_string(statement, 1, arguments[2])
-            bind_i64(statement, 2, 0i64)
-            step(statement)
-            finalize(statement)
-            close(database)
-            echo("added task")
-            return 0
+            let statement: i64 = prepare(database, "INSERT INTO tasks (description, done) VALUES (?1, ?2)");
+            bind_string(statement, 1, arguments[2]);
+            bind_i64(statement, 2, 0i64);
+            step(statement);
+            finalize(statement);
+            close(database);
+            echo("added task");
+            return 0;
         }
 
         if (command == "list") {
-            let statement: i64 = prepare(database, "SELECT id, description, done FROM tasks ORDER BY id")
+            let statement: i64 = prepare(database, "SELECT id, description, done FROM tasks ORDER BY id");
             while (step(statement)) {
-                let id: i64 = column_i64(statement, 0)
-                let description: string = column_string(statement, 1)
-                let done: i64 = column_i64(statement, 2)
+                let id: i64 = column_i64(statement, 0);
+                let description: string = column_string(statement, 1);
+                let done: i64 = column_i64(statement, 2);
                 if (done == 0i64) {
-                    echo("[ ] {id}: {description}")
+                    echo("[ ] {id}: {description}");
                 } else {
-                    echo("[x] {id}: {description}")
+                    echo("[x] {id}: {description}");
                 }
             }
-            finalize(statement)
-            close(database)
-            return 0
+            finalize(statement);
+            close(database);
+            return 0;
         }
 
         if (command == "done") {
             if (len(arguments) != 3) {
-                close(database)
-                echo("usage: task_tracker done <id>")
-                return 2
+                close(database);
+                echo("usage: task_tracker done <id>");
+                return 2;
             }
-            let mut parsed_id: i64 = 0i64
-            try { parsed_id = parse_i64(arguments[2]) } catch (error) {
-                close(database)
-                echo("task id must be an integer")
-                return 2
+            let mut parsed_id: i64 = 0i64;
+            try { parsed_id = parse_i64(arguments[2]); } catch (error) {
+                close(database);
+                echo("task id must be an integer");
+                return 2;
             }
-            let statement: i64 = prepare(database, "UPDATE tasks SET done = ?1 WHERE id = ?2")
-            bind_i64(statement, 1, 1i64)
-            bind_i64(statement, 2, parsed_id)
-            step(statement)
-            finalize(statement)
-            let task_id = parsed_id
-            close(database)
-            echo("marked task {task_id} done")
-            return 0
+            let statement: i64 = prepare(database, "UPDATE tasks SET done = ?1 WHERE id = ?2");
+            bind_i64(statement, 1, 1i64);
+            bind_i64(statement, 2, parsed_id);
+            step(statement);
+            finalize(statement);
+            let task_id = parsed_id;
+            close(database);
+            echo("marked task {task_id} done");
+            return 0;
         }
 
-        close(database)
-        echo("unknown command: {command}")
-        return 2
+        close(database);
+        echo("unknown command: {command}");
+        return 2;
     } catch (error) {
-        echo(error.message)
-        return 1
+        echo(error.message);
+        return 1;
     }
 }

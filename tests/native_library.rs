@@ -19,31 +19,31 @@ struct Body {
 }
 
 const SOURCE: &str = r#"
-grab { Body, spawn, lucky, grow } from "engine"
+grab { Body, spawn, lucky, grow } from "engine";
 
 struct Pair { body: Body, name: string }
 
 export function move(mut body: Body, step: float) -> null {
-    body.x += step
-    body.y += lucky(2)
-    if body.x > 100.0 { panic("too far") }
+    body.x += step;
+    body.y += lucky(2);
+    if (body.x > 100.0) { panic("too far"); }
 }
 export function start() -> i32 {
-    let first = spawn(Pair { body: Body { x: 1.0, y: 2.0, hits: 7 }, name: "a" + "b" })
-    let second = spawn(Body { x: 3.0, y: 0.0, hits: 0 })
-    let mut body = Body { x: 0.5, y: 0.0, hits: 1 }
-    let doubled = body.grow(4)
-    return first * 100 + second * 10 + doubled + body.hits
+    let first = spawn(Pair { body: Body { x: 1.0, y: 2.0, hits: 7 }, name: "a" + "b" });
+    let second = spawn(Body { x: 3.0, y: 0.0, hits: 0 });
+    let mut body = Body { x: 0.5, y: 0.0, hits: 1 };
+    let doubled = body.grow(4);
+    return first * 100 + second * 10 + doubled + body.hits;
 }
 function hidden() -> null { }
-export function generic<T>(value: T) -> T { return value }
+export function generic<T>(value: T) -> T { return value; }
 "#;
 
 const ENGINE: &str = r#"
 export struct Body { x: float, y: float, hits: i32, pad: i32 = 0 }
-export external function spawn<T>(value: T) -> i32
-export external function lucky(n: i32) -> float
-export external function grow(mut body: Body, by: i32) -> i32
+export external function spawn<T>(value: T) -> i32;
+export external function lucky(n: i32) -> float;
+export external function grow(mut body: Body, by: i32) -> i32;
 "#;
 
 static SPAWNED: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -178,5 +178,5 @@ fn external_functions_have_no_body() {
     let errors = parse("external function f() -> null { }").unwrap_err();
     assert_eq!(errors[0].message, "an external function has no body");
     // It isn't a keyword anywhere else.
-    assert!(parse("function main() -> i32 { let external = 1 return external }").is_ok());
+    assert!(parse("function main() -> i32 { let external = 1; return external; }").is_ok());
 }

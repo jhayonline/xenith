@@ -1,9 +1,9 @@
 # Native compiler benchmark: floating-point arithmetic in a counting loop.
 function main() -> i32 {
-    let mut x = 0.0
+    let mut x = 0.0;
     for (i in range(0, 100000000)) {
-        x = x * 0.5 + 1.0
+        x = x * 0.5 + 1.0;
     }
-    echo("{x}")
-    return 0
+    echo("{x}");
+    return 0;
 }

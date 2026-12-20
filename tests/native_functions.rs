@@ -7,7 +7,7 @@ use xenith::native::{
 
 #[test]
 fn rejects_mutable_closure_captures() {
-    let source = "fn main() -> i32 { let mut n: i32 = 1 let f: fn(i32) -> i32 = fn(x: i32) -> i32 => x + n return f(1) }";
+    let source = "fn main() -> i32 { let mut n: i32 = 1; let f: fn(i32) -> i32 = fn(x: i32) -> i32 => x + n; return f(1); }";
     let program = parse(Path::new("main.xen"), source).unwrap();
     let errors = check(&program).expect_err("mutable captures should be rejected");
     assert!(
@@ -20,7 +20,7 @@ fn rejects_mutable_closure_captures() {
 
 #[test]
 fn compiles_string_native_closure_captures() {
-    let source = "fn main() -> i32 { let prefix: string = \"x\" let f: fn(i32) -> string = fn(x: i32) -> string => prefix echo(f(1)) return 0 }";
+    let source = "fn main() -> i32 { let prefix: string = \"x\"; let f: fn(i32) -> string = fn(x: i32) -> string => prefix; echo(f(1)); return 0; }";
     let program = parse(Path::new("main.xen"), source).unwrap();
     let checked = check(&program).unwrap();
     let dir = tempfile::tempdir().unwrap();
@@ -33,7 +33,7 @@ fn compiles_string_native_closure_captures() {
 
 #[test]
 fn compiles_struct_native_closure_captures() {
-    let source = "struct Pair { first: i32, second: i32 } fn main() -> i32 { let pair: Pair = Pair { first: 40, second: 1 } let f: fn(i32) -> i32 = fn(x: i32) -> i32 => pair.first + pair.second + x return f(1) }";
+    let source = "struct Pair { first: i32, second: i32 } fn main() -> i32 { let pair: Pair = Pair { first: 40, second: 1 }; let f: fn(i32) -> i32 = fn(x: i32) -> i32 => pair.first + pair.second + x; return f(1); }";
     let program = parse(Path::new("main.xen"), source).unwrap();
     let checked = check(&program).unwrap();
     let dir = tempfile::tempdir().unwrap();
@@ -46,7 +46,7 @@ fn compiles_struct_native_closure_captures() {
 
 #[test]
 fn compiles_tuple_native_closure_captures() {
-    let source = "fn main() -> i32 { let pair: tuple<i32, i32> = (40, 1) let f: fn(i32) -> i32 = fn(x: i32) -> i32 => pair[0] + pair[1] + x return f(1) }";
+    let source = "fn main() -> i32 { let pair: tuple<i32, i32> = (40, 1); let f: fn(i32) -> i32 = fn(x: i32) -> i32 => pair[0] + pair[1] + x; return f(1); }";
     let program = parse(Path::new("main.xen"), source).unwrap();
     let checked = check(&program).unwrap();
     let dir = tempfile::tempdir().unwrap();
@@ -59,7 +59,7 @@ fn compiles_tuple_native_closure_captures() {
 
 #[test]
 fn compiles_native_named_function_values_and_indirect_calls() {
-    let source = "fn add(value: i32) -> i32 { return value + 2 } fn main() -> i32 { let f: fn(i32) -> i32 = add return f(40) }";
+    let source = "fn add(value: i32) -> i32 { return value + 2; } fn main() -> i32 { let f: fn(i32) -> i32 = add; return f(40); }";
     let program = parse(Path::new("src/main.xen"), source).unwrap();
     let typed = check(&program).unwrap();
     let directory = tempfile::tempdir().unwrap();
@@ -73,7 +73,7 @@ fn compiles_native_named_function_values_and_indirect_calls() {
 #[test]
 fn compiles_native_anonymous_non_capturing_closures() {
     let source =
-        "fn main() -> i32 { let f: fn(i32) -> i32 = fn(x: i32) -> i32 => x + 1 return f(41) }";
+        "fn main() -> i32 { let f: fn(i32) -> i32 = fn(x: i32) -> i32 => x + 1; return f(41); }";
     let dir = tempfile::tempdir().unwrap();
     let source_path = dir.path().join("main.xen");
     std::fs::write(&source_path, source).unwrap();
@@ -88,7 +88,7 @@ fn compiles_native_anonymous_non_capturing_closures() {
 
 #[test]
 fn compiles_native_capturing_closures() {
-    let source = "fn main() -> i32 { let n: i32 = 41 let f: fn(i32) -> i32 = fn(x: i32) -> i32 => x + n return f(1) }";
+    let source = "fn main() -> i32 { let n: i32 = 41; let f: fn(i32) -> i32 = fn(x: i32) -> i32 => x + n; return f(1); }";
     let dir = tempfile::tempdir().unwrap();
     let source_path = dir.path().join("main.xen");
     std::fs::write(&source_path, source).unwrap();
@@ -103,7 +103,7 @@ fn compiles_native_capturing_closures() {
 
 #[test]
 fn compiles_closure_capturing_an_inferred_local() {
-    let source = "fn main() -> i32 { let value = 41 let get: fn() -> i32 = fn() -> i32 => value + 1 return get() }";
+    let source = "fn main() -> i32 { let value = 41; let get: fn() -> i32 = fn() -> i32 => value + 1; return get(); }";
     let program = parse(Path::new("main.xen"), source).unwrap();
     let checked = check(&program).unwrap();
     let directory = tempfile::tempdir().unwrap();
@@ -116,7 +116,7 @@ fn compiles_closure_capturing_an_inferred_local() {
 
 #[test]
 fn compiles_closure_capturing_an_inferred_collection_result() {
-    let source = "fn main() -> i32 { let values = map([41], fn(value: i32) -> i32 => value + 1) let get: fn() -> i32 = fn() -> i32 => values[0] return get() }";
+    let source = "fn main() -> i32 { let values = map([41], fn(value: i32) -> i32 => value + 1); let get: fn() -> i32 = fn() -> i32 => values[0]; return get(); }";
     let program = parse(Path::new("main.xen"), source).unwrap();
     let checked = check(&program).unwrap();
     let directory = tempfile::tempdir().unwrap();
@@ -129,7 +129,7 @@ fn compiles_closure_capturing_an_inferred_collection_result() {
 
 #[test]
 fn compiles_nested_closure_capturing_outer_closure_parameter() {
-    let source = "fn make() -> fn(i32) -> fn() -> i32 { return fn(value: i32) -> fn() -> i32 => fn() -> i32 => value + 1 } fn main() -> i32 { let outer: fn(i32) -> fn() -> i32 = make() let inner: fn() -> i32 = outer(41) return inner() }";
+    let source = "fn make() -> fn(i32) -> fn() -> i32 { return fn(value: i32) -> fn() -> i32 => fn() -> i32 => value + 1; } fn main() -> i32 { let outer: fn(i32) -> fn() -> i32 = make(); let inner: fn() -> i32 = outer(41); return inner(); }";
     let program = parse(Path::new("main.xen"), source).unwrap();
     let checked = check(&program).unwrap();
     let directory = tempfile::tempdir().unwrap();
@@ -142,7 +142,7 @@ fn compiles_nested_closure_capturing_outer_closure_parameter() {
 
 #[test]
 fn compiles_closure_capturing_an_interpolated_name() {
-    let source = "fn main() -> i32 { let label = \"ready\" let get: fn() -> string = fn() -> string => \"status: {label}\" echo(get()) return 42 }";
+    let source = "fn main() -> i32 { let label = \"ready\"; let get: fn() -> string = fn() -> string => \"status: {label}\"; echo(get()); return 42; }";
     let program = parse(Path::new("main.xen"), source).unwrap();
     let checked = check(&program).unwrap();
     let directory = tempfile::tempdir().unwrap();
@@ -156,9 +156,9 @@ fn compiles_closure_capturing_an_interpolated_name() {
 #[test]
 fn string_literals_escape_quotes_and_braces() {
     let source = r#"fn main() -> i32 {
-        let value = "quote: \"x\", braces: {{name}}"
-        if (value == "quote: \"x\", braces: {{name}}") { return 42 }
-        return 1
+        let value = "quote: \"x\", braces: {{name}}";
+        if (value == "quote: \"x\", braces: {{name}}") { return 42; }
+        return 1;
     }"#;
     let program = parse(Path::new("main.xen"), source).unwrap();
     let checked = check(&program).unwrap();
@@ -172,7 +172,7 @@ fn string_literals_escape_quotes_and_braces() {
 
 #[test]
 fn compiles_closure_capturing_a_for_in_binding() {
-    let source = "fn main() -> i32 { for (item in [\"ready\"]) { let get: fn() -> string = fn() -> string => item echo(get()) } return 42 }";
+    let source = "fn main() -> i32 { for (item in [\"ready\"]) { let get: fn() -> string = fn() -> string => item; echo(get()); } return 42; }";
     let program = parse(Path::new("main.xen"), source).unwrap();
     let checked = check(&program).unwrap();
     let directory = tempfile::tempdir().unwrap();
@@ -185,7 +185,7 @@ fn compiles_closure_capturing_a_for_in_binding() {
 
 #[test]
 fn compiles_native_closure_captures_with_arc_cleanup() {
-    let source = "fn main() -> i32 { let values: list<i32> = [41] let f: fn() -> i32 = fn() -> i32 => values[0] return f() }";
+    let source = "fn main() -> i32 { let values: list<i32> = [41]; let f: fn() -> i32 = fn() -> i32 => values[0]; return f(); }";
     let dir = tempfile::tempdir().unwrap();
     let source_path = dir.path().join("main.xen");
     std::fs::write(&source_path, source).unwrap();
@@ -206,7 +206,7 @@ fn compiles_native_closure_captures_with_arc_cleanup() {
 
 #[test]
 fn preserves_closure_environment_across_repeated_function_calls() {
-    let source = "function apply(f: fn() -> i32) -> i32 { return f() } function main() -> i32 { let values: list<i32> = [41] let f: fn() -> i32 = fn() -> i32 => values[0] return apply(f) + apply(f) - 82 }";
+    let source = "function apply(f: fn() -> i32) -> i32 { return f(); } function main() -> i32 { let values: list<i32> = [41]; let f: fn() -> i32 = fn() -> i32 => values[0]; return apply(f) + apply(f) - 82; }";
     let dir = tempfile::tempdir().unwrap();
     let source_path = dir.path().join("main.xen");
     std::fs::write(&source_path, source).unwrap();
@@ -221,7 +221,7 @@ fn preserves_closure_environment_across_repeated_function_calls() {
 
 #[test]
 fn preserves_closure_environment_when_returned_from_a_function() {
-    let source = "function make() -> fn() -> i32 { let values: list<i32> = [41] return fn() -> i32 => values[0] } function main() -> i32 { let f: fn() -> i32 = make() return f() }";
+    let source = "function make() -> fn() -> i32 { let values: list<i32> = [41]; return fn() -> i32 => values[0]; } function main() -> i32 { let f: fn() -> i32 = make(); return f(); }";
     let dir = tempfile::tempdir().unwrap();
     let source_path = dir.path().join("main.xen");
     std::fs::write(&source_path, source).unwrap();
@@ -236,7 +236,7 @@ fn preserves_closure_environment_when_returned_from_a_function() {
 
 #[test]
 fn preserves_nested_closure_environments() {
-    let source = "function make() -> fn() -> fn() -> i32 { let base: i32 = 40 return fn() -> fn() -> i32 => fn() -> i32 => base + 2 } function main() -> i32 { let outer: fn() -> fn() -> i32 = make() let inner: fn() -> i32 = outer() return inner() }";
+    let source = "function make() -> fn() -> fn() -> i32 { let base: i32 = 40; return fn() -> fn() -> i32 => fn() -> i32 => base + 2; } function main() -> i32 { let outer: fn() -> fn() -> i32 = make(); let inner: fn() -> i32 = outer(); return inner(); }";
     let dir = tempfile::tempdir().unwrap();
     let source_path = dir.path().join("main.xen");
     std::fs::write(&source_path, source).unwrap();
@@ -251,7 +251,7 @@ fn preserves_nested_closure_environments() {
 
 #[test]
 fn balances_temporary_collection_arguments() {
-    let source = "function first(values: list<i32>) -> i32 { return values[0] } function main() -> i32 { return first([41]) + first([1]) }";
+    let source = "function first(values: list<i32>) -> i32 { return values[0]; } function main() -> i32 { return first([41]) + first([1]); }";
     let dir = tempfile::tempdir().unwrap();
     let source_path = dir.path().join("main.xen");
     std::fs::write(&source_path, source).unwrap();
@@ -272,7 +272,7 @@ fn compiles_deeply_nested_expressions_on_a_small_caller_stack() {
     // is well past that and inside what parse and check manage on 2 MB.
     let condition = vec!["x == 1i64"; 40].join(" && ");
     let source = format!(
-        "fn main() -> i32 {{ let x: i64 = 1i64 if ({condition}) {{ return 42 }} return 1 }}"
+        "fn main() -> i32 {{ let x: i64 = 1i64; if ({condition}) {{ return 42; }} return 1; }}"
     );
     let program = parse(Path::new("main.xen"), &source).unwrap();
     let typed = check(&program).unwrap();
@@ -294,22 +294,22 @@ fn program_functions_named_like_std_config_exports_are_called() {
     // whatever the program defined, so a user's load_config silently opened a
     // configuration file and close_config failed in the Cranelift verifier.
     let source = r#"
-    fn load_config(path: string) -> string { return path }
-    fn close_config(code: i32) -> i32 { return code + 1 }
-    fn required_config(a: i32, b: i32) -> i32 { return a * b }
-    fn config_string(text: string) -> i32 { return len(text) }
-    fn config_i32(x: i32) -> i32 { return x + 2 }
-    fn config_i64(x: i64) -> i64 { return x + 3i64 }
-    fn config_bool(x: bool) -> bool { return !x }
+    fn load_config(path: string) -> string { return path; }
+    fn close_config(code: i32) -> i32 { return code + 1; }
+    fn required_config(a: i32, b: i32) -> i32 { return a * b; }
+    fn config_string(text: string) -> i32 { return len(text); }
+    fn config_i32(x: i32) -> i32 { return x + 2; }
+    fn config_i64(x: i64) -> i64 { return x + 3i64; }
+    fn config_bool(x: bool) -> bool { return !x; }
     fn main() -> i32 {
-        if (load_config("abc") == "abc") { } else { return 1 }
-        if (close_config(1) != 2) { return 2 }
-        if (required_config(6, 7) != 42) { return 3 }
-        if (config_string("four") != 4) { return 4 }
-        if (config_i32(1) != 3) { return 5 }
-        if (config_i64(1i64) != 4i64) { return 6 }
-        if (config_bool(true)) { return 7 }
-        return 42
+        if (load_config("abc") == "abc") { } else { return 1; }
+        if (close_config(1) != 2) { return 2; }
+        if (required_config(6, 7) != 42) { return 3; }
+        if (config_string("four") != 4) { return 4; }
+        if (config_i32(1) != 3) { return 5; }
+        if (config_i64(1i64) != 4i64) { return 6; }
+        if (config_bool(true)) { return 7; }
+        return 42;
     }"#;
     let program = parse(Path::new("main.xen"), source).unwrap();
     let typed = check(&program).unwrap();
@@ -324,15 +324,15 @@ fn program_functions_named_like_std_config_exports_are_called() {
 #[test]
 fn calling_a_closure_keeps_the_list_it_captured() {
     let source = r#"fn main() -> i32 {
-        let items: list<i32> = [20, 22]
-        let sum: fn(i32) -> i32 = fn(extra: i32) -> i32 => items[0] + items[1] + extra
-        let mut total = 0
+        let items: list<i32> = [20, 22];
+        let sum: fn(i32) -> i32 = fn(extra: i32) -> i32 => items[0] + items[1] + extra;
+        let mut total = 0;
         for (turn in range(0, 5)) {
-            total = sum(turn)
-            let other: list<i32> = [7, 7]
-            if len(other) != 2 { return 1 }
+            total = sum(turn);
+            let other: list<i32> = [7, 7];
+            if (len(other) != 2) { return 1; }
         }
-        return items[0] + items[1] + total - 46
+        return items[0] + items[1] + total - 46;
     }"#;
     let program = parse(Path::new("main.xen"), source).unwrap();
     let checked = check(&program).unwrap();

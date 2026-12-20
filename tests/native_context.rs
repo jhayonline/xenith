@@ -58,25 +58,25 @@ fn a_configuration_reads_as_data() {
             binds:      movement() + workspaces(),
             rules:      [{ app: "com.apple.finder", float: true }],
             exec_once:  ["open -a Ghostty"],
-        }))
-        return 0
+        }));
+        return 0;
     }
 
     fn movement() -> list<Bind> {
-        let mut binds: list<Bind> = []
-        let keys: list<tuple<string, Direction>> = [("H", Left), ("L", Right)]
+        let mut binds: list<Bind> = [];
+        let keys: list<tuple<string, Direction>> = [("H", Left), ("L", Right)];
         for (pair in keys) {
-            binds = append(binds, { mods: "SUPER", key: pair[0], action: MoveFocus(pair[1]) })
+            binds = append(binds, { mods: "SUPER", key: pair[0], action: MoveFocus(pair[1]) });
         }
-        return binds
+        return binds;
     }
 
     fn workspaces() -> list<Bind> {
-        let mut binds: list<Bind> = []
+        let mut binds: list<Bind> = [];
         for (i in range(1, 3)) {
-            binds = append(binds, { mods: "SUPER", key: "{i}", action: Workspace(i) })
+            binds = append(binds, { mods: "SUPER", key: "{i}", action: Workspace(i) });
         }
-        return binds
+        return binds;
     }
     "##);
     assert!(output.status.success());
@@ -102,14 +102,14 @@ fn a_configuration_reads_as_data() {
 
 #[test]
 fn an_unnamed_struct_literal_is_checked_like_a_named_one() {
-    let base = "struct Gaps { inner: i32 = 4, outer: i32 } fn show(gaps: Gaps) -> i32 { return gaps.inner }";
-    let found = errors(&format!("{base} fn main() -> i32 {{ return show({{ outer: 1, wide: 2 }}) }}"));
+    let base = "struct Gaps { inner: i32 = 4, outer: i32 } fn show(gaps: Gaps) -> i32 { return gaps.inner; }";
+    let found = errors(&format!("{base} fn main() -> i32 {{ return show({{ outer: 1, wide: 2 }}); }}"));
     assert!(found.iter().any(|m| m == "unknown field `wide` of `Gaps`"), "{found:?}");
-    let found = errors(&format!("{base} fn main() -> i32 {{ return show({{ inner: 1 }}) }}"));
+    let found = errors(&format!("{base} fn main() -> i32 {{ return show({{ inner: 1 }}); }}"));
     assert!(found.iter().any(|m| m == "missing field `outer`"), "{found:?}");
-    let found = errors(&format!("{base} fn main() -> i32 {{ return show({{ outer: \"wide\" }}) }}"));
+    let found = errors(&format!("{base} fn main() -> i32 {{ return show({{ outer: \"wide\" }}); }}"));
     assert!(found.iter().any(|m| m.contains("field `outer` of `Gaps` expects `i32`, found `string`")), "{found:?}");
-    let output = run(&format!("{base} fn main() -> i32 {{ return show({{ outer: 1 }}) }}"));
+    let output = run(&format!("{base} fn main() -> i32 {{ return show({{ outer: 1 }}); }}"));
     assert_eq!(output.status.code(), Some(4));
 }
 
@@ -117,9 +117,9 @@ fn an_unnamed_struct_literal_is_checked_like_a_named_one() {
 fn braces_are_still_a_map_where_a_map_is_expected() {
     let output = run(r#"
     fn main() -> i32 {
-        let key: string = "a"
-        let scores: map<string, i32> = {key: 40, "b": 2}
-        return scores["a"] + scores["b"]
+        let key: string = "a";
+        let scores: map<string, i32> = {key: 40, "b": 2};
+        return scores["a"] + scores["b"];
     }"#);
     assert_eq!(output.status.code(), Some(42));
 }
@@ -128,11 +128,11 @@ fn braces_are_still_a_map_where_a_map_is_expected() {
 fn adding_lists_leaves_both_unchanged() {
     let output = run(r#"
     fn main() -> i32 {
-        let first: list<i32> = [1, 2]
-        let second: list<i32> = [3]
-        let both: list<i32> = first + second + [4]
-        echo("{len(first)} {len(second)} {len(both)} {both[3]}")
-        return 0
+        let first: list<i32> = [1, 2];
+        let second: list<i32> = [3];
+        let both: list<i32> = first + second + [4];
+        echo("{len(first)} {len(second)} {len(both)} {both[3]}");
+        return 0;
     }"#);
     assert_eq!(String::from_utf8_lossy(&output.stdout), "2 1 4 4\n");
 }
@@ -146,11 +146,11 @@ fn unnamed_structs_nest_inside_unnamed_structs() {
     struct Edge { side: Side = Left, width: i64 = 1 }
     struct Frame { top: Edge = {}, label: string = "x" }
     fn main() -> i32 {
-        let frame: Frame = { top: { side: Right, width: 5 } }
-        let plain: Frame = {}
-        echo(json_encode(frame))
-        echo(json_encode(plain))
-        return 0
+        let frame: Frame = { top: { side: Right, width: 5 } };
+        let plain: Frame = {};
+        echo(json_encode(frame));
+        echo(json_encode(plain));
+        return 0;
     }"#);
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
@@ -167,13 +167,13 @@ fn a_struct_built_from_a_temporary_keeps_the_list_it_shares() {
     struct Gaps { inner: i32 = 8, outer: i32 = 8 }
     struct Config { gaps: Gaps = {}, names: list<string> = [] }
     fn set(config: Config, inner: i32) -> Config {
-        return Config { gaps: { inner: inner }, names: config.names }
+        return Config { gaps: { inner: inner }, names: config.names };
     }
     fn main() -> i32 {
-        let out: Config = Config { names: ["x", "y"] }.set(6)
-        let pair: tuple<list<string>, i32> = (out.names, 1)
-        echo("{len(out.names)} {out.names[1]} {out.gaps.inner} {len(pair[0])}")
-        return 0
+        let out: Config = Config { names: ["x", "y"] }.set(6);
+        let pair: tuple<list<string>, i32> = (out.names, 1);
+        echo("{len(out.names)} {out.names[1]} {out.gaps.inner} {len(pair[0])}");
+        return 0;
     }"#);
     assert_eq!(String::from_utf8_lossy(&output.stdout), "2 y 6 2\n");
 }
@@ -181,15 +181,15 @@ fn a_struct_built_from_a_temporary_keeps_the_list_it_shares() {
 #[test]
 fn a_misspelled_variant_names_its_enum_and_the_closest_variant() {
     let base = "enum Key { H, J, Return } enum Direction { Left, Right } \
-                fn first(keys: list<tuple<Key, Direction>>) -> i32 { return len(keys) }";
-    let found = errors(&format!("{base} fn main() -> i32 {{ return first([(Hh, Left)]) }}"));
+                fn first(keys: list<tuple<Key, Direction>>) -> i32 { return len(keys); }";
+    let found = errors(&format!("{base} fn main() -> i32 {{ return first([(Hh, Left)]); }}"));
     assert!(found.iter().any(|m| m == "unknown variant `Hh` of `Key`: did you mean `H`?"), "{found:?}");
-    let found = errors(&format!("{base} fn main() -> i32 {{ return first([(j, Left)]) }}"));
+    let found = errors(&format!("{base} fn main() -> i32 {{ return first([(j, Left)]); }}"));
     assert!(found.iter().any(|m| m == "unknown variant `j` of `Key`: did you mean `J`?"), "{found:?}");
-    let found = errors(&format!("{base} fn main() -> i32 {{ return first([(H, Up)]) }}"));
+    let found = errors(&format!("{base} fn main() -> i32 {{ return first([(H, Up)]); }}"));
     assert!(found.iter().any(|m| m == "unknown variant `Up` of `Direction`"), "{found:?}");
     // A lowercase name that is not close to a variant is still an unknown name.
-    let found = errors(&format!("{base} fn main() -> i32 {{ return first([(missing, Left)]) }}"));
+    let found = errors(&format!("{base} fn main() -> i32 {{ return first([(missing, Left)]); }}"));
     assert!(found.iter().any(|m| m == "unknown name `missing`"), "{found:?}");
 }
 
@@ -198,14 +198,14 @@ fn a_misspelled_field_suggests_the_closest_field() {
     let base = "struct General { gaps_in: i32 = 8, gaps_out: i32 = 8 }";
     let expected = "unknown field `gaps_ot` of `General`: did you mean `gaps_out`?";
     for body in [
-        "let general: General = { gaps_ot: 3 }",
-        "let general: General = General { gaps_ot: 3 }",
-        "let general: General = {} let gaps: i32 = general.gaps_ot",
+        "let general: General = { gaps_ot: 3 };",
+        "let general: General = General { gaps_ot: 3 };",
+        "let general: General = {}; let gaps: i32 = general.gaps_ot;",
     ] {
-        let found = errors(&format!("{base} fn main() -> i32 {{ {body} return 0 }}"));
+        let found = errors(&format!("{base} fn main() -> i32 {{ {body} return 0; }}"));
         assert!(found.iter().any(|m| m == expected), "{body}: {found:?}");
     }
-    let found = errors(&format!("{base} fn main() -> i32 {{ let general: General = {{ banana: 3 }} return 0 }}"));
+    let found = errors(&format!("{base} fn main() -> i32 {{ let general: General = {{ banana: 3 }}; return 0; }}"));
     assert!(found.iter().any(|m| m == "unknown field `banana` of `General`"), "{found:?}");
 }
 
@@ -215,14 +215,14 @@ fn flat_map_builds_a_list_from_each_item() {
     enum Direction { Left, Right }
     struct Bind { key: string, action: Direction }
     fn main() -> i32 {
-        let keys: list<tuple<string, Direction>> = [("H", Left), ("L", Right)]
+        let keys: list<tuple<string, Direction>> = [("H", Left), ("L", Right)];
         let binds: list<Bind> = keys.flat_map(fn(pair: tuple<string, Direction>) -> list<Bind> => [
             { key: pair[0], action: pair[1] },
             { key: "S-{pair[0]}", action: pair[1] },
-        ])
-        let numbers: list<i32> = range(1, 4).flat_map(fn(i: i32) -> list<i32> => [i, i * 10])
-        echo("{len(binds)} {binds[1].key} {binds[3].key} {len(numbers)} {numbers[5]}")
-        return 0
+        ]);
+        let numbers: list<i32> = range(1, 4).flat_map(fn(i: i32) -> list<i32> => [i, i * 10]);
+        echo("{len(binds)} {binds[1].key} {binds[3].key} {len(numbers)} {numbers[5]}");
+        return 0;
     }"#);
     assert_eq!(String::from_utf8_lossy(&output.stdout), "4 S-H S-L 6 30\n");
 }
@@ -231,12 +231,12 @@ fn flat_map_builds_a_list_from_each_item() {
 fn built_in_operations_can_be_called_as_methods() {
     let output = run(r#"
     fn main() -> i32 {
-        let items: list<i32> = [1, 2, 3]
-        let more: list<i32> = items.map(fn(n: i32) -> i32 => n + 1)
-        let big: list<i32> = items.filter(fn(n: i32) -> bool => n > 1)
-        let longer: list<i32> = items.append(4)
-        echo("{more[0]} {len(big)} {len(longer)} {items.len()}")
-        return 0
+        let items: list<i32> = [1, 2, 3];
+        let more: list<i32> = items.map(fn(n: i32) -> i32 => n + 1);
+        let big: list<i32> = items.filter(fn(n: i32) -> bool => n > 1);
+        let longer: list<i32> = items.append(4);
+        echo("{more[0]} {len(big)} {len(longer)} {items.len()}");
+        return 0;
     }"#);
     assert_eq!(String::from_utf8_lossy(&output.stdout), "2 2 4 3\n");
 }
@@ -248,22 +248,22 @@ fn nested_loops_carry_assignments_outward() {
     // through the outer loop.
     let output = run(r#"
     fn main() -> i32 {
-        let mut out: list<i32> = []
-        let mut count: i32 = 0
+        let mut out: list<i32> = [];
+        let mut count: i32 = 0;
         for (item in [1, 2]) {
             for (part in [item, item * 10]) {
-                out = append(out, part)
+                out = append(out, part);
                 for (deep in [part]) {
-                    count = count + deep
+                    count = count + deep;
                 }
             }
             try {
-                count = count + 1000
+                count = count + 1000;
             } catch (error) {
             }
         }
-        echo("{len(out)} {out[3]} {count}")
-        return 0
+        echo("{len(out)} {out[3]} {count}");
+        return 0;
     }"#);
     assert_eq!(String::from_utf8_lossy(&output.stdout), "4 20 2033\n");
 }
@@ -278,20 +278,20 @@ fn a_named_function_can_be_passed_where_a_callback_is_expected() {
         return match modifier {
             Mod::Super => "SUPER"
             Mod::Shift => "SHIFT"
-        }
+        };
     }
-    fn double(n: i32) -> i32 { return n * 2 }
-    fn is_big(n: i32) -> bool { return n > 2 }
-    fn twice(n: i32) -> list<i32> { return [n, n] }
+    fn double(n: i32) -> i32 { return n * 2; }
+    fn is_big(n: i32) -> bool { return n > 2; }
+    fn twice(n: i32) -> list<i32> { return [n, n]; }
     fn main() -> i32 {
-        let mods: list<Mod> = [Super, Shift]
-        let names: list<string> = mods.map(mod_name)
-        let numbers: list<i32> = [1, 2, 3]
-        let doubled: list<i32> = map(numbers, double)
-        let big: list<i32> = numbers.filter(is_big)
-        let pairs: list<i32> = numbers.flat_map(twice)
-        echo("{names[0]} {names[1]} {doubled[2]} {len(big)} {len(pairs)}")
-        return 0
+        let mods: list<Mod> = [Super, Shift];
+        let names: list<string> = mods.map(mod_name);
+        let numbers: list<i32> = [1, 2, 3];
+        let doubled: list<i32> = map(numbers, double);
+        let big: list<i32> = numbers.filter(is_big);
+        let pairs: list<i32> = numbers.flat_map(twice);
+        echo("{names[0]} {names[1]} {doubled[2]} {len(big)} {len(pairs)}");
+        return 0;
     }"#);
     assert_eq!(String::from_utf8_lossy(&output.stdout), "SUPER SHIFT 6 1 6\n");
 }

@@ -6,14 +6,14 @@ use std::{path::Path, process::Command};
 fn lists_and_maps_hold_bytes() {
     let source = r#"
 function main() -> i32 {
-    let mut blobs: list<bytes> = [bytes("one"), bytes("three")]
-    echo("{len(blobs[1])} {blobs[1][0]}")
-    blobs[0] = bytes("seven")
-    echo("{len(blobs[0])} {blobs[0][4]}")
-    let named: map<string, bytes> = { "a": bytes("xy") }
-    let found = named["a"]
-    echo("{len(found)} {found[1]}")
-    return 0
+    let mut blobs: list<bytes> = [bytes("one"), bytes("three")];
+    echo("{len(blobs[1])} {blobs[1][0]}");
+    blobs[0] = bytes("seven");
+    echo("{len(blobs[0])} {blobs[0][4]}");
+    let named: map<string, bytes> = { "a": bytes("xy") };
+    let found = named["a"];
+    echo("{len(found)} {found[1]}");
+    return 0;
 }
 "#;
     let program = xenith::native::syntax::parse(Path::new("main.xen"), source).unwrap();

@@ -12,6 +12,9 @@ pub struct StructLayout {
     pub variants: Option<Vec<(String, Vec<Type>)>>,
 }
 
+/// What is wrong with a program that has nowhere to start.
+pub const MISSING_MAIN: &str = "expected exactly one main";
+
 #[derive(Debug, Clone)]
 pub struct TypedProgram(
     pub Program,
@@ -139,7 +142,7 @@ fn check_with_stats(
         // Another program calls its functions.
     } else if mains.len() != 1 {
         errors.push(Diagnostic {
-            message: "expected exactly one main".into(),
+            message: MISSING_MAIN.into(),
             span: None,
         });
     } else {
@@ -4941,15 +4944,15 @@ fn encoder_source(ty: &Type, layouts: &HashMap<String, StructLayout>) -> String 
     let name = encoder_name(ty);
     let parameter = type_source(ty);
     let body = match ty {
-        Type::I32 | Type::I64 | Type::Float | Type::Bool => "    return \"{__value}\"".to_string(),
-        Type::Null => "    return \"null\"".to_string(),
-        Type::String => "    return json_escape(__value)".to_string(),
+        Type::I32 | Type::I64 | Type::Float | Type::Bool => "    return \"{__value}\";".to_string(),
+        Type::Null => "    return \"null\";".to_string(),
+        Type::String => "    return json_escape(__value);".to_string(),
         Type::List(element) => format!(
-            "    let mut __out: string = \"[\"\n    let mut __first: bool = true\n    for (__item in __value) {{\n        if (__first) {{ __first = false }} else {{ __out = __out + \",\" }}\n        __out = __out + {}(__item)\n    }}\n    return __out + \"]\"",
+            "    let mut __out: string = \"[\";\n    let mut __first: bool = true;\n    for (__item in __value) {{\n        if (__first) {{ __first = false; }} else {{ __out = __out + \",\"; }}\n        __out = __out + {}(__item);\n    }}\n    return __out + \"]\";",
             encoder_name(element)
         ),
         Type::Map(_, value) => format!(
-            "    let mut __out: string = \"{{{{\"\n    let mut __first: bool = true\n    for (__key in __value) {{\n        if (__first) {{ __first = false }} else {{ __out = __out + \",\" }}\n        __out = __out + json_escape(__key) + \":\" + {}(__value[__key])\n    }}\n    return __out + \"}}}}\"",
+            "    let mut __out: string = \"{{{{\";\n    let mut __first: bool = true;\n    for (__key in __value) {{\n        if (__first) {{ __first = false; }} else {{ __out = __out + \",\"; }}\n        __out = __out + json_escape(__key) + \":\" + {}(__value[__key]);\n    }}\n    return __out + \"}}}}\";",
             encoder_name(value)
         ),
         Type::Tuple(items) => {
@@ -4958,13 +4961,13 @@ fn encoder_source(ty: &Type, layouts: &HashMap<String, StructLayout>) -> String 
                 .enumerate()
                 .map(|(index, item)| format!("{}(__value[{index}])", encoder_name(item)))
                 .collect();
-            format!("    return \"[\" + {} + \"]\"", parts.join(" + \",\" + "))
+            format!("    return \"[\" + {} + \"]\";", parts.join(" + \",\" + "))
         }
         Type::Named(type_name) => {
             let layout = &layouts[type_name];
             match (&layout.variants, optional_payload(ty, layouts)) {
                 (Some(_), Some(inner)) => format!(
-                    "    return match __value {{\n        Some(__inner) => {}(__inner)\n        None => \"null\"\n    }}",
+                    "    return match __value {{\n        Some(__inner) => {}(__inner)\n        None => \"null\"\n    }};",
                     encoder_name(inner)
                 ),
                 (Some(variants), None) => {
@@ -4978,36 +4981,36 @@ fn encoder_source(ty: &Type, layouts: &HashMap<String, StructLayout>) -> String 
                             ),
                         })
                         .collect();
-                    format!("    return match __value {{\n{}\n    }}", arms.join("\n"))
+                    format!("    return match __value {{\n{}\n    }};", arms.join("\n"))
                 }
                 (None, _) => {
                     let mut lines = vec![
-                        "    let mut __out: string = \"{{\"".to_string(),
-                        "    let mut __first: bool = true".to_string(),
+                        "    let mut __out: string = \"{{\";".to_string(),
+                        "    let mut __first: bool = true;".to_string(),
                     ];
                     for (field, field_type) in &layout.fields {
-                        let separator = "if (__first) { __first = false } else { __out = __out + \",\" }";
+                        let separator = "if (__first) { __first = false; } else { __out = __out + \",\"; }";
                         match optional_payload(field_type, layouts) {
                             // An unset optional field is left out.
                             Some(inner) => {
                                 lines.push(format!(
-                                    "    let __json_{field}: string = match __value.{field} {{\n        Some(__inner) => {}(__inner)\n        None => \"\"\n    }}",
+                                    "    let __json_{field}: string = match __value.{field} {{\n        Some(__inner) => {}(__inner)\n        None => \"\"\n    }};",
                                     encoder_name(inner)
                                 ));
                                 lines.push(format!(
-                                    "    if (len(__json_{field}) > 0) {{\n        {separator}\n        __out = __out + \"\\\"{field}\\\":\" + __json_{field}\n    }}"
+                                    "    if (len(__json_{field}) > 0) {{\n        {separator}\n        __out = __out + \"\\\"{field}\\\":\" + __json_{field};\n    }}"
                                 ));
                             }
                             None => {
                                 lines.push(format!("    {separator}"));
                                 lines.push(format!(
-                                    "    __out = __out + \"\\\"{field}\\\":\" + {}(__value.{field})",
+                                    "    __out = __out + \"\\\"{field}\\\":\" + {}(__value.{field});",
                                     encoder_name(field_type)
                                 ));
                             }
                         }
                     }
-                    lines.push("    return __out + \"}}\"".to_string());
+                    lines.push("    return __out + \"}}\";".to_string());
                     lines.join("\n")
                 }
             }
@@ -5132,7 +5135,7 @@ fn flat_map_source(element: &Type, result: &Type) -> String {
     let items = format!("list<{}>", type_source(element));
     let list = type_source(result);
     format!(
-        "function {}(__items: {items}, __callback: fn({}) -> {list}) -> {list} {{\n    let mut __out: {list} = []\n    for (__item in __items) {{\n        for (__part in __callback(__item)) {{\n            __out = append(__out, __part)\n        }}\n    }}\n    return __out\n}}\n",
+        "function {}(__items: {items}, __callback: fn({}) -> {list}) -> {list} {{\n    let mut __out: {list} = [];\n    for (__item in __items) {{\n        for (__part in __callback(__item)) {{\n            __out = append(__out, __part);\n        }}\n    }}\n    return __out;\n}}\n",
         flat_map_name(element, result),
         type_source(element),
     )
@@ -5147,7 +5150,7 @@ fn concat_name(element: &Type) -> String {
 fn concat_source(element: &Type) -> String {
     let list = format!("list<{}>", type_source(element));
     format!(
-        "function {}(__left: {list}, __right: {list}) -> {list} {{\n    let mut __out: {list} = __left\n    for (__item in __right) {{\n        __out = append(__out, __item)\n    }}\n    return __out\n}}\n",
+        "function {}(__left: {list}, __right: {list}) -> {list} {{\n    let mut __out: {list} = __left;\n    for (__item in __right) {{\n        __out = append(__out, __item);\n    }}\n    return __out;\n}}\n",
         concat_name(element)
     )
 }
@@ -5343,9 +5346,9 @@ mod incremental_tests {
     #[test]
     fn incremental_check_rechecks_the_changed_function_only() {
         let original =
-            "function helper() -> i64 { return 1i64 }\nfunction main() -> i32 { return 0 }";
+            "function helper() -> i64 { return 1i64; }\nfunction main() -> i32 { return 0; }";
         let changed =
-            "function helper() -> i64 { return 2i64 }\nfunction main() -> i32 { return 0 }";
+            "function helper() -> i64 { return 2i64; }\nfunction main() -> i32 { return 0; }";
         let path = Path::new("main.xen");
         let first_program = syntax::parse(path, original).unwrap();
         let previous = check(&first_program).unwrap();
@@ -5357,8 +5360,8 @@ mod incremental_tests {
     #[test]
     fn checker_type_errors_point_to_the_wrong_argument_and_return_value() {
         let source = concat!(
-            "function add(value: i32) -> i32 { return value }\n",
-            "function main() -> i32 { let result: i32 = add(\"not an integer\") return \"not an integer\" }",
+            "function add(value: i32) -> i32 { return value; }\n",
+            "function main() -> i32 { let result: i32 = add(\"not an integer\"); return \"not an integer\"; }",
         );
         let program = syntax::parse(Path::new("main.xen"), source).unwrap();
         let errors = check_incremental_with_files(&program, None).unwrap_err();

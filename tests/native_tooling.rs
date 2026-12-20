@@ -31,7 +31,7 @@ fn project(directory: &Path, main: &str) -> PathBuf {
 #[test]
 fn exit_codes_separate_program_errors_from_usage_and_toolchain_failures() {
     let directory = tempfile::tempdir().unwrap();
-    let broken = project(directory.path(), "function main() -> i32 { return missing }\n");
+    let broken = project(directory.path(), "function main() -> i32 { return missing; }\n");
     assert_eq!(xenith(&broken, &["check"]).status.code(), Some(1), "compile errors");
     assert_eq!(xenith(&broken, &["build"]).status.code(), Some(1), "compile errors");
 
@@ -43,7 +43,7 @@ fn exit_codes_separate_program_errors_from_usage_and_toolchain_failures() {
 #[test]
 fn a_missing_c_compiler_is_one_clear_error() {
     let directory = tempfile::tempdir().unwrap();
-    let root = project(directory.path(), "function main() -> i32 { return 0 }\n");
+    let root = project(directory.path(), "function main() -> i32 { return 0; }\n");
     let empty = tempfile::tempdir().unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_xenith"))
         .arg("build")
@@ -72,7 +72,7 @@ fn diagnostics_come_out_as_json_records() {
     let directory = tempfile::tempdir().unwrap();
     let root = project(
         directory.path(),
-        "function main() -> i32 {\n    let value: i32 = lenght(\"abc\")\n    return value\n}\n",
+        "function main() -> i32 {\n    let value: i32 = lenght(\"abc\");\n    return value;\n}\n",
     );
     for command in ["check", "build"] {
         let output = xenith(&root, &[command, "--message-format", "json"]);
@@ -95,7 +95,7 @@ fn diagnostics_come_out_as_json_records() {
 #[test]
 fn a_successful_build_reports_its_executable() {
     let directory = tempfile::tempdir().unwrap();
-    let root = project(directory.path(), "function main() -> i32 {\n    echo(\"only this\")\n    return 0\n}\n");
+    let root = project(directory.path(), "function main() -> i32 {\n    echo(\"only this\");\n    return 0;\n}\n");
     let first = json_lines(&xenith(&root, &["build", "--message-format", "json"]));
     assert_eq!(first.len(), 1);
     assert_eq!(first[0]["type"], "build");
@@ -113,7 +113,7 @@ fn a_successful_build_reports_its_executable() {
 #[test]
 fn other_failures_come_out_as_one_error_record() {
     let directory = tempfile::tempdir().unwrap();
-    let root = project(directory.path(), "function main() -> i32 { return 0 }\n");
+    let root = project(directory.path(), "function main() -> i32 { return 0; }\n");
     let empty = tempfile::tempdir().unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_xenith"))
         .args(["build", "--message-format", "json"])
@@ -149,7 +149,7 @@ fn version_names_the_compiler_and_its_edition() {
 #[test]
 fn a_project_for_a_newer_edition_is_refused_clearly() {
     let directory = tempfile::tempdir().unwrap();
-    let root = project(directory.path(), "function main() -> i32 { return 0 }\n");
+    let root = project(directory.path(), "function main() -> i32 { return 0; }\n");
     fs::write(
         root.join("xenith.toml"),
         "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2031\"\n",
@@ -200,7 +200,7 @@ fn an_unknown_name_inside_an_expression_is_reported_at_the_name() {
     let directory = tempfile::tempdir().unwrap();
     let root = project(
         directory.path(),
-        "function main() -> i32 {\n    let count: i32 = 1\n    let total: i32 = count + missing\n    return total\n}\n",
+        "function main() -> i32 {\n    let count: i32 = 1;\n    let total: i32 = count + missing;\n    return total;\n}\n",
     );
     let records = json_lines(&xenith(&root, &["check", "--message-format", "json"]));
     let diagnostic = &records[0];

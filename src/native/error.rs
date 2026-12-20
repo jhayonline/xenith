@@ -435,7 +435,7 @@ pub fn diagnostic_help(message: &str) -> Option<(&'static str, Option<&'static s
                 "pass an argument whose type reveals the missing type, or give the value an explicit type",
             ),
         ))
-    } else if message == "expected exactly one main" {
+    } else if message == super::check::MISSING_MAIN {
         Some((
             "an executable project needs exactly one entry function named `main`",
             Some("add one `function main() -> i32` and remove or rename any extra main functions"),

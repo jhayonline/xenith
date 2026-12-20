@@ -37,32 +37,32 @@ fn optional_fields_arguments_returns_and_matches() {
         let title: string = match rule.title {
             Some(text) => text
             None => "(any title)"
-        }
+        };
         let workspace: i64 = match rule.workspace {
             Some(number) => number
             None => 0
-        }
-        return "{rule.app} {title} float={rule.float} ws={workspace}"
+        };
+        return "{rule.app} {title} float={rule.float} ws={workspace}";
     }
     fn first_word(text: string) -> Option<string> {
-        if (len(text) == 0) { return None }
-        return Some(text)
+        if (len(text) == 0) { return None; }
+        return Some(text);
     }
     fn main() -> i32 {
-        echo(describe(Rule { app: "com.apple.finder" }))
-        echo(describe(Rule { app: "Safari", title: Some("Downloads"), float: true, workspace: Some(3) }))
-        let nothing: Option<string> = first_word("")
-        if (nothing == None) { echo("empty is None") }
-        let values: list<Option<i64>> = [Some(1), None, Some(3)]
-        let mut total: i64 = 0
+        echo(describe(Rule { app: "com.apple.finder" }));
+        echo(describe(Rule { app: "Safari", title: Some("Downloads"), float: true, workspace: Some(3) }));
+        let nothing: Option<string> = first_word("");
+        if (nothing == None) { echo("empty is None"); }
+        let values: list<Option<i64>> = [Some(1), None, Some(3)];
+        let mut total: i64 = 0;
         for (value in values) {
             total = total + match value {
                 Some(n) => n
                 None => 0
-            }
+            };
         }
-        echo("total {total}")
-        return 0
+        echo("total {total}");
+        return 0;
     }"#);
     assert_eq!(output.status.code(), Some(0));
     assert_eq!(
@@ -73,11 +73,11 @@ fn optional_fields_arguments_returns_and_matches() {
 
 #[test]
 fn optional_values_report_mistakes() {
-    let found = errors("fn main() -> i32 { let x: Option<string> = Some(3) return 0 }");
+    let found = errors("fn main() -> i32 { let x: Option<string> = Some(3); return 0; }");
     assert!(found.iter().any(|m| m.contains("`Some` expects `string`, found `i32`")), "{found:?}");
-    let found = errors("fn main() -> i32 { let x: Option<i32> = Some(1, 2) return 0 }");
+    let found = errors("fn main() -> i32 { let x: Option<i32> = Some(1, 2); return 0; }");
     assert!(found.iter().any(|m| m.contains("takes 1 value")), "{found:?}");
-    let found = errors("fn size() -> i32 { return 4 } struct G { gaps: Option<i32> = Some(size()) } fn main() -> i32 { return 0 }");
+    let found = errors("fn size() -> i32 { return 4; } struct G { gaps: Option<i32> = Some(size()) } fn main() -> i32 { return 0; }");
     assert!(found.iter().any(|m| m.contains("must be a constant")), "{found:?}");
 }
 
@@ -86,11 +86,11 @@ fn a_program_with_its_own_option_keeps_it() {
     let output = run(r#"
     enum Option { Yes, No }
     fn main() -> i32 {
-        let answer: Option = Option::Yes
+        let answer: Option = Option::Yes;
         return match answer {
             Option::Yes => 42
             Option::No => 1
-        }
+        };
     }"#);
     assert_eq!(output.status.code(), Some(42));
 }

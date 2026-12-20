@@ -1,115 +1,115 @@
-grab { args } from "std::env"
-grab { Outcome } from "std::outcome"
-grab { FsError, read, write } from "std::fs"
-grab { Value, JsonError, parse, get, kind, as_string, as_i64, escape as escape_json, stringify } from "std::json"
+grab { args } from "std::env";
+grab { Outcome } from "std::outcome";
+grab { FsError, read, write } from "std::fs";
+grab { Value, JsonError, parse, get, kind, as_string, as_i64, escape as escape_json, stringify } from "std::json";
 
 function take_file_text(result: Outcome<string, FsError>) -> tuple<string, string> {
     return match (result) {
         Pass(value) => (value, "")
         Fail(error) => ("", error.message)
-    }
+    };
 }
 
 function file_write_error(result: Outcome<null, FsError>) -> string {
     return match (result) {
         Pass(value) => ""
         Fail(error) => error.message
-    }
+    };
 }
 
 function take_value(result: Outcome<Value, JsonError>) -> tuple<Value, string> {
     return match (result) {
         Pass(value) => (value, "")
         Fail(error) => (Value { raw: "null" }, error.message)
-    }
+    };
 }
 
 function take_text(result: Outcome<string, JsonError>) -> tuple<string, string> {
     return match (result) {
         Pass(value) => (value, "")
         Fail(error) => ("", error.message)
-    }
+    };
 }
 
 function take_i64(result: Outcome<i64, JsonError>) -> tuple<i64, string> {
     return match (result) {
         Pass(value) => (value, "")
         Fail(error) => (0i64, error.message)
-    }
+    };
 }
 
 function main() -> i32 {
-    let arguments = args()
+    let arguments = args();
     if (len(arguments) != 3) {
-        echo("usage: json_transformer <input.json> <output.json>")
-        return 2
+        echo("usage: json_transformer <input.json> <output.json>");
+        return 2;
     }
 
-        let input_result = take_file_text(read(arguments[1]))
+        let input_result = take_file_text(read(arguments[1]));
         if (len(input_result[1]) > 0) {
-            echo(input_result[1])
-            return 1
+            echo(input_result[1]);
+            return 1;
         }
-        let input = input_result[0]
+        let input = input_result[0];
 
-        let decoded_result = take_value(parse(input))
+        let decoded_result = take_value(parse(input));
         if (len(decoded_result[1]) > 0) {
-            echo(decoded_result[1])
-            return 1
+            echo(decoded_result[1]);
+            return 1;
         }
-        let decoded = decoded_result[0]
+        let decoded = decoded_result[0];
 
-        let kind_result = take_text(kind(decoded))
+        let kind_result = take_text(kind(decoded));
         if (len(kind_result[1]) > 0) {
-            echo(kind_result[1])
-            return 1
+            echo(kind_result[1]);
+            return 1;
         }
         if (kind_result[0] != "object") {
-            echo("input must be a JSON object")
-            return 1
+            echo("input must be a JSON object");
+            return 1;
         }
 
-        let name_value_result = take_value(get(decoded, "name"))
+        let name_value_result = take_value(get(decoded, "name"));
         if (len(name_value_result[1]) > 0) {
-            echo(name_value_result[1])
-            return 1
+            echo(name_value_result[1]);
+            return 1;
         }
-        let name_result = take_text(as_string(name_value_result[0]))
+        let name_result = take_text(as_string(name_value_result[0]));
         if (len(name_result[1]) > 0) {
-            echo(name_result[1])
-            return 1
+            echo(name_result[1]);
+            return 1;
         }
 
-        let score_value_result = take_value(get(decoded, "score"))
+        let score_value_result = take_value(get(decoded, "score"));
         if (len(score_value_result[1]) > 0) {
-            echo(score_value_result[1])
-            return 1
+            echo(score_value_result[1]);
+            return 1;
         }
-        let score_result = take_i64(as_i64(score_value_result[0]))
+        let score_result = take_i64(as_i64(score_value_result[0]));
         if (len(score_result[1]) > 0) {
-            echo(score_result[1])
-            return 1
+            echo(score_result[1]);
+            return 1;
         }
 
-        let escaped_name = escape_json(name_result[0])
-        let updated_score = score_result[0] + 2i64
-        let output = "{{\"name\":{escaped_name},\"score\":{updated_score}}}"
-        let output_value_result = take_value(parse(output))
+        let escaped_name = escape_json(name_result[0]);
+        let updated_score = score_result[0] + 2i64;
+        let output = "{{\"name\":{escaped_name},\"score\":{updated_score}}}";
+        let output_value_result = take_value(parse(output));
         if (len(output_value_result[1]) > 0) {
-            echo(output_value_result[1])
-            return 1
+            echo(output_value_result[1]);
+            return 1;
         }
-        let pretty_result = take_text(stringify(output_value_result[0]))
+        let pretty_result = take_text(stringify(output_value_result[0]));
         if (len(pretty_result[1]) > 0) {
-            echo(pretty_result[1])
-            return 1
+            echo(pretty_result[1]);
+            return 1;
         }
-        let pretty_json = pretty_result[0]
-        let write_error = file_write_error(write(arguments[2], "{pretty_json}\n"))
+        let pretty_json = pretty_result[0];
+        let write_error = file_write_error(write(arguments[2], "{pretty_json}\n"));
         if (len(write_error) > 0) {
-            echo(write_error)
-            return 1
+            echo(write_error);
+            return 1;
         }
-        echo(pretty_json)
-        return 0
+        echo(pretty_json);
+        return 0;
 }

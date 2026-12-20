@@ -18,16 +18,16 @@ fn std_config_loads_typed_values_with_environment_overrides() {
     }
     let source = format!(
         r#"
-grab {{ load_config, config_string, config_i32, config_bool, required_config, close_config }} from "std::config"
+grab {{ load_config, config_string, config_i32, config_bool, required_config, close_config }} from "std::config";
 function main() -> i32 {{
-    let config: i64 = load_config("{}")
-    let host: string = config_string(config, "XENITH_NATIVE_CONFIG_HOST", "localhost")
-    let port: i32 = config_i32(config, "PORT", 80)
-    let enabled: bool = config_bool(config, "ENABLED", true)
-    let required_value: string = required_config(config, "REQUIRED")
-    close_config(config)
-    if (host == "env-host" && port == 8080 && !enabled && required_value == "yes") {{ return 0 }}
-    return 1
+    let config: i64 = load_config("{}");
+    let host: string = config_string(config, "XENITH_NATIVE_CONFIG_HOST", "localhost");
+    let port: i32 = config_i32(config, "PORT", 80);
+    let enabled: bool = config_bool(config, "ENABLED", true);
+    let required_value: string = required_config(config, "REQUIRED");
+    close_config(config);
+    if (host == "env-host" && port == 8080 && !enabled && required_value == "yes") {{ return 0; }}
+    return 1;
 }}
 "#,
         config_path.display()
@@ -53,17 +53,17 @@ fn std_config_required_missing_value_is_recoverable() {
     fs::write(&config_path, "PORT=8080\n").unwrap();
     let source = format!(
         r#"
-grab {{ load_config, required_config, close_config }} from "std::config"
+grab {{ load_config, required_config, close_config }} from "std::config";
 function main() -> i32 {{
-    let config: i64 = load_config("{}")
+    let config: i64 = load_config("{}");
     try {{
-        let value: string = required_config(config, "MISSING")
-        close_config(config)
-        return 1
+        let value: string = required_config(config, "MISSING");
+        close_config(config);
+        return 1;
     }} catch (error) {{
-        close_config(config)
-        if (error.code == "XEN300" && len(error.message) > 0) {{ return 0 }}
-        return 1
+        close_config(config);
+        if (error.code == "XEN300" && len(error.message) > 0) {{ return 0; }}
+        return 1;
     }}
 }}
 "#,
@@ -87,17 +87,17 @@ fn std_config_invalid_integer_is_recoverable() {
     fs::write(&config_path, "PORT=not-a-number\n").unwrap();
     let source = format!(
         r#"
-grab {{ load_config, config_i32, close_config }} from "std::config"
+grab {{ load_config, config_i32, close_config }} from "std::config";
 function main() -> i32 {{
-    let config: i64 = load_config("{}")
+    let config: i64 = load_config("{}");
     try {{
-        let port: i32 = config_i32(config, "PORT", 80)
-        close_config(config)
-        return 1
+        let port: i32 = config_i32(config, "PORT", 80);
+        close_config(config);
+        return 1;
     }} catch (error) {{
-        close_config(config)
-        if (error.code == "XEN300") {{ return 0 }}
-        return 1
+        close_config(config);
+        if (error.code == "XEN300") {{ return 0; }}
+        return 1;
     }}
 }}
 "#,

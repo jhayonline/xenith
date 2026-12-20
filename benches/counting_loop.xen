@@ -1,11 +1,11 @@
 # Native compiler benchmark: integer loop and accumulation.
 function main() -> i32 {
-    let mut i: i64 = 0
-    let mut total: i64 = 0
-    while i < 400000 {
-        total = total + i
-        i = i + 1
+    let mut i: i64 = 0;
+    let mut total: i64 = 0;
+    while (i < 400000) {
+        total = total + i;
+        i = i + 1;
     }
-    echo("{total}")
-    return 0
+    echo("{total}");
+    return 0;
 }

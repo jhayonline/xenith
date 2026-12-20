@@ -21,23 +21,23 @@ fn appending_never_changes_another_name_for_the_list() {
     let source = r#"
 struct Bag { items: list<string> }
 function grown(items: list<string>) -> list<string> {
-    let mut mine = items
-    mine = append(mine, "grown")
-    return mine
+    let mut mine = items;
+    mine = append(mine, "grown");
+    return mine;
 }
 function main() -> i32 {
-    let mut items: list<string> = []
-    for (i in range(0, 20)) { items = append(items, "item {i}") }
-    let snapshot = items
-    let bag = Bag { items: items }
-    items = append(items, items[3])
-    let more = grown(items)
-    items = append(items, "last")
-    echo("{len(snapshot)} {len(bag.items)} {len(items)} {len(more)}")
-    echo("{items[0]}, {items[20]}, {items[21]}, {more[21]}, {snapshot[19]}")
-    for (item in snapshot) { if item == "item 5" { items = append(items, item) } }
-    echo("{len(items)} {items[22]}")
-    return 0
+    let mut items: list<string> = [];
+    for (i in range(0, 20)) { items = append(items, "item {i}"); }
+    let snapshot = items;
+    let bag = Bag { items: items };
+    items = append(items, items[3]);
+    let more = grown(items);
+    items = append(items, "last");
+    echo("{len(snapshot)} {len(bag.items)} {len(items)} {len(more)}");
+    echo("{items[0]}, {items[20]}, {items[21]}, {more[21]}, {snapshot[19]}");
+    for (item in snapshot) { if (item == "item 5") { items = append(items, item); } }
+    echo("{len(items)} {items[22]}");
+    return 0;
 }
 "#;
     assert_eq!(
@@ -50,20 +50,20 @@ function main() -> i32 {
 fn appending_keeps_nested_lists_alive() {
     let source = r#"
 function row(start: i32) -> list<i32> {
-    let mut cells: list<i32> = []
-    for (i in range(start, start + 10)) { cells = append(cells, i) }
-    return cells
+    let mut cells: list<i32> = [];
+    for (i in range(start, start + 10)) { cells = append(cells, i); }
+    return cells;
 }
 function main() -> i32 {
-    let mut rows: list<list<i32>> = []
+    let mut rows: list<list<i32>> = [];
     for (i in range(0, 50)) {
-        let cells = row(i)
-        rows = append(rows, cells)
+        let cells = row(i);
+        rows = append(rows, cells);
     }
-    let mut total = 0
-    for (cells in rows) { for (cell in cells) { total = total + cell } }
-    echo("{len(rows)} {total}")
-    return 0
+    let mut total = 0;
+    for (cells in rows) { for (cell in cells) { total = total + cell; } }
+    echo("{len(rows)} {total}");
+    return 0;
 }
 "#;
     assert_eq!(output(source), "50 14500\n");
@@ -73,19 +73,19 @@ function main() -> i32 {
 fn counting_loops_follow_the_rules_of_range() {
     let source = r#"
 function main() -> i32 {
-    let mut seen = ""
-    for (i in range(3, 3)) { seen = seen + "never" }
-    for (i in range(5, 2)) { seen = seen + "never" }
-    for (i in range(-2, 2)) { if i == 0 { skip } seen = seen + "{i} " }
-    for (i in range(0, 9)) { if i == 2 { stop } for (j in range(i, 2)) { seen = seen + "{i}{j} " } }
-    let start: i64 = 4000000000
-    for (i in range(start, start + 2)) { seen = seen + "{i} " }
-    let mut end = 2
-    for (i in range(0, end)) { end = end + 5 }
-    for (i in range(2147483645, 2147483647)) { seen = seen + "{i} " }
-    echo("{seen}{end}")
-    try { for (i in range(0, 10 / (end - end))) { echo("never") } } catch (error) { echo(error.message) }
-    return 0
+    let mut seen = "";
+    for (i in range(3, 3)) { seen = seen + "never"; }
+    for (i in range(5, 2)) { seen = seen + "never"; }
+    for (i in range(-2, 2)) { if (i == 0) { skip; } seen = seen + "{i} "; }
+    for (i in range(0, 9)) { if (i == 2) { stop; } for (j in range(i, 2)) { seen = seen + "{i}{j} "; } }
+    let start: i64 = 4000000000;
+    for (i in range(start, start + 2)) { seen = seen + "{i} "; }
+    let mut end = 2;
+    for (i in range(0, end)) { end = end + 5; }
+    for (i in range(2147483645, 2147483647)) { seen = seen + "{i} "; }
+    echo("{seen}{end}");
+    try { for (i in range(0, 10 / (end - end))) { echo("never"); } } catch (error) { echo(error.message); }
+    return 0;
 }
 "#;
     assert_eq!(
@@ -98,17 +98,17 @@ function main() -> i32 {
 fn indexes_are_checked_at_both_ends() {
     let source = r#"
 function at(items: list<i32>, index: i32) -> string {
-    try { return "{items[index]}" } catch (error) { return error.message }
+    try { return "{items[index]}"; } catch (error) { return error.message; }
 }
 function main() -> i32 {
-    let items: list<i32> = [10, 20]
-    echo("{at(items, 0)}, {at(items, 1)}, {at(items, 2)}, {at(items, -1)}")
-    let mut changed: list<i32> = [1, 2]
-    try { changed[2] = 9 } catch (error) { echo(error.message) }
-    changed[1] = 5
-    let data = bytes("AB")
-    echo("{changed[0]}{changed[1]} {data[1]}")
-    return 0
+    let items: list<i32> = [10, 20];
+    echo("{at(items, 0)}, {at(items, 1)}, {at(items, 2)}, {at(items, -1)}");
+    let mut changed: list<i32> = [1, 2];
+    try { changed[2] = 9; } catch (error) { echo(error.message); }
+    changed[1] = 5;
+    let data = bytes("AB");
+    echo("{changed[0]}{changed[1]} {data[1]}");
+    return 0;
 }
 "#;
     assert_eq!(
@@ -120,22 +120,22 @@ function main() -> i32 {
 #[test]
 fn appended_temporaries_are_shared_correctly() {
     let source = r#"
-function pair(i: i32) -> list<i32> { return [i, i + 1] }
+function pair(i: i32) -> list<i32> { return [i, i + 1]; }
 function main() -> i32 {
-    let mut rows: list<list<i32>> = []
-    let mut blobs: list<bytes> = []
+    let mut rows: list<list<i32>> = [];
+    let mut blobs: list<bytes> = [];
     for (i in range(0, 200)) {
-        rows = append(rows, [i])
-        rows = append(rows, pair(i))
-        rows = append(rows, rows[0])
-        blobs = append(blobs, bytes("b{i}"))
+        rows = append(rows, [i]);
+        rows = append(rows, pair(i));
+        rows = append(rows, rows[0]);
+        blobs = append(blobs, bytes("b{i}"));
     }
-    let copy = append(rows, [7, 8, 9])
-    let other: list<i32> = [5, 5, 5]
-    let mut total = 0
-    for (row in copy) { for (cell in row) { total = total + cell } }
-    echo("{len(rows)} {len(copy)} {total} {len(blobs[199])} {other[0]}")
-    return 0
+    let copy = append(rows, [7, 8, 9]);
+    let other: list<i32> = [5, 5, 5];
+    let mut total = 0;
+    for (row in copy) { for (cell in row) { total = total + cell; } }
+    echo("{len(rows)} {len(copy)} {total} {len(blobs[199])} {other[0]}");
+    return 0;
 }
 "#;
     assert_eq!(output(source), "600 601 59924 4 5\n");
@@ -145,15 +145,15 @@ function main() -> i32 {
 fn a_list_can_grow_while_it_is_looped_over() {
     let source = r#"
 function main() -> i32 {
-    let mut items: list<i32> = []
-    for (i in range(0, 3)) { items = append(items, i) }
-    let mut seen = 0
+    let mut items: list<i32> = [];
+    for (i in range(0, 3)) { items = append(items, i); }
+    let mut seen = 0;
     for (item in items) {
-        seen = seen + 1
-        for (extra in range(0, 50)) { items = append(items, item) }
+        seen = seen + 1;
+        for (extra in range(0, 50)) { items = append(items, item); }
     }
-    echo("{seen} {len(items)} {items[152]}")
-    return 0
+    echo("{seen} {len(items)} {items[152]}");
+    return 0;
 }
 "#;
     assert_eq!(output(source), "3 153 2\n");

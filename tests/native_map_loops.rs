@@ -6,21 +6,21 @@ use std::{path::Path, process::Command};
 fn loops_give_keys_and_values() {
     let source = r#"
 function main() -> i32 {
-    let scores = {"b": 2, "a": 1}
-    let mut total = 0
+    let scores = {"b": 2, "a": 1};
+    let mut total = 0;
     for (key, value in scores) {
-        if key == "b" { skip }
-        total = total + value
-        echo("{key} {value}")
+        if (key == "b") { skip; }
+        total = total + value;
+        echo("{key} {value}");
     }
-    let groups = {"x": ["o" + "ne", "two"], "y": ["three"]}
+    let groups = {"x": ["o" + "ne", "two"], "y": ["three"]};
     for (key, items in groups) {
-        for (other, value in scores) { total = total + value * len(items) }
-        let first = fn() -> string => items[0] + key
-        echo(first())
+        for (other, value in scores) { total = total + value * len(items); }
+        let first = fn() -> string => items[0] + key;
+        echo(first());
     }
-    echo("{total}")
-    return 0
+    echo("{total}");
+    return 0;
 }
 "#;
     let program = xenith::native::syntax::parse(Path::new("main.xen"), source).unwrap();

@@ -50,26 +50,26 @@ fn build_and_run(project: &Path, name: &str) -> Output {
 }
 
 const OSXLAND_LIB: &str = r#"
-grab { modifier_label } from "keys"
+grab { modifier_label } from "keys";
 
 export struct Bind { mods: string, key: string, action: string }
 
 export function bind(mods: string, key: string, action: string) -> Bind {
-    return Bind { mods: modifier_label(mods), key: key, action: action }
+    return Bind { mods: modifier_label(mods), key: key, action: action };
 }
 
 export function describe(entry: Bind) -> string {
-    let mods: string = entry.mods
-    let key: string = entry.key
-    let action: string = entry.action
-    return "{mods}+{key} -> {action}"
+    let mods: string = entry.mods;
+    let key: string = entry.key;
+    let action: string = entry.action;
+    return "{mods}+{key} -> {action}";
 }
 "#;
 
 const OSXLAND_KEYS: &str = r#"
 export function modifier_label(mods: string) -> string {
-    if (mods == "SUPER") { return "Cmd" }
-    return mods
+    if (mods == "SUPER") { return "Cmd"; }
+    return mods;
 }
 "#;
 
@@ -90,16 +90,16 @@ fn a_config_imports_a_library_installed_outside_the_project() {
         &[(
             "main.xen",
             r#"
-grab { bind, describe, Bind } from "osxland"
-grab { modifier_label } from "osxland/keys"
+grab { bind, describe, Bind } from "osxland";
+grab { modifier_label } from "osxland/keys";
 
 function main() -> i32 {
-    let entry: Bind = bind("SUPER", "Q", "close")
-    let line: string = describe(entry)
-    echo(line)
-    let label: string = modifier_label("SUPER")
-    echo(label)
-    return 0
+    let entry: Bind = bind("SUPER", "Q", "close");
+    let line: string = describe(entry);
+    echo(line);
+    let label: string = modifier_label("SUPER");
+    echo(label);
+    return 0;
 }
 "#,
         )],
@@ -120,7 +120,7 @@ fn dependency_paths_are_relative_to_the_manifest_that_declares_them() {
         &[("osxland", "../osxland")],
         &[(
             "main.xen",
-            "grab { bind, describe } from \"osxland\"\nfunction main() -> i32 {\n    let line: string = describe(bind(\"ALT\", \"1\", \"workspace\"))\n    echo(line)\n    return 0\n}\n",
+            "grab { bind, describe } from \"osxland\";\nfunction main() -> i32 {\n    let line: string = describe(bind(\"ALT\", \"1\", \"workspace\"));\n    echo(line);\n    return 0;\n}\n",
         )],
     );
     let output = build_and_run(&config, "config");
@@ -134,7 +134,7 @@ fn a_library_resolves_its_own_dependencies() {
         &directory.path().join("base"),
         "base",
         &[],
-        &[("lib.xen", "export function base_value() -> i32 { return 40 }\n")],
+        &[("lib.xen", "export function base_value() -> i32 { return 40; }\n")],
     );
     // middle names `base` in its own manifest; the config never mentions it.
     package(
@@ -143,7 +143,7 @@ fn a_library_resolves_its_own_dependencies() {
         &[("base", "../base")],
         &[(
             "lib.xen",
-            "grab { base_value } from \"base\"\nexport function answer() -> i32 { return base_value() + 2 }\n",
+            "grab { base_value } from \"base\";\nexport function answer() -> i32 { return base_value() + 2; }\n",
         )],
     );
     let config = package(
@@ -152,7 +152,7 @@ fn a_library_resolves_its_own_dependencies() {
         &[("middle", "../middle")],
         &[(
             "main.xen",
-            "grab { answer } from \"middle\"\nfunction main() -> i32 { return answer() }\n",
+            "grab { answer } from \"middle\";\nfunction main() -> i32 { return answer(); }\n",
         )],
     );
     assert_eq!(build_and_run(&config, "config").status.code(), Some(42));
@@ -165,16 +165,16 @@ fn editing_a_dependency_rebuilds_the_config() {
         &directory.path().join("osxland"),
         "osxland",
         &[],
-        &[("lib.xen", "export function gaps() -> i32 { return 4 }\n")],
+        &[("lib.xen", "export function gaps() -> i32 { return 4; }\n")],
     );
     let config = package(
         &directory.path().join("config"),
         "config",
         &[("osxland", "../osxland")],
-        &[("main.xen", "grab { gaps } from \"osxland\"\nfunction main() -> i32 { return gaps() }\n")],
+        &[("main.xen", "grab { gaps } from \"osxland\";\nfunction main() -> i32 { return gaps(); }\n")],
     );
     assert_eq!(build_and_run(&config, "config").status.code(), Some(4));
-    fs::write(library.join("src/lib.xen"), "export function gaps() -> i32 { return 8 }\n").unwrap();
+    fs::write(library.join("src/lib.xen"), "export function gaps() -> i32 { return 8; }\n").unwrap();
     assert_eq!(build_and_run(&config, "config").status.code(), Some(8));
 }
 
@@ -191,7 +191,7 @@ fn an_undeclared_library_import_says_where_it_looked() {
         &directory.path().join("config"),
         "config",
         &[],
-        &[("main.xen", "grab { gaps } from \"osxland\"\nfunction main() -> i32 { return gaps() }\n")],
+        &[("main.xen", "grab { gaps } from \"osxland\";\nfunction main() -> i32 { return gaps(); }\n")],
     );
     let error = build_error(&config);
     assert!(error.contains("cannot find imported module `osxland`"), "{error}");
@@ -206,7 +206,7 @@ fn a_dependency_that_is_not_a_package_is_reported() {
         &directory.path().join("config"),
         "config",
         &[("osxland", "../empty")],
-        &[("main.xen", "grab { gaps } from \"osxland\"\nfunction main() -> i32 { return gaps() }\n")],
+        &[("main.xen", "grab { gaps } from \"osxland\";\nfunction main() -> i32 { return gaps(); }\n")],
     );
     let error = build_error(&config);
     assert!(error.contains("is not a Xenith package"), "{error}");
@@ -219,15 +219,15 @@ fn a_dependency_shadowed_by_a_local_file_is_an_error() {
         &directory.path().join("osxland"),
         "osxland",
         &[],
-        &[("lib.xen", "export function gaps() -> i32 { return 4 }\n")],
+        &[("lib.xen", "export function gaps() -> i32 { return 4; }\n")],
     );
     let config = package(
         &directory.path().join("config"),
         "config",
         &[("osxland", "../osxland")],
         &[
-            ("main.xen", "grab { gaps } from \"osxland\"\nfunction main() -> i32 { return gaps() }\n"),
-            ("osxland.xen", "export function gaps() -> i32 { return 1 }\n"),
+            ("main.xen", "grab { gaps } from \"osxland\";\nfunction main() -> i32 { return gaps(); }\n"),
+            ("osxland.xen", "export function gaps() -> i32 { return 1; }\n"),
         ],
     );
     let error = build_error(&config);
@@ -242,8 +242,8 @@ fn relative_imports_inside_a_project_still_work() {
         "config",
         &[],
         &[
-            ("main.xen", "grab { gaps } from \"settings/general\"\nfunction main() -> i32 { return gaps() }\n"),
-            ("settings/general.xen", "export function gaps() -> i32 { return 6 }\n"),
+            ("main.xen", "grab { gaps } from \"settings/general\";\nfunction main() -> i32 { return gaps(); }\n"),
+            ("settings/general.xen", "export function gaps() -> i32 { return 6; }\n"),
         ],
     );
     assert_eq!(build_and_run(&config, "config").status.code(), Some(6));
@@ -259,14 +259,14 @@ fn importing_a_declaration_the_library_also_imports_is_not_a_duplicate() {
         "config",
         &[],
         &[
-            ("keys.xen", "export struct Key { code: i32 }\nexport function label() -> i32 { return 1 }\n"),
+            ("keys.xen", "export struct Key { code: i32 }\nexport function label() -> i32 { return 1; }\n"),
             (
                 "lib.xen",
-                "grab { label, Key } from \"keys\"\nexport function wrapped() -> i32 { let key: Key = Key { code: 40 } return label() + key.code }\n",
+                "grab { label, Key } from \"keys\";\nexport function wrapped() -> i32 { let key: Key = Key { code: 40 }; return label() + key.code; }\n",
             ),
             (
                 "main.xen",
-                "grab { wrapped } from \"lib\"\ngrab { label, Key } from \"keys\"\nfunction main() -> i32 { let key: Key = Key { code: 1 } return wrapped() + label() - key.code }\n",
+                "grab { wrapped } from \"lib\";\ngrab { label, Key } from \"keys\";\nfunction main() -> i32 { let key: Key = Key { code: 1 }; return wrapped() + label() - key.code; }\n",
             ),
         ],
     );
@@ -281,10 +281,10 @@ fn two_different_functions_under_one_name_are_still_duplicates() {
         "config",
         &[],
         &[
-            ("a.xen", "export function value() -> i32 { return 1 }\n"),
-            ("b.xen", "grab { value } from \"a\"\nexport function other() -> i32 { return value() }\n"),
-            ("c.xen", "export function value() -> i32 { return 2 }\n"),
-            ("main.xen", "grab { other } from \"b\"\ngrab { value } from \"c\"\nfunction main() -> i32 { return other() + value() }\n"),
+            ("a.xen", "export function value() -> i32 { return 1; }\n"),
+            ("b.xen", "grab { value } from \"a\";\nexport function other() -> i32 { return value(); }\n"),
+            ("c.xen", "export function value() -> i32 { return 2; }\n"),
+            ("main.xen", "grab { other } from \"b\";\ngrab { value } from \"c\";\nfunction main() -> i32 { return other() + value(); }\n"),
         ],
     );
     let error = build_error(&config);
@@ -299,10 +299,10 @@ fn a_namespaced_call_inside_an_interpolation_is_resolved() {
         "config",
         &[],
         &[
-            ("keys.xen", "export function label() -> string { return \"Cmd\" }\n"),
+            ("keys.xen", "export function label() -> string { return \"Cmd\"; }\n"),
             (
                 "main.xen",
-                "grab * as keys from \"keys\"\nfunction main() -> i32 {\n    echo(\"{keys.label()}+Q\")\n    return 0\n}\n",
+                "grab * as keys from \"keys\";\nfunction main() -> i32 {\n    echo(\"{keys.label()}+Q\");\n    return 0;\n}\n",
             ),
         ],
     );
@@ -319,7 +319,7 @@ fn library_struct_defaults_work_through_named_and_namespaced_imports() {
         &[],
         &[(
             "lib.xen",
-            "export enum Dir { Left, Right }\nexport struct Notch { side: Dir = Dir::Right, gaps: i64 = 6 }\nexport function gaps(notch: Notch) -> i64 { return notch.gaps }\n",
+            "export enum Dir { Left, Right }\nexport struct Notch { side: Dir = Dir::Right, gaps: i64 = 6 }\nexport function gaps(notch: Notch) -> i64 { return notch.gaps; }\n",
         )],
     );
     let config = package(
@@ -328,13 +328,13 @@ fn library_struct_defaults_work_through_named_and_namespaced_imports() {
         &[("osxland", "../osxland")],
         &[(
             "main.xen",
-            r#"grab { Notch, gaps } from "osxland"
-grab * as osx from "osxland"
+            r#"grab { Notch, gaps } from "osxland";
+grab * as osx from "osxland";
 function main() -> i32 {
-    let named: Notch = Notch {}
-    let spaced = osx.Notch { gaps: 2 }
-    echo("{gaps(named)} {spaced.gaps}")
-    return 0
+    let named: Notch = Notch {};
+    let spaced = osx.Notch { gaps: 2 };
+    echo("{gaps(named)} {spaced.gaps}");
+    return 0;
 }
 "#,
         )],

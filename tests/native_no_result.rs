@@ -19,17 +19,17 @@ fn output(source: &str) -> String {
 fn functions_may_return_nothing() {
     let source = r#"
 function greet(name: string) -> null {
-    if name == "" { return }
-    echo("hi {name}")
+    if (name == "") { return; }
+    echo("hi {name}");
 }
 function count(n: i32) -> null {
-    if n > 0 { count(n - 1) echo("{n}") }
+    if (n > 0) { count(n - 1); echo("{n}"); }
 }
 function main() -> i32 {
-    greet("")
-    greet("Ama")
-    count(2)
-    return 0
+    greet("");
+    greet("Ama");
+    count(2);
+    return 0;
 }
 "#;
     assert_eq!(output(source), "hi Ama\n1\n2\n");

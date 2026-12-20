@@ -448,6 +448,15 @@ fn lex(source: &str) -> Vec<Token> {
     merged
 }
 pub fn parse(file: &Path, source: &str) -> Result<Program, Vec<Diagnostic>> {
+    match parse_recovering(file, source) {
+        (Some(program), errors) if errors.is_empty() => Ok(program),
+        (_, errors) => Err(errors),
+    }
+}
+
+/// Also returns the program if all that is wrong with it is punctuation, such as a
+/// missing `;`, so that editor features keep working while someone is typing.
+pub fn parse_recovering(file: &Path, source: &str) -> (Option<Program>, Vec<Diagnostic>) {
     let tokens = lex(source);
     let mut p = Parser {
         spans: tokens.iter().map(|token| token.span).collect(),
@@ -456,8 +465,30 @@ pub fn parse(file: &Path, source: &str) -> Result<Program, Vec<Diagnostic>> {
         source_end: source.len(),
         source: source.to_string(),
         file: file.display().to_string(),
+        missing: vec![],
     };
-    p.program()
+    let result = p.program();
+    let mut missing = p.missing;
+    match result {
+        Ok(program) => (Some(program), missing),
+        Err(mut errors) => {
+            errors.append(&mut missing);
+            errors.sort_by_key(|error| error.span.map_or(0, |span| span.start));
+            (None, errors)
+        }
+    }
+}
+/// Whether a statement ends with `}` and so needs no `;`.
+fn ends_with_block(statement: &Stmt) -> bool {
+    match statement {
+        Stmt::If { .. }
+        | Stmt::While { .. }
+        | Stmt::For { .. }
+        | Stmt::ForIn { .. }
+        | Stmt::TryCatch { .. } => true,
+        Stmt::Expr(value) => matches!(unlocated(value), Expr::Match { .. }),
+        _ => false,
+    }
 }
 struct Parser {
     tokens: Vec<String>,
@@ -466,7 +497,14 @@ struct Parser {
     source_end: usize,
     source: String,
     file: String,
+    /// Missing punctuation that parsing continued after.
+    missing: Vec<Diagnostic>,
 }
+/// What is wrong when a statement or declaration has no `;`.
+pub const MISSING_SEMICOLON: &str = "expected `;`";
+/// What is wrong when a condition isn't in parentheses.
+pub const MISSING_PARENTHESES: &str = "a condition needs parentheses: `(condition)`";
+
 impl Parser {
     /// Parse the expression inside `{...}` of a string. `offset` is where
     /// `text` starts in the source, so its spans point into the file.
@@ -482,6 +520,7 @@ impl Parser {
             source_end: offset + text.len(),
             source: self.source.clone(),
             file: self.file.clone(),
+            missing: vec![],
         };
         let expression = parser.expr()?;
         if let Some(extra) = parser.tokens.get(parser.i) {
@@ -536,6 +575,15 @@ impl Parser {
                 format!("expected `{s}`"),
                 self.previous_location(),
             )])
+        }
+    }
+    /// Ends a statement or declaration that isn't a block.
+    fn semicolon(&mut self) {
+        if self.peek() == Some(";") {
+            self.take();
+        } else {
+            self.missing
+                .push(Diagnostic::at(MISSING_SEMICOLON, self.previous_location()));
         }
     }
     fn variant_binding(&mut self) -> Result<Option<String>, Vec<Diagnostic>> {
@@ -673,6 +721,7 @@ impl Parser {
                         namespace: Some(namespace),
                         path: path.trim_matches('"').to_string(),
                     });
+                    self.semicolon();
                     continue;
                 }
                 self.need("{")?;
@@ -703,6 +752,7 @@ impl Parser {
                     namespace: None,
                     path,
                 });
+                self.semicolon();
                 continue;
             }
             let exported = if self.peek() == Some("export") {
@@ -789,6 +839,7 @@ impl Parser {
                 let ty = self.ty()?;
                 self.need("=")?;
                 let value = self.expr()?;
+                self.semicolon();
                 constants.push(Constant {
                     name,
                     exported,
@@ -928,6 +979,7 @@ impl Parser {
                         self.location(),
                     )]);
                 }
+                self.semicolon();
                 vec![]
             } else {
                 match self.block() {
@@ -980,9 +1032,12 @@ impl Parser {
     fn synchronize_statement(&mut self) {
         while !matches!(
             self.peek(),
-            Some("let" | "return" | "if" | "while" | "for" | "stop" | "skip" | "}")
+            Some(";" | "let" | "return" | "if" | "while" | "for" | "stop" | "skip" | "}")
         ) && self.peek().is_some()
         {
+            self.take();
+        }
+        if self.peek() == Some(";") {
             self.take();
         }
     }
@@ -1010,10 +1065,10 @@ impl Parser {
         while self.peek() != Some("}") && self.peek().is_some() {
             match self.stmt() {
                 Ok(statement) => {
-                    body.push(statement);
-                    while self.peek() == Some(";") {
-                        self.take();
+                    if !ends_with_block(&statement) {
+                        self.semicolon();
                     }
+                    body.push(statement);
                 }
                 Err(mut statement_errors) => {
                     errors.append(&mut statement_errors);
@@ -1091,7 +1146,7 @@ impl Parser {
                 }
                 let init = self.stmt()?;
                 self.need(";")?;
-                let condition = self.condition()?;
+                let condition = self.expr()?;
                 self.need(";")?;
                 let step = self.stmt()?;
                 self.need(")")?;
@@ -1148,7 +1203,7 @@ impl Parser {
             }
             Some("return") => {
                 self.take();
-                if self.peek() == Some("}") {
+                if matches!(self.peek(), Some(";" | "}")) {
                     return Ok(Stmt::Return(Expr::Null));
                 }
                 Ok(Stmt::Return(self.expr()?))
@@ -1219,8 +1274,30 @@ impl Parser {
             Span::new(start, end.max(start)),
         ))
     }
+    /// The condition of an `if` or a `while`, which is in parentheses.
     fn condition(&mut self) -> Result<Expr, Vec<Diagnostic>> {
-        self.expr()
+        let start = self.i;
+        let condition = self.expr()?;
+        if !self.in_parentheses(start, self.i) {
+            let span = Span::new(self.spans[start].start, self.previous_location().end);
+            self.missing.push(Diagnostic::at(MISSING_PARENTHESES, span));
+        }
+        Ok(condition)
+    }
+    /// Whether one pair of parentheses surrounds all of these tokens.
+    fn in_parentheses(&self, start: usize, end: usize) -> bool {
+        let mut depth = 0usize;
+        for index in start..end {
+            match self.tokens[index].as_str() {
+                "(" => depth += 1,
+                ")" => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            if depth == 0 {
+                return index + 1 == end && index > start;
+            }
+        }
+        false
     }
 
     fn has_generic_suffix(&self) -> bool {

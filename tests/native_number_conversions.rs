@@ -5,16 +5,16 @@ use std::{path::Path, process::Command};
 #[test]
 fn numbers_convert_both_ways() {
     let source = r#"
-function same<T>(value: T) -> T { return value }
+function same<T>(value: T) -> T { return value; }
 function main() -> i32 {
-    let n = 7
-    let wide = 5000000000i64
-    echo("{float(n) / 2.0} {float(wide)} {float(1.5)} {i32(2.9)} {i32(-2.9)} {i64(10000000000.0)}")
-    let halves = [float(n), float(n + 1)]
-    let half = fn() -> float => float(n) * 0.5
-    echo("{halves[1]} {half()} {same(float(n))} {i32(float(n) * 0.5)}")
-    try { echo("{i32(3000000000.0)}") } catch (problem) { echo(problem.message) }
-    return 0
+    let n = 7;
+    let wide = 5000000000i64;
+    echo("{float(n) / 2.0} {float(wide)} {float(1.5)} {i32(2.9)} {i32(-2.9)} {i64(10000000000.0)}");
+    let halves = [float(n), float(n + 1)];
+    let half = fn() -> float => float(n) * 0.5;
+    echo("{halves[1]} {half()} {same(float(n))} {i32(float(n) * 0.5)}");
+    try { echo("{i32(3000000000.0)}"); } catch (problem) { echo(problem.message); }
+    return 0;
 }
 "#;
     let program = xenith::native::syntax::parse(Path::new("main.xen"), source).unwrap();

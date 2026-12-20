@@ -22,8 +22,8 @@ it has no interpreter or REPL execution mode.
 
 ```xenith
 function main() -> i32 {
-    echo("Hello, world")
-    return 0
+    echo("Hello, world");
+    return 0;
 }
 ```
 

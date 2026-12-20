@@ -8,9 +8,9 @@ errors before code generation; `xenith build` creates a native executable.
 
 ```xenith
 function main() -> i32 {
-    let count: i32 = 20 + 22
-    echo("answer: {count}")
-    return 0
+    let count: i32 = 20 + 22;
+    echo("answer: {count}");
+    return 0;
 }
 ```
 
@@ -19,22 +19,26 @@ Save this as `src/main.xen` in a project created with `xenith new`, then run
 
 ## Core syntax
 
+Every statement ends with `;`, and so do `grab`, `const` and `external function`.
+Anything that ends with a block, such as `if`, `for`, `function` or `struct`, doesn't
+need one.
+
 Variables can infer their type, and `let mut` declares a reassignable binding:
 
 ```xenith
-let label: string = "items"
-let mut count = 0
-count = count + 1
-count += 1
+let label: string = "items";
+let mut count = 0;
+count = count + 1;
+count += 1;
 ```
 
 `+=`, `-=`, `*=` and `/=` also work on fields and elements. The variable that holds
 them must be `mut`:
 
 ```xenith
-let mut player = Player { name: "Ama", position: Point { x: 0.0, y: 0.0 } }
-player.position.x += 1.5
-scores[0] -= 10
+let mut player = Player { name: "Ama", position: Point { x: 0.0, y: 0.0 } };
+player.position.x += 1.5;
+scores[0] -= 10;
 ```
 
 A function can change a variable of its caller through a `mut` parameter. It works on a
@@ -44,11 +48,11 @@ function that returns nothing says `-> null`, and needs no `return` at its end:
 
 ```xenith
 function move(mut player: Player, seconds: float) -> null {
-    player.position.x += player.speed * seconds
+    player.position.x += player.speed * seconds;
 }
 
-move(player, 0.5)
-player.move(0.5)
+move(player, 0.5);
+player.move(0.5);
 ```
 
 Types are explicit where inference is not enough. `i32`, `i64`, `float`,
@@ -64,19 +68,19 @@ is an `i64` beside an `i64` value, in an `i64` field or argument, or where an
 integer types still never mix. Write `5i64` or `5i32` to fix a literal's type.
 
 ```xenith
-let mut total: i64 = 0
+let mut total: i64 = 0;
 for (let mut i: i64 = 1; i < 10; i = i + 1) {
-    total = total + i
+    total = total + i;
 }
 ```
 
-Conditions require `bool`:
+Conditions require `bool`. Those of `if` and `while` are always in parentheses:
 
 ```xenith
-if count > 0 {
-    echo("{label}: {count}")
+if (count > 0) {
+    echo("{label}: {count}");
 } else {
-    echo("empty")
+    echo("empty");
 }
 ```
 
@@ -88,8 +92,8 @@ appear inside the braces. `+` joins two strings, or two lists of the same
 type into a new list, leaving both unchanged:
 
 ```xenith
-let combo: string = mods + "+" + key
-let binds: list<Bind> = movement() + workspaces()
+let combo: string = mods + "+" + key;
+let binds: list<Bind> = movement() + workspaces();
 ```
 
 `range(start, end)` is the list of integers from `start` up to, not including,
@@ -97,19 +101,22 @@ let binds: list<Bind> = movement() + workspaces()
 
 ```xenith
 for (i in range(1, 10)) {
-    total = total + i
+    total = total + i;
 }
 ```
 
 Functions, records, and enums use declarations:
 
 ```xenith
-struct Point { x: i32, y: i32 }
+struct Point {
+    x: i32,
+    y: i32
+}
 
 enum State { Ready, Failed(i32) }
 
 function magnitude_squared(point: Point) -> i32 {
-    return point.x * point.x + point.y * point.y
+    return point.x * point.x + point.y * point.y;
 }
 ```
 
@@ -118,9 +125,13 @@ field out. `Name {}` uses every default. A default must be a constant: a
 literal, an enum variant, or a list, map or struct of constants.
 
 ```xenith
-struct General { gaps_in: i32 = 8, gaps_out: i32 = 8, focus_follows_mouse: bool = true }
+struct General {
+    gaps_in: i32 = 8,
+    gaps_out: i32 = 8,
+    focus_follows_mouse: bool = true
+}
 
-let general: General = General { gaps_in: 4 }
+let general: General = General { gaps_in: 4 };
 ```
 
 Where a struct is expected, such as a field, an argument, a list element or an
@@ -131,14 +142,21 @@ prefix there either:
 
 ```xenith
 enum Direction { Left, Down, Up, Right }
-struct Decoration { rounding: i32 = 10, border: string = "#ffffff" }
-struct Config { general: General = {}, decoration: Decoration = {}, keys: list<tuple<string, Direction>> = [] }
+struct Decoration {
+    rounding: i32 = 10,
+    border: string = "#ffffff"
+}
+struct Config {
+    general: General = {},
+    decoration: Decoration = {},
+    keys: list<tuple<string, Direction>> = []
+}
 
 let config: Config = {
     general:    { gaps_in: 6, gaps_out: 10 },
     decoration: { border: "#00d5ff" },
     keys:       [("H", Left), ("L", Right)],
-}
+};
 ```
 
 Braces are a map wherever a map is expected, and everywhere the context does
@@ -153,12 +171,12 @@ or a list, map or struct of those. `export const` makes it importable like a
 function, and a local `let` of the same name hides it inside that function.
 
 ```xenith
-const TERMINAL: string = "Ghostty"
-const SIZES: list<i32> = [4, 8, 16]
+const TERMINAL: string = "Ghostty";
+const SIZES: list<i32> = [4, 8, 16];
 
 function main() -> i32 {
-    echo("open -a {TERMINAL}")
-    return SIZES[0]
+    echo("open -a {TERMINAL}");
+    return SIZES[0];
 }
 ```
 
@@ -167,7 +185,7 @@ collection helpers can therefore work across element types:
 
 ```xenith
 function first<T>(items: list<T>) -> T {
-    return items[0]
+    return items[0];
 }
 ```
 
@@ -187,16 +205,16 @@ as methods, with the value before the dot: `numbers.map(double)` is
 
 ```xenith
 function double(n: i32) -> i32 {
-    return n * 2
+    return n * 2;
 }
 
 function main() -> i32 {
-    let numbers: list<i32> = [1, 2, 3]
-    let doubled: list<i32> = numbers.map(double)
-    let large: list<i32> = numbers.filter(fn(n: i32) -> bool => n > 1)
-    let repeated: list<i32> = numbers.flat_map(fn(n: i32) -> list<i32> => [n, n])
-    echo("{doubled[2]} {large.len()} {len(repeated)}")
-    return 0
+    let numbers: list<i32> = [1, 2, 3];
+    let doubled: list<i32> = numbers.map(double);
+    let large: list<i32> = numbers.filter(fn(n: i32) -> bool => n > 1);
+    let repeated: list<i32> = numbers.flat_map(fn(n: i32) -> list<i32> => [n, n]);
+    echo("{doubled[2]} {large.len()} {len(repeated)}");
+    return 0;
 }
 ```
 
@@ -215,13 +233,16 @@ the expected type is known, such as a field, an argument or a return value,
 write `Some(...)` and `None` without the enum's name, and `match` on them:
 
 ```xenith
-struct Rule { app: string, title: Option<string> = None }
+struct Rule {
+    app: string,
+    title: Option<string> = None
+}
 
 function describe(rule: Rule) -> string {
     return match rule.title {
         Some(title) => "{rule.app}: {title}"
         None => rule.app
-    }
+    };
 }
 ```
 
@@ -235,12 +256,12 @@ location and hint, then exits with a failure status.
 
 ```xenith
 function main() -> i32 {
-    let divisor: i32 = 0
+    let divisor: i32 = 0;
     try {
-        return 12 / divisor
+        return 12 / divisor;
     } catch (err) {
-        echo("{err.code}: {err.message}")
-        return 1
+        echo("{err.code}: {err.message}");
+        return 1;
     }
 }
 ```
@@ -265,11 +286,12 @@ turns it into a shared library, which a program in another language can load. Fu
 declared with `external` come from that program:
 
 ```xenith
-external function play_sound(name: string) -> null
+external function play_sound(name: string) -> null;
 
 export function hit(mut lives: i32) -> null {
-    lives -= 1
-    play_sound("hit")
+    lives -= 1;
+
+    play_sound("hit");
 }
 ```
 

@@ -66,7 +66,7 @@ fn build_sample() -> Check {
 
 fn build_sample_in(directory: &Path) -> Result<(), String> {
     std::fs::create_dir_all(directory).map_err(|error| error.to_string())?;
-    let source = "function main() -> i32 { return 7 }";
+    let source = "function main() -> i32 { return 7; }";
     let program = super::syntax::parse(Path::new("doctor.xen"), source)
         .map_err(|_| "the test program did not parse".to_string())?;
     let typed = super::check::check(&program).map_err(|_| "the test program did not type-check".to_string())?;

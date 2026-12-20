@@ -20,8 +20,8 @@ status from `main`:
 
 ```xenith
 function main() -> i32 {
-    echo("Hello, Xenith")
-    return 0
+    echo("Hello, Xenith");
+    return 0;
 }
 ```
 

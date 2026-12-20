@@ -1,5 +1,12 @@
 # Native compiler benchmark: 1,000 updates of 10,000 structs in a list.
-struct Body { x: float = 0.0, y: float = 0.0, rotation: float = 0.0, vx: float = 1.0, vy: float = 2.0, spin: float = 0.5 }
+struct Body {
+    x: float = 0.0,
+    y: float = 0.0,
+    rotation: float = 0.0,
+    vx: float = 1.0,
+    vy: float = 2.0,
+    spin: float = 0.5
+}
 
 function step(body: Body, delta: float) -> Body {
     return {
@@ -9,19 +16,19 @@ function step(body: Body, delta: float) -> Body {
         vx: body.vx,
         vy: body.vy,
         spin: body.spin,
-    }
+    };
 }
 
 function main() -> i32 {
-    let mut bodies: list<Body> = []
+    let mut bodies: list<Body> = [];
     for (i in range(0, 10000)) {
-        bodies = append(bodies, {})
+        bodies = append(bodies, {});
     }
     for (frame in range(0, 1000)) {
         for (i in range(0, 10000)) {
-            bodies[i] = step(bodies[i], 0.01)
+            bodies[i] = step(bodies[i], 0.01);
         }
     }
-    echo("{bodies[9999].x}")
-    return 0
+    echo("{bodies[9999].x}");
+    return 0;
 }
