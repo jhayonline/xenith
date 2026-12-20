@@ -21,7 +21,8 @@ Save this as `src/main.xen` in a project created with `xenith new`, then run
 
 Every statement ends with `;`, and so do `grab`, `const` and `external function`.
 Anything that ends with a block, such as `if`, `for`, `function` or `struct`, doesn't
-need one.
+need one. Projects of edition 2027 may leave it out; see
+[editions](../cli.md#editions-and-compatibility).
 
 Variables can infer their type, and `let mut` declares a reassignable binding:
 

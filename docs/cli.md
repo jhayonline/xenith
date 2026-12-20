@@ -7,7 +7,7 @@
 | `xenith build` | Build the project's executable |
 | `xenith run [args...]` | Build, then run with the arguments |
 | `xenith doctor` | Check that this machine can build Xenith programs |
-| `xenith --version` | Print the compiler version and newest edition, e.g. `xenith 0.1.0 (edition 2027)` |
+| `xenith --version` | Print the compiler version and newest edition, e.g. `xenith 0.1.0 (edition 2028)` |
 
 `check`, `build` and `run` work in the project that contains the current
 folder: the nearest folder above it with a `xenith.toml`.
@@ -98,13 +98,22 @@ importing file. A name that is both a dependency and such a file is an error.
 ```toml
 [package]
 name = "app"
-edition = "2027"
+edition = "2028"
 ```
 
 A change that could stop an existing program from compiling ships only behind
 a new edition, so a project keeps compiling with every later compiler that
 supports its edition. A compiler refuses a project for an edition newer than it
-knows, with exit code 2 and a message saying to update `xenith`.
+knows, with exit code 2 and a message saying to update `xenith`. Each package is read
+by the rules of its own edition, so a project can use a library of another one.
+
+| Edition | Since | Changes |
+| --- | --- | --- |
+| 2027 | 0.1.0 | The first edition |
+| 2028 | 0.5.0 | Statements, `grab` and `const` end with `;`. The conditions of `if` and `while` are in parentheses |
+
+To move a project to a new edition, change `edition` in its `xenith.toml` and run
+`xenith check`, which lists every place to update.
 
 ## Toolchain
 
