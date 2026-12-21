@@ -209,3 +209,16 @@ fn an_unknown_name_inside_an_expression_is_reported_at_the_name() {
     assert_eq!((diagnostic["line"].as_u64(), diagnostic["column"].as_u64()), (Some(3), Some(30)));
     assert_eq!(diagnostic["end_column"].as_u64(), Some(37));
 }
+
+#[test]
+fn a_guessed_position_is_never_in_a_comment() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = project(
+        directory.path(),
+        "# The items are fixed.\nfunction main() -> i32 {\n    let items = [1, 2];\n\n    items[0] = 3;\n\n    return items[0];\n}\n",
+    );
+    let records = json_lines(&xenith(&root, &["check", "--message-format", "json"]));
+    let diagnostic = &records[0];
+    assert_eq!(diagnostic["message"], "immutable binding `items`");
+    assert_ne!(diagnostic["line"].as_u64(), Some(1), "{diagnostic}");
+}

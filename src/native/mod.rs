@@ -86,7 +86,7 @@ fn attach_name_spans(source: &str, diagnostics: &mut [syntax::Diagnostic]) {
                     None
                 };
                 let spans = declaration_keyword.map_or_else(
-                    || identifier_spans(source, name),
+                    || code_spans(source, name),
                     |keyword| declaration_spans(source, keyword, name),
                 );
                 let occurrence = occurrences.entry(diagnostic.message.clone()).or_insert(0);
@@ -114,7 +114,7 @@ fn attach_name_spans(source: &str, diagnostics: &mut [syntax::Diagnostic]) {
             None
         };
         if let Some(keyword) = keyword {
-            let spans = keyword_spans(source, keyword);
+            let spans = code_spans(source, keyword);
             let occurrence = occurrences.entry(diagnostic.message.clone()).or_insert(0);
             diagnostic.span = spans
                 .get(*occurrence)
@@ -166,13 +166,14 @@ fn identifier_spans(source: &str, name: &str) -> Vec<syntax::Span> {
         .collect()
 }
 
-fn keyword_spans(source: &str, keyword: &str) -> Vec<syntax::Span> {
+/// Where a word is written outside comments.
+fn code_spans(source: &str, word: &str) -> Vec<syntax::Span> {
     let mut line_start = 0;
     source
         .split_inclusive('\n')
         .flat_map(|line| {
             let code = line.split_once('#').map_or(line, |(code, _)| code);
-            let spans = identifier_spans(code, keyword)
+            let spans = identifier_spans(code, word)
                 .into_iter()
                 .map(|span| syntax::Span::new(line_start + span.start, line_start + span.end))
                 .collect::<Vec<_>>();
@@ -183,7 +184,7 @@ fn keyword_spans(source: &str, keyword: &str) -> Vec<syntax::Span> {
 }
 
 fn declaration_spans(source: &str, keyword: &str, name: &str) -> Vec<syntax::Span> {
-    keyword_spans(source, keyword)
+    code_spans(source, keyword)
         .into_iter()
         .filter_map(|keyword_span| {
             let rest = &source[keyword_span.end..];
