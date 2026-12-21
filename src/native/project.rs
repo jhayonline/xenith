@@ -374,12 +374,19 @@ fn load_module(
                 .iter()
                 .find(|e| e.name == name.original && e.exported)
                 .cloned();
-            if let Some(mut constant) = dependency
+            if let Some(position) = dependency
                 .constants
                 .iter()
-                .find(|c| c.name == name.original && c.exported)
-                .cloned()
+                .position(|c| c.name == name.original && c.exported)
             {
+                // A constant may use the ones declared before it, so those come first,
+                // as they would through a namespace import.
+                for earlier in dependency.constants[..position].iter().filter(|item| item.exported) {
+                    if !constants.iter().any(|item| item.name == earlier.name) {
+                        constants.push(earlier.clone());
+                    }
+                }
+                let mut constant = dependency.constants[position].clone();
                 constant.name = name.local.clone();
                 if !constants.iter().any(|existing| {
                     existing.name == constant.name

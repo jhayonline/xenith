@@ -96,6 +96,21 @@ function main() -> i32 {
 }
 
 #[test]
+fn a_constant_grabbed_by_name_keeps_the_constants_it_is_made_of() {
+    let output = run(&[
+        (
+            "weapons.xen",
+            "export const KNIFE: i32 = 3;\nexport const SNIPER: i32 = 1;\nexport const LOADOUT: list<i32> = [KNIFE, SNIPER];\n",
+        ),
+        (
+            "main.xen",
+            "grab { LOADOUT, SNIPER as RIFLE } from \"./weapons\";\nfunction main() -> i32 {\n    echo(\"{len(LOADOUT)} {LOADOUT[0]} {RIFLE}\");\n    return 0;\n}\n",
+        ),
+    ]);
+    assert_eq!(output, "2 3 1\n");
+}
+
+#[test]
 fn constants_must_be_constant_and_typed() {
     let message = build_error(&[(
         "main.xen",
