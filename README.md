@@ -27,6 +27,9 @@ cd hello
 xenith run
 ```
 
+`xenith check` reports mistakes without building, and `xenith build` makes the
+executable without running it.
+
 Projects use `xenith.toml` and `src/main.xen`. A program returns its process
 status from `main`:
 
