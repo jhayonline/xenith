@@ -198,3 +198,25 @@ function main() -> i32 {
     )]);
     assert_eq!(output, "L L y 2z value 1500\n");
 }
+
+#[test]
+fn a_module_checked_on_its_own_keeps_constants_made_of_earlier_ones() {
+    // The editor checks a module that is open from that module, as xenith-analyzer does.
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("app");
+    project(
+        &root,
+        &[(
+            "weapons.xen",
+            "export const KNIFE: i32 = 3;\nexport const SNIPER: i32 = 1;\nexport const LOADOUT: list<i32> = [KNIFE, SNIPER];\n",
+        )],
+    );
+    let (program, _) = xenith::native::project::load_program(&root.join("src/weapons.xen")).unwrap();
+    let errors = xenith::native::check::check(&program).err().unwrap_or_default();
+    let messages: Vec<_> = errors
+        .iter()
+        .map(|error| error.message.clone())
+        .filter(|message| message != xenith::native::check::MISSING_MAIN)
+        .collect();
+    assert!(messages.is_empty(), "{messages:?}");
+}
