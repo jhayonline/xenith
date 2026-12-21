@@ -82,7 +82,7 @@ impl Scope<'_> {
                 self.expression(value);
                 self.declare(name, count);
             }
-            Stmt::Assign { name, value } => {
+            Stmt::Assign { name, value, .. } => {
                 self.rename(name);
                 self.expression(value);
             }

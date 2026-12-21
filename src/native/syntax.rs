@@ -133,6 +133,8 @@ pub enum Stmt {
     Assign {
         name: String,
         value: Expr,
+        /// Where the name being assigned is written.
+        span: Span,
     },
     IndexAssign {
         base: Expr,
@@ -1248,13 +1250,16 @@ impl Parser {
             }
             Some(_) => {
                 if self.tokens.get(self.i + 1).map(String::as_str) == Some("=") {
+                    let span = self.location();
                     let name = self.identifier("assignment target")?;
                     self.need("=")?;
                     return Ok(Stmt::Assign {
                         name,
                         value: self.expr()?,
+                        span,
                     });
                 }
+                let target_span = self.location();
                 let target = self.expr()?;
                 let operator = match self.peek() {
                     Some("=") => None,
@@ -1282,6 +1287,7 @@ impl Parser {
                     Expr::Name(name) => Ok(Stmt::Assign {
                         name: name.clone(),
                         value,
+                        span: target_span,
                     }),
                     Expr::Index { base, index, .. } => Ok(Stmt::IndexAssign {
                         base: *base.clone(),

@@ -211,6 +211,21 @@ fn an_unknown_name_inside_an_expression_is_reported_at_the_name() {
 }
 
 #[test]
+fn changing_a_fixed_name_is_reported_where_it_changes() {
+    let directory = tempfile::tempdir().unwrap();
+    // The comment mentions `next` first, and the `let` second: neither is the mistake.
+    let root = project(
+        directory.path(),
+        "# Takes the next one.\nfunction main() -> i32 {\n    let next = 1;\n\n    if (next == 1) next = 2;\n\n    return next;\n}\n",
+    );
+    let records = json_lines(&xenith(&root, &["check", "--message-format", "json"]));
+    let diagnostic = &records[0];
+    assert_eq!(diagnostic["message"], "immutable binding `next`");
+    assert_eq!((diagnostic["line"].as_u64(), diagnostic["column"].as_u64()), (Some(5), Some(20)));
+    assert_eq!(diagnostic["end_column"].as_u64(), Some(24));
+}
+
+#[test]
 fn a_guessed_position_is_never_in_a_comment() {
     let directory = tempfile::tempdir().unwrap();
     let root = project(

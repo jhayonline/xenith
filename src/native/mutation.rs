@@ -396,9 +396,9 @@ impl Writer<'_> {
                 let value = self.call(value, out);
                 Stmt::Let { name, mutable, ty, value }
             }
-            Stmt::Assign { name, value } => {
+            Stmt::Assign { name, value, span } => {
                 let value = self.call(value, out);
-                Stmt::Assign { name, value }
+                Stmt::Assign { name, value, span }
             }
             Stmt::IndexAssign { base, index, value } => {
                 let value = self.call(value, out);
@@ -507,9 +507,13 @@ impl Writer<'_> {
 }
 
 fn assign(place: Expr, value: Expr) -> Stmt {
+    assign_at(place, value, Span::new(0, 0))
+}
+
+fn assign_at(place: Expr, value: Expr, span: Span) -> Stmt {
     match place {
-        Expr::Located(place, _) => assign(*place, value),
-        Expr::Name(name) => Stmt::Assign { name, value },
+        Expr::Located(place, span) => assign_at(*place, value, span),
+        Expr::Name(name) => Stmt::Assign { name, value, span },
         Expr::Index { base, index, .. } => Stmt::IndexAssign {
             base: *base,
             index: *index,

@@ -1171,7 +1171,7 @@ fn specialize_statements(
                     value,
                 }
             }
-            Stmt::Assign { name, value } => {
+            Stmt::Assign { name, value, span } => {
                 let value = if let (Expr::Name(generic_name), Some(expected)) =
                     (unlocated(value), env.get(name))
                 {
@@ -1200,6 +1200,7 @@ fn specialize_statements(
                 Stmt::Assign {
                     name: name.clone(),
                     value,
+                    span: *span,
                 }
             }
             Stmt::IndexAssign { base, index, value } => Stmt::IndexAssign {
@@ -2554,12 +2555,12 @@ fn check_function(
                     );
                 }
             }
-            Stmt::Assign { name, value } => {
+            Stmt::Assign { name, value, span } => {
                 if let Some((binding_type, mutable)) = names.get(name).cloned() {
                     if !mutable {
                         errors.push(Diagnostic {
                             message: format!("immutable binding `{name}`"),
-                            span: expression_span(value),
+                            span: located(*span),
                         });
                     }
                     if let Some(value_type) = expect_type(
@@ -2584,7 +2585,7 @@ fn check_function(
                 } else {
                     errors.push(Diagnostic {
                         message: format!("unknown name `{name}`"),
-                        span: None,
+                        span: located(*span),
                     });
                 }
             }
@@ -2864,12 +2865,12 @@ fn check_block(
                     );
                 }
             }
-            Stmt::Assign { name, value } => match names.get(name).cloned() {
+            Stmt::Assign { name, value, span } => match names.get(name).cloned() {
                 Some((ty, mutable)) => {
                     if !mutable {
                         errors.push(Diagnostic {
                             message: format!("immutable binding `{name}`"),
-                            span: None,
+                            span: located(*span),
                         });
                     }
                     let actual = expect_type(value, Some(&ty), &names, signatures, layouts, errors);
@@ -2886,7 +2887,7 @@ fn check_block(
                 }
                 None => errors.push(Diagnostic {
                     message: format!("unknown name `{name}`"),
-                    span: None,
+                    span: located(*span),
                 }),
             },
             Stmt::FieldAssign { target, value } => {
@@ -5417,6 +5418,13 @@ fn constant_negation_overflows(value: &Expr, ty: Option<&Type>) -> bool {
         _ => false,
     }
 }
+
+/// A position written in the source, or none for code the compiler made up, which sits
+/// at no position.
+fn located(span: Span) -> Option<Span> {
+    (span.end > span.start).then_some(span)
+}
+
 
 #[cfg(test)]
 mod incremental_tests {

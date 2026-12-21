@@ -1054,11 +1054,11 @@ fn emit(
                     emit_retain_borrowed_with_layouts(&mut b, value, &v.0, &v.1, m, l);
                     vals.insert(name.clone(), v);
                 }
-                Stmt::Assign { name, value } if appends_to(name, value, ids) => {
+                Stmt::Assign { name, value, .. } if appends_to(name, value, ids) => {
                     let v = lower_append(&mut b, value, true, &vals, ids, m, l);
                     vals.insert(name.clone(), v);
                 }
-                Stmt::Assign { name, value } => {
+                Stmt::Assign { name, value, .. } => {
                     let v = lower(&mut b, value, &vals, ids, m, l);
                     emit_retain_borrowed(&mut b, value, &v.0, &v.1, m);
                     if let Some((old, old_ty)) = vals.get(name) {
@@ -2264,14 +2264,14 @@ fn lower_branch(
                     target.protected.insert(name.clone());
                 }
             }
-            Stmt::Assign { name, value } if appends_to(name, value, ids) => {
+            Stmt::Assign { name, value, .. } if appends_to(name, value, ids) => {
                 let lowered = lower_append(b, value, true, values, ids, m, layouts);
                 if !shadowed.contains(name) {
                     record_assignment(loops, name, &lowered.0);
                 }
                 values.insert(name.clone(), lowered);
             }
-            Stmt::Assign { name, value } => {
+            Stmt::Assign { name, value, .. } => {
                 let lowered = lower(b, value, values, ids, m, layouts);
                 emit_retain_borrowed_with_layouts(b, value, &lowered.0, &lowered.1, m, layouts);
                 if let Some((old, old_ty)) = values.get(name) {
@@ -2454,6 +2454,7 @@ fn lower_for_range(
     let count = || Box::new(Expr::Name(count_name.clone()));
     let condition = Expr::Compare(count(), "<".into(), Box::new(Expr::Name(end_name.clone())));
     let step = Stmt::Assign {
+        span: Span::new(0, 0),
         name: count_name.clone(),
         value: Expr::Binary(
             count(),
@@ -2569,6 +2570,7 @@ fn lower_for_in(
         }),
     );
     let step = Stmt::Assign {
+        span: Span::new(0, 0),
         name: index_name.clone(),
         value: Expr::Binary(
             Box::new(Expr::Name(index_name.clone())),
