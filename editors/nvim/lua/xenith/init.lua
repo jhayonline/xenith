@@ -28,6 +28,62 @@ local function default_command()
   return { vim.fn.executable(built) == 1 and built or "xenith-analyzer" }
 end
 
+-- Restarts the language server whenever its binary changes, such as after
+-- `cargo build --release`, so that an open editor never keeps checking code with
+-- the language as it was before. A running server keeps the old program in memory.
+local function restart_when_rebuilt(command)
+  local binary = vim.fn.exepath(command)
+  if binary == "" or not vim.uv then
+    return
+  end
+  local watcher = vim.uv.new_fs_poll()
+  if not watcher then
+    return
+  end
+  local last = (vim.uv.fs_stat(binary) or {}).mtime
+  watcher:start(binary, 2000, vim.schedule_wrap(function(_, _, now)
+    if not now or (last and now.mtime.sec == last.sec and now.mtime.nsec == last.nsec) then
+      return
+    end
+    last = now.mtime
+    local buffers = {}
+    local clients = vim.lsp.get_clients({ name = "xenith_analyzer" })
+    for _, client in ipairs(clients) do
+      for buffer in pairs(client.attached_buffers) do
+        buffers[#buffers + 1] = buffer
+      end
+      client:stop()
+    end
+    if #buffers == 0 then
+      return
+    end
+    -- A client that is still stopping would be reused, so wait for them all to be gone,
+    -- and force any that take longer than three seconds.
+    local waited = 0
+    local function start_again()
+      local stopping = vim.tbl_filter(function(client)
+        return not client:is_stopped()
+      end, clients)
+      if #stopping > 0 and waited < 3000 then
+        waited = waited + 100
+        vim.defer_fn(start_again, 100)
+        return
+      end
+      for _, client in ipairs(stopping) do
+        client:stop(true)
+      end
+      -- Starting again goes through FileType, as opening the buffer did.
+      for _, buffer in ipairs(buffers) do
+        if vim.api.nvim_buf_is_valid(buffer) then
+          vim.api.nvim_exec_autocmds("FileType", { buffer = buffer })
+        end
+      end
+      vim.notify("xenith: the analyzer was rebuilt, so it started again", vim.log.levels.INFO)
+    end
+    vim.defer_fn(start_again, 100)
+  end))
+end
+
 ---@param opts table|nil
 function M.setup(opts)
   opts = vim.tbl_deep_extend("force", defaults, opts or {})
@@ -78,6 +134,8 @@ function M.setup(opts)
       end
     end
   end
+
+  restart_when_rebuilt(opts.cmd[1])
 
   local config = vim.tbl_deep_extend("force", {
     cmd = opts.cmd,
