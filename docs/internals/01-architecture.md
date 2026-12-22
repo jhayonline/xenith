@@ -75,6 +75,13 @@ library with these symbols:
 | `int64_t xenith_export_NAME(int64_t count, void **arguments, const int64_t *strides, void *result)` | Runs the function `count` times and returns how often it ran without an error |
 | `void (*xenith_host)(int64_t function, void **arguments, void *result)` | Set by the program that loads the library, to provide external functions |
 
+A struct's values lie one after another, each at the next multiple of its own size, and
+a struct inside another is its values in a row. So where a struct's values are depends on
+where it starts: one that follows a `bool` is packed differently from the same struct on
+its own. For each field the interface gives its `offset` in the struct and its `lanes`,
+the sizes of its values in order, with which a program that loads the library can place
+them wherever the field's struct is.
+
 `arguments` points to each argument. After each run, an argument moves on by its stride in
 bytes, so one call can go over a whole array. `mut` parameters are written back in place. If
 the function panics, `xenith_error_message` and its siblings describe the error until

@@ -115,7 +115,18 @@ fn a_program_can_load_a_library() {
     assert_eq!(moving["result"], "null");
     let pair = description["structs"].as_array().unwrap().iter().find(|s| s["name"] == "Pair").unwrap();
     assert_eq!(pair["size"], 40);
-    assert_eq!(pair["fields"][1], serde_json::json!({ "name": "name", "type": "string", "offset": 24 }));
+    // A string is two values of eight bytes, and a struct's are those of its fields.
+    assert_eq!(
+        pair["fields"][1],
+        serde_json::json!({ "name": "name", "type": "string", "offset": 24, "lanes": [8, 8] })
+    );
+    let lanes: Vec<usize> = pair["fields"][0]["lanes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|lane| lane.as_u64().unwrap() as usize)
+        .collect();
+    assert!(lanes.iter().sum::<usize>() <= 24 && !lanes.is_empty(), "{lanes:?}");
 
     *EXTERNALS.lock().unwrap() = description["externals"]
         .as_array()
