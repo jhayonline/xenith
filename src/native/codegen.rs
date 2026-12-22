@@ -56,7 +56,8 @@ fn emit_object_on_this_thread(program: &TypedProgram, output: &Path) -> Result<(
     let description = library.then(|| {
         interface::describe(program, |ty| {
             let (size, lanes) = return_layout(ty, &program.2);
-            (size, lanes.into_iter().map(|(_, offset)| offset).collect())
+            let lanes = lanes.into_iter();
+            (size, lanes.map(|(lane, offset)| (offset, lane.bytes())).collect())
         })
     });
     let original_results: HashMap<String, Type> = program

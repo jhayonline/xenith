@@ -37,8 +37,16 @@ pub fn export_symbol(name: &str) -> String {
     format!("xenith_export_{name}")
 }
 
-/// `layout` gives the size of a type, and the offset of each of its values.
-pub fn describe(program: &TypedProgram, layout: impl Fn(&Type) -> (u32, Vec<i32>)) -> String {
+/// `layout` gives the size of a type, and the offset and size of each of its values.
+///
+/// A struct's values lie one after another, each at the next multiple of its own size,
+/// and a struct inside another is its values in a row: so where its values are depends
+/// on where it starts. `lanes` gives the sizes of a field's values, with which a reader
+/// can place them wherever the field's struct is.
+pub fn describe(
+    program: &TypedProgram,
+    layout: impl Fn(&Type) -> (u32, Vec<(i32, u32)>),
+) -> String {
     let functions: Vec<_> = exports(&program.0).map(function).collect();
     let externals: Vec<_> = externals(&program.0).map(function).collect();
     let files: HashMap<_, _> = program
@@ -63,10 +71,12 @@ pub fn describe(program: &TypedProgram, layout: impl Fn(&Type) -> (u32, Vec<i32>
                 .fields
                 .iter()
                 .map(|(field, ty)| {
-                    let offset = offsets.get(first).copied().unwrap_or(size as i32);
-                    first += layout(ty).1.len();
+                    let offset = offsets.get(first).map_or(size as i32, |(offset, _)| *offset);
+                    let lanes: Vec<u32> = layout(ty).1.iter().map(|(_, size)| *size).collect();
+                    first += lanes.len();
                     serde_json::json!({
                         "name": field, "type": display_type(ty), "offset": offset,
+                        "lanes": lanes,
                     })
                 })
                 .collect();
