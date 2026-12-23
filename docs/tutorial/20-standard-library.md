@@ -108,7 +108,13 @@ match (parsed) {
 - **`std::net`** provides raw TCP listeners and connections, byte reads and
   writes, timeouts, and local and peer addresses. Fallible operations raise
   catchable errors; successful writes and timeout changes return `null`. It
-  does not implement application protocols.
+  does not implement application protocols. To serve many connections at once,
+  `poller()` makes a set of sockets to wait on, `watch` and `unwatch` put one
+  in and take it out, and `ready(poller, maximum, timeout_ms)` waits and gives
+  back those that can be read: a listener with a client to `accept`, or a
+  connection with bytes to `read`, where a read of no bytes means the client
+  has closed. A negative timeout waits without end, and a closed socket leaves
+  the poller by itself.
 - **`std::time`** provides Unix seconds and milliseconds, monotonic elapsed
   milliseconds, and millisecond sleep. Use monotonic time for measuring
   durations; Unix time can change when the system clock is adjusted.
