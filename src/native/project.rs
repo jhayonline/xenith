@@ -1196,7 +1196,11 @@ fn standard_native_source(name: &str) -> Option<&'static str> {
              export function connect(address: string) -> i64 { return tcp_connect(address); }\n\
              export function timeout(connection: i64, read_ms: i64, write_ms: i64) -> null { let error: string = tcp_timeout(connection, read_ms, write_ms); if (len(error) != 0) { panic(error); } return null; }\n\
              export function local_address(listener: i64) -> string { return tcp_local(listener); }\n\
-             export function peer_address(connection: i64) -> string { return tcp_peer(connection); }",
+             export function peer_address(connection: i64) -> string { return tcp_peer(connection); }\n\
+             export function poller() -> i64 { return tcp_poller(); }\n\
+             export function watch(waiter: i64, socket: i64) -> null { return tcp_watch(waiter, socket); }\n\
+             export function unwatch(waiter: i64, socket: i64) -> null { return tcp_unwatch(waiter, socket); }\n\
+             export function ready(waiter: i64, maximum: i64, timeout_ms: i64) -> list<i64> { return tcp_ready(waiter, maximum, timeout_ms); }",
         ),
         _ => None,
     }

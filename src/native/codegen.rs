@@ -4575,6 +4575,49 @@ fn lower_inner(
                     Type::String,
                 );
             }
+            if name == "tcp_poller" {
+                let value = runtime_call(
+                    b,
+                    m,
+                    "xenith_tcp_poller",
+                    vec![],
+                    vec![AbiParam::new(types::I64)],
+                    &[],
+                )[0];
+                return (vec![value], Type::I64);
+            }
+            if name == "tcp_watch" || name == "tcp_unwatch" {
+                let poller = lower(b, &arguments[0], v, ids, m, l).0[0];
+                let socket = lower(b, &arguments[1], v, ids, m, l).0[0];
+                let symbol = if name == "tcp_watch" {
+                    "xenith_tcp_watch"
+                } else {
+                    "xenith_tcp_unwatch"
+                };
+                let _ = runtime_call(
+                    b,
+                    m,
+                    symbol,
+                    vec![AbiParam::new(types::I64); 2],
+                    vec![],
+                    &[poller, socket],
+                );
+                return (vec![b.ins().iconst(types::I8, 0)], Type::Null);
+            }
+            if name == "tcp_ready" {
+                let poller = lower(b, &arguments[0], v, ids, m, l).0[0];
+                let maximum = lower(b, &arguments[1], v, ids, m, l).0[0];
+                let timeout_ms = lower(b, &arguments[2], v, ids, m, l).0[0];
+                let raw = runtime_call(
+                    b,
+                    m,
+                    "xenith_tcp_ready",
+                    vec![AbiParam::new(types::I64); 3],
+                    vec![AbiParam::new(types::I64)],
+                    &[poller, maximum, timeout_ms],
+                )[0];
+                return (vec![raw], Type::List(Box::new(Type::I64)));
+            }
             if name == "json_validate" || name == "json_escape" {
                 let value = lower(b, &arguments[0], v, ids, m, l).0;
                 if name == "json_validate" {

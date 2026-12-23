@@ -210,6 +210,58 @@ function main() -> i32 {
     assert_eq!(Command::new(executable).status().unwrap().code(), Some(42));
 }
 
+/// A poller reports a listener once a client waits on it and a connection once
+/// bytes wait on it, and neither before then or once it is no longer watched.
+#[test]
+fn native_tcp_poller_reports_the_sockets_that_can_be_read() {
+    let (_directory, executable) = build_project_source(
+        r#"
+grab { bind, accept, connect, read, write, close, local_address, poller, watch, unwatch, ready } from "std::net";
+
+function main() -> i32 {
+    let listener = bind("127.0.0.1:0", 8i64);
+    let waiter = poller();
+
+    watch(waiter, listener);
+    if (len(ready(waiter, 8i64, 0i64)) != 0) return 10;
+
+    let client = connect(local_address(listener));
+    let waiting = ready(waiter, 8i64, 2000i64);
+    if (len(waiting) != 1 || waiting[0] != listener) return 11;
+
+    let server = accept(listener);
+
+    watch(waiter, server);
+    if (len(ready(waiter, 8i64, 0i64)) != 0) return 12;
+
+    write(client, bytes("ping"));
+
+    let readable = ready(waiter, 8i64, 2000i64);
+    if (len(readable) != 1 || readable[0] != server) return 13;
+    if (len(read(server, 16i64)) != 4) return 14;
+    if (len(ready(waiter, 8i64, 0i64)) != 0) return 15;
+
+    write(client, bytes("again"));
+    unwatch(waiter, server);
+    if (len(ready(waiter, 8i64, 100i64)) != 0) return 16;
+
+    close(client);
+    close(server);
+    close(listener);
+
+    try {
+        let none = ready(waiter, 0i64, 0i64);
+        return 17;
+    } catch (error) {
+        close(waiter);
+        return 42;
+    }
+}
+"#,
+    );
+    assert_eq!(Command::new(executable).status().unwrap().code(), Some(42));
+}
+
 #[test]
 fn native_tcp_connect_resolves_hostnames() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -272,5 +324,9 @@ fn rejects_malformed_tcp_calls_statically() {
     assert_error(
         "fn main() -> i32 { let applied: string = tcp_timeout(1i64, 0i64); return 0; }",
         "arguments",
+    );
+    assert_error(
+        "fn main() -> i32 { let waiting: list<i64> = tcp_ready(1i64, \"8\", 0i64); return 0; }",
+        "argument 2 to `tcp_ready`",
     );
 }
