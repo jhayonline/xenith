@@ -243,14 +243,10 @@ fn operator_spans(source: &str, is_operator: impl Fn(char) -> bool) -> Vec<synta
 pub fn build(p: &project::Project) -> Result<BuildArtifact, NativeError> {
     let (program, sources) = project::load_program(&p.main_path)?;
     let s = fs::read_to_string(&p.main_path).map_err(NativeError::io)?;
-    let t = check::check(&program).map_err(|mut e| {
-        attach_name_spans(&s, &mut e);
-        NativeError::diagnostics(p.main_path.clone(), s, e)
-    })?;
     let d = p.target_dir.join("host/debug");
     fs::create_dir_all(&d).map_err(NativeError::io)?;
     let n = p.root.file_name().unwrap().to_string_lossy();
-    let library = interface::is_library(&t.0);
+    let library = interface::is_library(&program);
     let x = d.join(if library {
         format!("{}{n}{}", std::env::consts::DLL_PREFIX, std::env::consts::DLL_SUFFIX)
     } else {
@@ -265,6 +261,10 @@ pub fn build(p: &project::Project) -> Result<BuildArtifact, NativeError> {
             reused: true,
         });
     }
+    let t = check::check(&program).map_err(|mut e| {
+        attach_name_spans(&s, &mut e);
+        NativeError::diagnostics(p.main_path.clone(), s, e)
+    })?;
     let o = d.join("main.o.tmp");
     let tmp = d.join(format!("{n}.tmp"));
     codegen::emit_object(&t, &o)?;
