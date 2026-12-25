@@ -308,11 +308,10 @@ fn check_with_stats(
             validate_type(&parameter.ty, &layouts, &mut errors);
         }
         validate_type(&function.result, &layouts, &mut errors);
-        let key = (function.file.clone(), function.name.clone());
-        let fingerprint = function_fingerprint(function);
-        let unchanged = reusable_functions
-            .get(&key)
-            .is_some_and(|previous| previous == &fingerprint);
+        let unchanged = !reusable_functions.is_empty()
+            && reusable_functions
+                .get(&(function.file.clone(), function.name.clone()))
+                .is_some_and(|previous| *previous == function_fingerprint(function));
         if !unchanged {
             check_function(function, &signatures, &layouts, &mut errors);
         } else {
