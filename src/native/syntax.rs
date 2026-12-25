@@ -82,7 +82,7 @@ pub struct Field {
 pub struct Function {
     pub name: String,
     pub file: String,
-    pub source: String,
+    pub source: std::sync::Arc<str>,
     pub span: Span,
     pub exported: bool,
     /// Whether the program that loads this one as a library provides the function, so
@@ -471,7 +471,7 @@ pub fn parse_recovering(file: &Path, source: &str) -> (Option<Program>, Vec<Diag
         tokens: tokens.into_iter().map(|token| token.text).collect(),
         i: 0,
         source_end: source.len(),
-        source: source.to_string(),
+        source: source.into(),
         file: file.display().to_string(),
         missing: vec![],
     };
@@ -518,7 +518,7 @@ struct Parser {
     spans: Vec<Span>,
     i: usize,
     source_end: usize,
-    source: String,
+    source: std::sync::Arc<str>,
     file: String,
     /// Missing punctuation that parsing continued after.
     missing: Vec<Diagnostic>,

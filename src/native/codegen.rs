@@ -471,7 +471,7 @@ fn collect_closure_expr(
                 out.push(Function {
                     name,
                     file: "generated".into(),
-                    source: String::new(),
+                    source: "".into(),
                     span: Span::new(0, 0),
                     exported: false,
                     external: false,
