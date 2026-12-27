@@ -372,3 +372,71 @@ function main() -> i32 {
     link_host(&object, &executable).unwrap();
     assert_eq!(Command::new(executable).status().unwrap().code(), Some(26));
 }
+
+#[test]
+fn list_and_map_literals_hold_any_kind_of_value() {
+    let source = r#"
+struct Item {
+    name: string,
+    tags: list<string>
+}
+
+function name_of(item: Item) -> string { return item.name + "!"; }
+
+function fails() -> string {
+    panic("no");
+    return "";
+}
+
+function round(n: i32) -> i32 {
+    let items = [("a{n}", n), ("b{n}", n + 1)];
+    let go = fn(n: i32) -> i32 => n + 1;
+    let item = Item {
+        name: "x{n}",
+        tags: ["t{n}"]
+    };
+
+    let numbers = [go(1), items[1][1], len(items)];
+    let lengths = [len(items), len("abc")];
+    let nested = [append(["{n}"], "z"), item.tags];
+    let texts = [items[0][0], item.name, name_of(item), item.tags[0]];
+    let by_key = { items[0][0]: texts[1], "{n}k": name_of(item), "c": items[1][0] };
+    let lists = { "b": append(item.tags, "u"), "a": item.tags };
+
+    let mut total = numbers[0] + numbers[2] + lengths[1] + len(nested[0]) + len(lists["b"]);
+    for (text in texts) total += len(text);
+    for (key, text in by_key) total += len(key) + len(text);
+
+    try {
+        let broken = ["{n}a", fails()];
+        total += len(broken);
+    } catch (error) {
+        total += 1;
+    }
+    try {
+        let broken = { "{n}a": "{n}b", "{n}c": fails() };
+        total += len(broken);
+    } catch (error) {
+        total += 1;
+    }
+
+    return total;
+}
+
+function main() -> i32 {
+    let expected = round(1000);
+    for (n in range(1000, 1200)) if (round(n) != expected) return 1;
+
+    return expected;
+}
+"#;
+    let program = parse(Path::new("main.xen"), source).unwrap();
+    let checked = check(&program).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let object = dir.path().join("main.o");
+    emit_object(&checked, &object).unwrap();
+    let executable = dir.path().join("main");
+    link_host(&object, &executable).unwrap();
+    let output = Command::new(executable).output().unwrap();
+    assert_eq!(output.status.code(), Some(61), "{}", String::from_utf8_lossy(&output.stderr));
+}

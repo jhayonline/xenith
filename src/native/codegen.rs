@@ -3735,10 +3735,12 @@ fn lower_inner(
         }
         Expr::List(elements, span) => {
             locate_errors(*span);
-            let element_type = match elements.first() {
-                Some(element) => infer_lowered_type(element, v, ids, l),
-                None => unreachable!("checked"),
-            };
+            // The first element says what the list is of, so it is there before the list.
+            let operands = held();
+            let first = lower(b, &elements[0], v, ids, m, l);
+            emit_retain_borrowed(b, &elements[0], &first.0, &first.1, m, l);
+            hold(&first, l);
+            let (first, element_type) = first;
             let (width, lanes) = return_layout(&element_type, l);
             let length = b.ins().iconst(types::I64, elements.len() as i64);
             let width_value = b.ins().iconst(types::I64, width as i64);
@@ -3759,13 +3761,16 @@ fn lower_inner(
                 let descriptor = type_descriptor(b, m, &element_type, l);
                 b.ins().store(own_flags(), descriptor, raw, 16 - TEXT_HEADER as i32);
             }
-            let operands = held();
+            take_held(operands);
             hold(&(vec![raw], list.clone()), l);
+            let mut first = Some(first);
             for (position, element) in elements.iter().enumerate() {
                 let start = LIST_DATA as i32 + position as i32 * width as i32;
-                let values = lower(b, element, v, ids, m, l).0;
-                let element_type_ref = infer_lowered_type(element, v, ids, l);
-                emit_retain_borrowed(b, element, &values, &element_type_ref, m, l);
+                let values = first.take().unwrap_or_else(|| {
+                    let (values, ty) = lower(b, element, v, ids, m, l);
+                    emit_retain_borrowed(b, element, &values, &ty, m, l);
+                    values
+                });
                 for (value, (_, field_offset)) in values.into_iter().zip(lanes.iter()) {
                     b.ins().store(MemFlags::new(), value, raw, start + *field_offset);
                 }
@@ -3775,13 +3780,20 @@ fn lower_inner(
         }
         Expr::Map(pairs, span) => {
             locate_errors(*span);
-            let (key_type, value_type) = match pairs.first() {
-                Some((key, value)) => (
-                    infer_lowered_type(key, v, ids, l),
-                    infer_lowered_type(value, v, ids, l),
-                ),
-                None => unreachable!("checked"),
-            };
+            let mut entries = pairs.clone();
+            entries.sort_by_key(|(key, _)| match unlocated(key) {
+                Expr::String(value) => value.clone(),
+                _ => String::new(),
+            });
+            // The first entry says what the map is of, so it is there before the map.
+            let operands = held();
+            let first_key = lower_operand(b, &entries[0].0, v, ids, m, l);
+            let after_key = held();
+            let first = lower(b, &entries[0].1, v, ids, m, l);
+            emit_retain_borrowed(b, &entries[0].1, &first.0, &first.1, m, l);
+            hold(&first, l);
+            let (key_type, value_type) = (first_key.1, first.1);
+            let mut first = Some((first_key.0, first.0));
             let (width, lanes) = return_layout(&value_type, l);
             let length = b.ins().iconst(types::I64, pairs.len() as i64);
             let width_value = b.ins().iconst(types::I64, width as i64);
@@ -3795,15 +3807,16 @@ fn lower_inner(
             )[0];
             let map = Type::Map(Box::new(key_type), Box::new(value_type.clone()));
             describe_elements(b, m, raw, &value_type, l);
-            let operands = held();
+            // The map gets the value next, before anything can fail.
+            take_held(after_key);
             hold(&(vec![raw], map.clone()), l);
-            let mut entries = pairs.clone();
-            entries.sort_by_key(|(key, _)| match unlocated(key) {
-                Expr::String(value) => value.clone(),
-                _ => String::new(),
-            });
             for (slot, (key, value)) in entries.iter().enumerate() {
-                let key = lower_operand(b, key, v, ids, m, l).0;
+                let (key, value) = first.take().unwrap_or_else(|| {
+                    let key = lower_operand(b, key, v, ids, m, l).0;
+                    let (lanes, ty) = lower(b, value, v, ids, m, l);
+                    emit_retain_borrowed(b, value, &lanes, &ty, m, l);
+                    (key, lanes)
+                });
                 let slot = b.ins().iconst(types::I64, slot as i64);
                 let buffer = b.create_sized_stack_slot(StackSlotData::new(
                     StackSlotKind::ExplicitSlot,
@@ -3813,10 +3826,7 @@ fn lower_inner(
                 let pointer = b
                     .ins()
                     .stack_addr(m.target_config().pointer_type(), buffer, 0);
-                let value_lowered = lower(b, value, v, ids, m, l);
-                let (item, item_type) = &value_lowered;
-                emit_retain_borrowed(b, value, item, item_type, m, l);
-                for (item, (_, field_offset)) in value_lowered.0.into_iter().zip(lanes.iter()) {
+                for (item, (_, field_offset)) in value.into_iter().zip(lanes.iter()) {
                     b.ins().store(MemFlags::new(), item, pointer, *field_offset);
                 }
                 let _ = runtime_call(
@@ -3834,8 +3844,9 @@ fn lower_inner(
                     &[raw, slot, key[0], key[1], pointer],
                 );
             }
-            release_operands(b, operands + 1, m, l);
-            take_held(operands);
+            release_operands(b, after_key + 1, m, l);
+            take_held(after_key);
+            release_operands(b, operands, m, l);
             (vec![raw], map)
         }
         Expr::Neg(value) => {
@@ -7477,88 +7488,6 @@ fn lower_inner(
                 ty,
             )
         }
-    }
-}
-
-fn infer_lowered_type(
-    expression: &Expr,
-    values: &Values,
-    ids: &HashMap<String, (FuncId, Type)>,
-    layouts: &HashMap<String, StructLayout>,
-) -> Type {
-    match expression {
-        Expr::Located(inner, _) => infer_lowered_type(inner, values, ids, layouts),
-        Expr::Int(_, ty, _) => ty.clone(),
-        Expr::Null => Type::Null,
-        Expr::Float(_) => Type::Float,
-        Expr::Tuple(items) => Type::Tuple(
-            items
-                .iter()
-                .map(|item| infer_lowered_type(item, values, ids, layouts))
-                .collect(),
-        ),
-        Expr::Bool(_) => Type::Bool,
-        Expr::String(_) => Type::String,
-        Expr::Interpolated(_, _) => Type::String,
-        Expr::Bytes(_, _) => Type::Bytes,
-        Expr::Block(_) => unreachable!("only closures have blocks"),
-        Expr::Closure { params, result, .. } => Type::Function(
-            params
-                .iter()
-                .map(|parameter| parameter.ty.clone())
-                .collect(),
-            Box::new(result.clone()),
-        ),
-        Expr::EnumVariant { enum_name, .. } => Type::Named(enum_name.clone()),
-        Expr::Match { arms, .. } => infer_lowered_type(&arms[0].body, values, ids, layouts),
-        Expr::Name(name) => match values.get(name) {
-            Some(value) => value.1.clone(),
-            // A function named as a value.
-            None => Type::Function(
-                FUNCTION_PARAMETERS.with(|known| known.borrow()[name].clone()),
-                Box::new(ids[name].1.clone()),
-            ),
-        },
-        Expr::List(items, _) => Type::List(Box::new(infer_lowered_type(
-            &items[0], values, ids, layouts,
-        ))),
-        Expr::Map(items, _) => Type::Map(
-            Box::new(infer_lowered_type(&items[0].0, values, ids, layouts)),
-            Box::new(infer_lowered_type(&items[0].1, values, ids, layouts)),
-        ),
-        Expr::Index { base, .. } => match infer_lowered_type(base, values, ids, layouts) {
-            Type::List(element) => *element,
-            Type::Map(_, value) => *value,
-            Type::Bytes => Type::I32,
-            _ => unreachable!(),
-        },
-        Expr::Call { name, arguments, .. } if name == "range" && !ids.contains_key(name) => {
-            Type::List(Box::new(infer_lowered_type(&arguments[0], values, ids, layouts)))
-        }
-        Expr::Call { name, .. } => match super::check::conversion(name) {
-            Some(target) if !ids.contains_key(name) => target,
-            _ => match ids.get(name) {
-                Some((_, result)) => result.clone(),
-                None => super::check::host_result(name).expect("checked function"),
-            },
-        },
-        Expr::StructLiteral { name, .. } => Type::Named(name.clone()),
-        Expr::Field { base, name } => {
-            let Type::Named(structure) = infer_lowered_type(base, values, ids, layouts) else {
-                unreachable!()
-            };
-            layouts[&structure]
-                .fields
-                .iter()
-                .find(|(field, _)| field == name)
-                .unwrap()
-                .1
-                .clone()
-        }
-        Expr::Conditional { then, .. } => infer_lowered_type(then, values, ids, layouts),
-        Expr::Neg(value) | Expr::Not(value) => infer_lowered_type(value, values, ids, layouts),
-        Expr::Logical(_, _, _) | Expr::Compare(_, _, _) => Type::Bool,
-        Expr::Binary(left, _, _, _) => infer_lowered_type(left, values, ids, layouts),
     }
 }
 
