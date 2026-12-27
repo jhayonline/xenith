@@ -497,6 +497,8 @@ fn valid_new_name(name: &str) -> bool {
             name,
             "function"
                 | "fn"
+                | "async"
+                | "await"
                 | "struct"
                 | "enum"
                 | "let"
@@ -533,8 +535,8 @@ fn project_main_path(file: &Path) -> PathBuf {
         .unwrap_or_else(|| file.to_path_buf())
 }
 
-/// Adds a missing `;`, or the parentheses around a condition.
-fn punctuation_fix(uri: &Url, diagnostic: &Diagnostic) -> Option<CodeActionOrCommand> {
+/// Adds a missing `;`, `async` or `await`, or the parentheses around a condition.
+fn insertion_fix(uri: &Url, source: &str, tokens: &[analyzer::NameToken], diagnostic: &Diagnostic) -> Option<CodeActionOrCommand> {
     let insert = |position, text: &str| TextEdit {
         range: Range::new(position, position),
         new_text: text.into(),
@@ -544,6 +546,13 @@ fn punctuation_fix(uri: &Url, diagnostic: &Diagnostic) -> Option<CodeActionOrCom
         ("Add `;`", vec![insert(end, ";")])
     } else if diagnostic.message.starts_with(syntax::MISSING_PARENTHESES) {
         ("Add parentheses", vec![insert(start, "("), insert(end, ")")])
+    } else if diagnostic.message.starts_with(syntax::MISSING_ASYNC) {
+        let token = tokens.iter().find(|token| analyzer::range(source, token.span).start == start)?;
+        let function = analyzer::enclosing_function(tokens, token.span.start)?;
+        let start = analyzer::range(source, syntax::Span::new(function, function)).start;
+        ("Make the function `async`", vec![insert(start, "async ")])
+    } else if xenith::native::error::needs_await(diagnostic.message.lines().next()?) {
+        ("Add `await`", vec![insert(start, "await ")])
     } else {
         return None;
     };
@@ -1234,7 +1243,7 @@ impl LanguageServer for Backend {
         self.ensure_workspace().await;
         let mut actions = Vec::new();
         for diagnostic in params.context.diagnostics {
-            if let Some(action) = punctuation_fix(&uri, &diagnostic) {
+            if let Some(action) = insertion_fix(&uri, &source, &tokens, &diagnostic) {
                 actions.push(action);
                 continue;
             }
@@ -1368,7 +1377,7 @@ mod tests {
         let added: Vec<_> = errors
             .into_iter()
             .flat_map(|error| {
-                let action = punctuation_fix(&uri, &to_lsp(source, error)).unwrap();
+                let action = insertion_fix(&uri, source, &analyzer::lex(source), &to_lsp(source, error)).unwrap();
                 let CodeActionOrCommand::CodeAction(action) = action else {
                     unreachable!()
                 };
@@ -1379,6 +1388,44 @@ mod tests {
         assert_eq!(
             added,
             [(28, "(".into()), (32, ")".into()), (45, ";".into())]
+        );
+    }
+
+    #[test]
+    fn async_and_await_can_be_added() {
+        let fixed = |source: &str| {
+            let uri = Url::parse("file:///main.xen").unwrap();
+            let error = match syntax::parse(Path::new("main.xen"), source) {
+                Err(errors) => errors.into_iter().next().unwrap(),
+                Ok(program) => xenith::native::check::check(&program).unwrap_err().into_iter().next().unwrap(),
+            };
+            let action = insertion_fix(&uri, source, &analyzer::lex(source), &to_lsp(source, error)).unwrap();
+            let CodeActionOrCommand::CodeAction(action) = action else {
+                unreachable!()
+            };
+            let edits = action.edit.unwrap().changes.unwrap().remove(&uri).unwrap();
+            let at = edits[0].range.start.character as usize;
+            format!("{}{}{}", &source[..at], edits[0].new_text, &source[at..])
+        };
+        let load = "async function load(n: i32) -> i32 { return n; } ";
+        let expect = |before: &str, after: &str| {
+            assert_eq!(fixed(&format!("{load}{before}")), format!("{load}{after}"));
+        };
+        expect(
+            "function main() -> i32 { return await load(0); }",
+            "async function main() -> i32 { return await load(0); }",
+        );
+        expect(
+            "function main() -> i32 { let f = fn(n: i32) -> i32 => await load(n); return 0; }",
+            "function main() -> i32 { let f = async fn(n: i32) -> i32 => await load(n); return 0; }",
+        );
+        expect(
+            "function main() -> i32 { let f = fn(n: i32) -> i32 => n; return await load(0); }",
+            "async function main() -> i32 { let f = fn(n: i32) -> i32 => n; return await load(0); }",
+        );
+        expect(
+            "async function main() -> i32 { let n: i32 = load(0); return n; }",
+            "async function main() -> i32 { let n: i32 = await load(0); return n; }",
         );
     }
 

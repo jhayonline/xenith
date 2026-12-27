@@ -562,7 +562,9 @@ impl WorkspaceIndex {
                     _ => false,
                 }
             }
-            (Type::List(pattern), Type::List(actual)) => same(pattern, actual),
+            (Type::List(pattern), Type::List(actual)) | (Type::Task(pattern), Type::Task(actual)) => {
+                same(pattern, actual)
+            }
             (Type::Map(key, value), Type::Map(actual_key, actual_value)) => {
                 same(key, actual_key) && same(value, actual_value)
             }
@@ -580,7 +582,7 @@ impl WorkspaceIndex {
             Type::Named(name) => {
                 self.declared_type(module, name).map(|(owner, _)| owner).into_iter().collect()
             }
-            Type::List(element) => self.type_owners(module, element),
+            Type::List(element) | Type::Task(element) => self.type_owners(module, element),
             Type::Map(_, value) => self.type_owners(module, value),
             Type::Tuple(elements) => {
                 elements.iter().flat_map(|element| self.type_owners(module, element)).collect()
@@ -602,6 +604,7 @@ impl WorkspaceIndex {
                 None => ty.clone(),
             },
             Type::List(element) => Type::List(inner(element)),
+            Type::Task(result) => Type::Task(inner(result)),
             Type::Map(key, value) => Type::Map(inner(key), inner(value)),
             Type::Tuple(elements) => {
                 Type::Tuple(elements.iter().map(|element| *inner(element)).collect())
@@ -989,7 +992,7 @@ type TypeIn<'a> = (&'a IndexedModule, Type);
 
 /// Kept the same as what `syntax.rs` understands.
 pub const KEYWORDS: &[&str] = &[
-    "function", "fn", "struct", "enum", "let", "mut", "if", "else", "while", "for", "in",
+    "async", "await", "function", "fn", "struct", "enum", "let", "mut", "if", "else", "while", "for", "in",
     "return", "match", "grab", "from", "true", "false", "null", "const",
     "export", "external", "stop", "skip", "try", "catch", "panic", "as",
 ];
@@ -1534,7 +1537,7 @@ fn parse_type_tokens(tokens: &[NameToken], at: &mut usize) -> Option<Type> {
     let name = text(*at)?.to_owned();
     *at += 1;
     let ty = match name.as_str() {
-        "list" | "map" | "tuple" if text(*at) == Some("<") => {
+        "list" | "map" | "tuple" | "Task" if text(*at) == Some("<") => {
             *at += 1;
             let mut items = vec![parse_type_tokens(tokens, at)?];
             while text(*at) == Some(",") {
@@ -1547,6 +1550,7 @@ fn parse_type_tokens(tokens: &[NameToken], at: &mut usize) -> Option<Type> {
             *at += 1;
             match (name.as_str(), items.len()) {
                 ("list", 1) => Type::List(Box::new(items.remove(0))),
+                ("Task", 1) => Type::Task(Box::new(items.remove(0))),
                 ("map", 2) => {
                     let value = items.pop()?;
                     Type::Map(Box::new(items.pop()?), Box::new(value))
@@ -1965,9 +1969,11 @@ fn infer_variable_type(
             .map(|token| primitive_or_named_type(&token.text));
     }
     let equals = after.iter().position(|token| token.text == "=")?;
-    let next = after.get(equals + 1)?;
+    let waits = after.get(equals + 1)?.text == "await";
+    let result = |ty: Type| if waits { super::check::awaited(&ty) } else { Some(ty) };
+    let next = after.get(equals + 1 + usize::from(waits))?;
     // `let name = value.first(...).second(...);`
-    let first = index + equals + 2;
+    let first = index + equals + 2 + usize::from(waits);
     let end = (first..tokens.len()).find(|at| tokens[*at].text == ";");
     if let (Some(workspace), Some(last)) = (workspace, end.map(|end| end - 1))
         && tokens[last].text == ")"
@@ -1975,9 +1981,9 @@ fn infer_variable_type(
         && let Some(ty) = infer_receiver_type(workspace, module, last, next.span.start, 0)
         && !matches!(ty, Type::Generic(_))
     {
-        return Some(ty);
+        return result(ty);
     }
-    infer_expression_type(module, next, function, workspace)
+    result(infer_expression_type(module, next, function, workspace)?)
 }
 
 fn infer_member_receiver_type(
@@ -2011,6 +2017,11 @@ fn infer_receiver_type(
     let tokens = &module.analysis.tokens;
     let token = tokens.get(index)?;
     if token.text == ")" {
+        let open = opening_parenthesis(tokens, index)?;
+        if tokens.get(open + 1)?.text == "await" {
+            let ty = infer_receiver_type(workspace, module, index - 1, offset, depth + 1)?;
+            return super::check::awaited(&ty);
+        }
         // The result of a call: `name(...)`, `value.name(...)` or `module.name(...)`.
         let callee = opening_parenthesis(tokens, index)?.checked_sub(1)?;
         let name = &tokens[callee].text;
@@ -2019,18 +2030,18 @@ fn infer_receiver_type(
             if !function.type_params.is_empty() {
                 return None;
             }
-            return Some(workspace.seen_from(module, owner, &function.result));
+            return Some(workspace.seen_from(module, owner, &called_result(function)));
         }
         let namespace = &tokens[callee - 2].text;
         if let Some(import) =
             module.imports.iter().find(|import| import.namespace.as_ref() == Some(namespace))
         {
             let (owner, name) = workspace.offered(module, &import.path, name, 0)?;
-            return Some(workspace.seen_from(module, owner, &function_in(owner, &name)?.result));
+            return Some(workspace.seen_from(module, owner, &called_result(function_in(owner, &name)?)));
         }
         let receiver = infer_receiver_type(workspace, module, callee - 2, offset, depth + 1)?;
         let (owner, function) = workspace.method(module, &receiver, name)?;
-        return Some(workspace.seen_from(module, owner, &function.result));
+        return Some(workspace.seen_from(module, owner, &called_result(function)));
     }
     if index >= 2 && tokens[index - 1].text == "." {
         let base_type = infer_receiver_type(workspace, module, index - 2, offset, depth + 1)?;
@@ -2156,6 +2167,10 @@ fn infer_expression_type(
             Box::new(infer_expression_type(module, value, function, workspace)?),
         ));
     }
+    if token.text == "await" {
+        let task = tokens.get(index + 1)?;
+        return super::check::awaited(&infer_expression_type(module, task, function, workspace)?);
+    }
     if token.text == "(" {
         let first = tokens.get(index + 1)?;
         return infer_expression_type(module, first, function, workspace);
@@ -2191,10 +2206,10 @@ fn infer_expression_type(
                     .cloned()
             })?;
         if called_function.type_params.is_empty() {
-            return Some(called_function.result);
+            return Some(called_result(&called_function));
         }
         let Some(workspace) = workspace else {
-            return Some(called_function.result);
+            return Some(called_result(&called_function));
         };
         let mut actual_arguments = Vec::new();
         let mut argument_start = open + 1;
@@ -2232,7 +2247,7 @@ fn infer_expression_type(
             }
         }
         return Some(substitute_inferred_type(
-            &called_function.result,
+            &called_result(&called_function),
             &substitutions,
         ));
     }
@@ -2280,7 +2295,7 @@ fn infer_generic_type(
                 true
             }
         }
-        (Type::List(pattern), Type::List(actual)) => {
+        (Type::List(pattern), Type::List(actual)) | (Type::Task(pattern), Type::Task(actual)) => {
             infer_generic_type(pattern, actual, substitutions)
         }
         (Type::Map(pattern_key, pattern_value), Type::Map(actual_key, actual_value)) => {
@@ -2314,6 +2329,9 @@ fn substitute_inferred_type(ty: &Type, substitutions: &HashMap<String, Type>) ->
             .unwrap_or_else(|| ty.clone()),
         Type::List(element) => {
             Type::List(Box::new(substitute_inferred_type(element, substitutions)))
+        }
+        Type::Task(result) => {
+            Type::Task(Box::new(substitute_inferred_type(result, substitutions)))
         }
         Type::Map(key, value) => Type::Map(
             Box::new(substitute_inferred_type(key, substitutions)),
@@ -2875,6 +2893,44 @@ pub fn set_document_symbol_ranges(symbols: &mut [DocumentSymbol], source: &str) 
     }
 }
 
+/// What a call of the function gives.
+fn called_result(function: &Function) -> Type {
+    if function.asynchronous {
+        Type::Task(Box::new(function.result.clone()))
+    } else {
+        function.result.clone()
+    }
+}
+
+/// Where the function starts, by its `function` or `fn`, whose body holds `offset`.
+pub fn enclosing_function(tokens: &[NameToken], offset: usize) -> Option<usize> {
+    let text = |index: usize| tokens.get(index).map_or("", |token| token.text.as_str());
+    let position = tokens.iter().position(|token| token.span.start >= offset)?;
+    (0..position).rev().filter(|index| matches!(text(*index), "function" | "fn")).find_map(|keyword| {
+        let open = (keyword + 1..position).find(|index| text(*index) == "(")?;
+        let close = (open..position).find(|index| {
+            text(*index) == ")" && opening_parenthesis(tokens, *index) == Some(open)
+        })?;
+        let mut at = close + 3;
+        parse_type_tokens(tokens, &mut at)?;
+        let holds = if text(at) == "{" {
+            matching_brace(tokens, at).is_none_or(|end| position < end)
+        } else {
+            // `=> value`, up to the end of what it is a part of.
+            let mut depth = 0isize;
+            text(at) == "=" && (at..position).all(|index| {
+                match text(index) {
+                    "(" | "[" | "{" => depth += 1,
+                    ")" | "]" | "}" => depth -= 1,
+                    _ => {}
+                }
+                depth >= 0 && (depth > 0 || !matches!(text(index), "," | ";"))
+            })
+        };
+        (at <= position && holds).then_some(tokens[keyword].span.start)
+    })
+}
+
 pub fn function_detail(function: &Function) -> String {
     let params = function
         .params
@@ -2885,7 +2941,11 @@ pub fn function_detail(function: &Function) -> String {
         })
         .collect::<Vec<_>>()
         .join(", ");
-    let external = if function.external { "external " } else { "" };
+    let external = match (function.external, function.asynchronous) {
+        (true, _) => "external ",
+        (_, true) => "async ",
+        _ => "",
+    };
     let generics = if function.type_params.is_empty() {
         String::new()
     } else {
@@ -3183,6 +3243,16 @@ pub fn completion_words(analysis: &Analysis) -> Vec<(String, String, CompletionI
         (
             "function",
             "function declaration",
+            CompletionItemKind::KEYWORD,
+        ),
+        (
+            "async",
+            "function that others run beside",
+            CompletionItemKind::KEYWORD,
+        ),
+        (
+            "await",
+            "result of an async function",
             CompletionItemKind::KEYWORD,
         ),
         (
