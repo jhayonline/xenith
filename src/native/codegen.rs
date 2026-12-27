@@ -7511,7 +7511,14 @@ fn infer_lowered_type(
         ),
         Expr::EnumVariant { enum_name, .. } => Type::Named(enum_name.clone()),
         Expr::Match { arms, .. } => infer_lowered_type(&arms[0].body, values, ids, layouts),
-        Expr::Name(name) => values[name].1.clone(),
+        Expr::Name(name) => match values.get(name) {
+            Some(value) => value.1.clone(),
+            // A function named as a value.
+            None => Type::Function(
+                FUNCTION_PARAMETERS.with(|known| known.borrow()[name].clone()),
+                Box::new(ids[name].1.clone()),
+            ),
+        },
         Expr::List(items, _) => Type::List(Box::new(infer_lowered_type(
             &items[0], values, ids, layouts,
         ))),

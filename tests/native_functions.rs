@@ -343,3 +343,32 @@ fn calling_a_closure_keeps_the_list_it_captured() {
     link_host(&object, &executable).unwrap();
     assert_eq!(Command::new(executable).status().unwrap().code(), Some(42));
 }
+
+#[test]
+fn functions_are_values_in_lists_maps_and_tuples() {
+    let source = r#"
+function double(n: i32) -> i32 { return n * 2; }
+function add_one(n: i32) -> i32 { return n + 1; }
+
+function main() -> i32 {
+    let steps = [double, add_one];
+    let named = { "double": double };
+    let pair = (add_one, 3);
+
+    let mut total = 5;
+    for (step in steps) total = step(total);
+
+    let by_name = named["double"];
+    let first = pair[0];
+    return by_name(total) + first(pair[1]);
+}
+"#;
+    let program = parse(Path::new("main.xen"), source).unwrap();
+    let checked = check(&program).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let object = dir.path().join("main.o");
+    emit_object(&checked, &object).unwrap();
+    let executable = dir.path().join("main");
+    link_host(&object, &executable).unwrap();
+    assert_eq!(Command::new(executable).status().unwrap().code(), Some(26));
+}
