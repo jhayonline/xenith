@@ -213,8 +213,9 @@ function first<T>(items: list<T>) -> T {
 
 Closures can be passed to collection operations and can capture immutable
 locals. Capturing a mutable binding is currently rejected; update mutable state
-outside the closure instead. Xenith manages captured collections and other
-managed values with reference counting. It detects closure reference cycles and
+outside the closure instead. Xenith counts the references to text, lists, maps and
+closures, and frees each one as soon as nothing uses it, so a program that runs for a
+long time doesn't fill up memory. It detects closure reference cycles and
 raises a catchable error; it does not collect cycles. External resources such
 as database handles and prepared statements still need explicit `close` and
 `finalize` calls.
