@@ -1370,7 +1370,8 @@ impl Parser {
     }
 
     /// The token after `<A, B>`, if that starts at `start`, and how many types it has. Only
-    /// what a type can have counts, so that `a < b) { if (c > (d` isn't one.
+    /// what a type can have counts, so that `a < b) { if (c > (d` isn't one. Neither is
+    /// `a < b.x, c.x > (d`, though `<one.Item, two.Item>(` would look the same.
     fn after_types(&self, start: usize) -> Option<(&str, usize)> {
         if self.tokens.get(start).map(String::as_str) != Some("<") {
             return None;
@@ -1378,6 +1379,7 @@ impl Parser {
         let mut angles = 1usize;
         let mut parentheses = 0usize;
         let mut types = 1;
+        let mut dots = false;
         for index in start + 1..self.tokens.len() {
             match self.tokens[index].as_str() {
                 "<" => angles += 1,
@@ -1386,12 +1388,14 @@ impl Parser {
                 ")" => parentheses = parentheses.checked_sub(1)?,
                 "," => types += usize::from(angles == 1 && parentheses == 0),
                 "->" => {}
+                "." => dots = true,
                 // `map` and `fn` are names in a type, but not identifiers.
                 name if name.starts_with(|first: char| first.is_ascii_alphabetic() || first == '_') => {}
                 _ => return None,
             }
             if angles == 0 {
-                return self.tokens.get(index + 1).map(|token| (token.as_str(), types));
+                let next = self.tokens.get(index + 1)?;
+                return (!dots || types == 1 || next != "(").then_some((next.as_str(), types));
             }
         }
         None

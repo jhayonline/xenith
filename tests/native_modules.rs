@@ -144,6 +144,29 @@ fn a_type_is_the_same_however_it_was_imported() {
 }
 
 #[test]
+fn types_of_a_module_go_by_its_name() {
+    prints(
+        "one 4 one 1 one 7 true\n",
+        ["grab * as one from \"one\";", "grab { LIMIT } from \"two\";"],
+        "struct Held {\n    items: list<one.Item> = []\n}\nfunction first(held: Held) -> one.Item { return held.items[0]; }\nfunction less(a: bool, b: bool) -> bool { return a && b; }\nfunction main() -> i32 {\n    let held = Held { items: [one.Item { a: 4 }] };\n    let maybe: Option<one.Item> = Some(one.make());\n    let kept = match maybe { Some(item) => item.show() None => \"none\" };\n    let read = json_decode<one.Item>(\"{{\\\"a\\\": 7}}\");\n    let a = 1;\n    echo(first(held).show() + \" \" + kept + \" \" + read.show() + \" {less(a < read.a, read.a > (LIMIT))}\");\n    return 0;\n}",
+        &[("one", ONE), ("two", TWO)],
+    );
+}
+
+#[test]
+fn built_in_names_can_be_used_for_other_things() {
+    prints(
+        "77 77 3 2\nann\n",
+        ["grab { count } from \"one\";", "grab { LIMIT } from \"two\";"],
+        "struct User {\n    name: string\n}\nfunction len(user: User) -> i32 { return 77; }\nfunction text(user: User) -> string { return user.name; }\nfunction main() -> i32 {\n    let user = User { name: \"ann\" };\n    echo(\"{len(user)} {user.len()} {user.name.len()} {count([1, 2])}\");\n    let text = text(user);\n    echo(text);\n    return 0;\n}",
+        &[
+            ("one", "export function count(items: list<i32>) -> i32 { let text = \"x\"; return len(items); }"),
+            ("two", TWO),
+        ],
+    );
+}
+
+#[test]
 fn a_method_belongs_to_the_type_before_the_dot() {
     prints(
         "one 1 two x2\none 1two x2\n",
