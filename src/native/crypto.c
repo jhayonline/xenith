@@ -95,7 +95,10 @@ static void xenith_scrypt_mix(const uint32_t *from, uint32_t *to, size_t r) {
 // RFC 7914. 0 if there is no memory for it. Runs on a helper thread, so it doesn't use the runtime.
 static int xenith_scrypt(const unsigned char *password, size_t password_length, const unsigned char *salt, size_t salt_length, int log_n, size_t r, size_t p, unsigned char *out, size_t length) {
     size_t n = (size_t)1 << log_n, size = 128 * r, words = 32 * r;
-    unsigned char *blocks = malloc(size * p); uint32_t *memory = malloc(size * n), *x = malloc(size * 2);
+    unsigned char *blocks = malloc(size * p); uint32_t *x = malloc(size * 2);
+    // Not from `malloc`, which may keep the 32 MB of each hash for later.
+    void *memory_or_none = mmap(NULL, size * n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    uint32_t *memory = memory_or_none == MAP_FAILED ? NULL : memory_or_none;
     int fits = blocks && memory && x;
     if (fits) {
         uint32_t *y = x + words; XenithHmac hmac; xenith_hmac_begin(&hmac, password, password_length);
@@ -115,7 +118,7 @@ static int xenith_scrypt(const unsigned char *password, size_t password_length, 
         }
         xenith_pbkdf2(&hmac, blocks, size * p, out, length);
     }
-    free(blocks); free(memory); free(x);
+    free(blocks); free(x); if (memory) munmap(memory, size * n);
     return fits;
 }
 
