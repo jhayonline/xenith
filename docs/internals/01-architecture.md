@@ -82,7 +82,12 @@ Work that succeeds shouldn't pay for errors:
 - Counting a reference is done in place (`adjust_reference`). After an error it is a call,
   to keep that code small.
 - A loop variable borrows its element from the list if nothing in the loop can replace
-  elements (`keeps_elements`), and so do the parameters of an inlined function.
+  elements (`keeps_elements`), and so do the parameters of an inlined function. The loop
+  borrows the list too, if it belongs to a variable that the loop doesn't assign.
+- `items = append(items, value)` stores the value in place if nothing else uses the list
+  and it has room (`lower_append`). Otherwise `xenith_list_push` does it.
+- `[]` is a constant in the object (`empty_list`), so the runtime must never write to a
+  list without looking at its header first.
 - An assignment that may leave a variable as it is, as `best = longer(user, best)`,
   counts references only on the paths that change it (`lower_replacement`).
 - The runtime reuses freed blocks of up to 512 bytes. Build it with `-DXENITH_NO_POOLS` to
