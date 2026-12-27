@@ -61,6 +61,27 @@ Work that succeeds shouldn't pay for errors:
 - `for` over `range(...)` counts without making the list, and `items =
   append(items, value)` grows the list in place if nothing else uses it.
 
+### Ownership
+
+Texts, lists, maps and closures are reference-counted. A `XenithRcHeader` comes right
+before each one, also before a text in the source, whose header is all zeros: such a text
+is never freed. So the runtime must not give a program a pointer to any other text; it
+makes one with `xenith_text`.
+
+- The value of an expression belongs to whoever uses it, except for a name and a part of
+  one, which borrow from the variable (`is_owned`). What is kept is retained first
+  (`emit_retain_borrowed`).
+- An expression that only reads its operands gets them from `lower_operand`. `lower`
+  releases them afterwards.
+- A function releases its parameters, so the caller gives it references of its own.
+- What isn't in a variable yet is held in `IN_FLIGHT`, so that an error releases it too.
+- `references` says which lanes of a type hold references. Lists, maps and closures know
+  it from an `XenithDescriptor`, a constant in the object.
+
+`tests/native_text_ownership.rs` checks that programs free everything. To find a use after
+that, build with a `cc` in `PATH` that adds `-fsanitize=address`, and a new
+`XENITH_CACHE_DIR`.
+
 `mut` parameters exist only up to code generation, where `mutation.rs` turns them into
 return values. Before that, `shadow.rs` gives variables that hide others their own names.
 
@@ -88,8 +109,13 @@ the function panics, `xenith_error_message` and its siblings describe the error 
 `xenith_error_clear`.
 
 `xenith_host` gets the position of the function in `externals`. Generic external functions
-are listed once for each type they are used with. The host owns the lists and maps it is
-given. `tests/native_library.rs` shows all of this in Rust.
+are listed once for each type they are used with. The host owns the texts, lists and maps
+it is given, as arguments of external functions, as results and in `mut` parameters that a
+function changed. It frees them with `xenith_release`. A text that the host passes or
+returns can be anywhere in memory: the library copies it, and the host keeps its own.
+That goes only for the texts in the value itself: one in a list that the host makes has to
+come from the library.
+`tests/native_library.rs` shows all of this in Rust.
 
 ## Project and module loading
 
