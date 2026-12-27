@@ -68,7 +68,7 @@ impl Functions {
     }
 
     fn call(&self, expression: &Expr) -> Option<Call> {
-        let Expr::Call { name, arguments, span } = unlocated(expression) else {
+        let Expr::Call { name, arguments, span, .. } = unlocated(expression) else {
             return None;
         };
         let (name, receiver, mutating) = self.called(name)?;
@@ -470,6 +470,7 @@ impl Writer<'_> {
         let changed = call.changed();
         let result = Expr::Call {
             name: call.name,
+            type_arguments: Vec::new(),
             arguments: call.arguments,
             span: call.span,
         };

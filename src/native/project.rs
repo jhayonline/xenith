@@ -821,10 +821,16 @@ fn namespace_expr(
             }
         }
         Expr::Call {
-            name, arguments, ..
+            name,
+            type_arguments,
+            arguments,
+            ..
         } => {
             if exported_functions.contains(name) {
                 *name = qualified_name(namespace, name);
+            }
+            for ty in type_arguments {
+                namespace_type(ty, namespace, exported_types);
             }
             for argument in arguments {
                 namespace_expr(argument, namespace, exported_functions, exported_types);

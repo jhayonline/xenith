@@ -754,8 +754,7 @@ fn emit(
         b.append_block_params_for_function_params(block);
         b.switch_to_block(block);
         b.seal_block(block);
-        let function = ERROR_FUNCTIONS.with(|functions| functions.borrow()[&f.name]);
-        ERROR_FUNCTION.with(|current| current.set(Some(function)));
+        ERROR_FUNCTION.with(|current| current.set(error_function_of(&f.name)));
         CURRENT_SOURCE.with(|current| current.replace((f.file.clone(), f.source.clone())));
         locate_errors(f.span);
         let incoming = b.block_params(block).to_vec();
@@ -1067,6 +1066,17 @@ fn error_function(
             data.write_data_addr(index as u32 * 16, text, 0);
         }
     })
+}
+
+/// Whether check.rs wrote this function for `json_decode`. An error in one happens where the
+/// program called `json_decode`, not in source that nobody can see.
+fn is_decoder(name: &str) -> bool {
+    name.starts_with("__json_decode_") || name.starts_with("__json_read_")
+}
+
+/// What errors in a function report as their place, unless its caller has said that.
+fn error_function_of(name: &str) -> Option<DataId> {
+    (!is_decoder(name)).then(|| ERROR_FUNCTIONS.with(|functions| functions.borrow()[name]))
 }
 
 /// Tells the runtime where the next error happens, if there is one.
@@ -1536,10 +1546,10 @@ fn lower_inlined(
     let outer_targets = TRY_TARGETS.with(|targets| targets.take());
     let outer_held = IN_FLIGHT.with(|values| values.take());
     let outer_borrowed = BORROWED.with(|names| names.replace(borrowed));
-    let outer_function = ERROR_FUNCTION.with(|current| {
-        let function = ERROR_FUNCTIONS.with(|functions| functions.borrow()[name]);
-        current.replace(Some(function))
-    });
+    if is_decoder(name) {
+        emit_error_site(b, m);
+    }
+    let outer_function = ERROR_FUNCTION.with(|current| current.replace(error_function_of(name)));
     let outer_source = CURRENT_SOURCE.with(|current| current.replace(function.source.clone()));
     let outer_offset = ERROR_OFFSET.with(|offset| offset.get());
     let outer_raises = UNCHECKED_RAISES.with(|raises| raises.replace(0));
@@ -2925,6 +2935,7 @@ fn lower_for_in(
         Type::Map(_, _) => (
             Type::String,
             Expr::Call {
+                type_arguments: Vec::new(),
                 name: "__xenith_map_key".into(),
                 arguments: vec![
                     Expr::Name(iter_name.clone()),
@@ -2952,6 +2963,7 @@ fn lower_for_in(
         Expr::Compare(Box::new(Expr::Name(index_name.clone())), "<".into(), Box::new(end))
     };
     let length = Expr::Call {
+                type_arguments: Vec::new(),
         name: "len".into(),
         arguments: vec![Expr::Name(iter_name.clone())],
         span: Span::new(0, 0),
@@ -4129,6 +4141,7 @@ fn lower_inner(
             name,
             arguments,
             span,
+            ..
         } => {
             locate_errors(*span);
             if name == "range" && !ids.contains_key(name) {
@@ -7347,6 +7360,9 @@ fn lower_inner(
             } else {
                 None
             };
+            if is_decoder(callee_name) {
+                emit_error_site(b, m);
+            }
             let callee = m.declare_func_in_func(ids[callee_name].0, b.func);
             let call = b.ins().call(callee, &a);
             if !NEVER_FAIL.with(|functions| functions.borrow().contains(callee_name)) {

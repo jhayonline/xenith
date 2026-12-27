@@ -320,18 +320,38 @@ fn check_with_stats(
         error_files.resize(errors.len(), Some(function.file.clone()));
     }
     // Generate the helpers checked code asked for, as Xenith source: a JSON
-    // encoder for each type json_encode is given, and a concatenation for
-    // each element type `+` joins lists of. They are checked like any other
+    // encoder for each type json_encode is given, a decoder for each that
+    // json_decode makes, and a concatenation for each element type `+` joins lists of. They are checked like any other
     // function, then the calls and operators are pointed at them.
     let encode_calls = JSON_ENCODE_CALLS.with(|calls| std::mem::take(&mut *calls.borrow_mut()));
+    let decode_calls = JSON_DECODE_CALLS.with(|calls| std::mem::take(&mut *calls.borrow_mut()));
     let concats = LIST_CONCATS.with(|concats| std::mem::take(&mut *concats.borrow_mut()));
     let flat_maps = FLAT_MAPS.with(|calls| std::mem::take(&mut *calls.borrow_mut()));
-    if errors.is_empty() && (!encode_calls.is_empty() || !concats.is_empty() || !flat_maps.is_empty()) {
+    let generates = [&encode_calls, &decode_calls, &concats].iter().any(|calls| !calls.is_empty());
+    if errors.is_empty() && (generates || !flat_maps.is_empty()) {
         let mut types = Vec::new();
         for ty in encode_calls.values() {
-            encoder_types(ty, &layouts, &mut types);
+            encoder_types(ty, &layouts, true, &mut types);
         }
         let mut source: String = types.iter().map(|ty| encoder_source(ty, &layouts)).collect();
+        if !decode_calls.is_empty() {
+            let mut types = Vec::new();
+            let mut roots: Vec<&Type> = Vec::new();
+            for ty in decode_calls.values() {
+                encoder_types(ty, &layouts, false, &mut types);
+                if !roots.contains(&ty) {
+                    roots.push(ty);
+                    source.push_str(&decoder_root_source(ty));
+                }
+            }
+            for ty in &types {
+                source.push_str(&decoder_source(ty, &layouts, &defaults));
+            }
+            // Only the decoders may use these: they trust the index they are given.
+            signatures.extend(json_host_functions().into_iter().map(|(name, parameters, result)| {
+                (name.to_owned(), FunctionSignature { parameters, result })
+            }));
+        }
         let mut elements: Vec<&Type> = Vec::new();
         for element in concats.values() {
             if *element != Type::Bytes && !elements.contains(&element) {
@@ -347,7 +367,12 @@ fn check_with_stats(
             }
         }
         match parse(std::path::Path::new("std::generated"), &source) {
-            Ok(generated) => {
+            Ok(mut generated) => {
+                for function in &mut generated.functions {
+                    visit_statement_roots_mut(&mut function.body, &mut |root| {
+                        let _ = fill_struct_defaults(root, &defaults, &mut Vec::new());
+                    });
+                }
                 for function in &generated.functions {
                     signatures.insert(
                         function.name.clone(),
@@ -368,6 +393,12 @@ fn check_with_stats(
                         if let (Some(ty), Expr::Call { name, .. }) = (encode_calls.get(&address), &mut *expression) {
                             *name = encoder_name(ty);
                         }
+                        if let (Some(ty), Expr::Call { name, type_arguments, .. }) =
+                            (decode_calls.get(&address), &mut *expression)
+                        {
+                            *name = decoder_name(ty);
+                            type_arguments.clear();
+                        }
                         if let (Some((element, result)), Expr::Call { name, .. }) =
                             (flat_maps.get(&address), &mut *expression)
                         {
@@ -380,6 +411,7 @@ fn check_with_stats(
                             let right = std::mem::replace(&mut **right, Expr::Null);
                             *expression = Expr::Call {
                                 name: concat_name(element),
+                                type_arguments: Vec::new(),
                                 arguments: vec![left, right],
                                 span: *span,
                             };
@@ -803,9 +835,15 @@ fn infer_generic_expr(
             Type::Bytes => Some(Type::I32),
             _ => None,
         },
-        Expr::Call { name, .. } => signatures
+        Expr::Call { name, type_arguments, .. } => signatures
             .get(name)
+            .or_else(|| {
+                // A method: `request__param` is `param(request, ...)`.
+                let (receiver, method) = name.split_once("__")?;
+                env.get(receiver).and_then(|_| signatures.get(method))
+            })
             .map(|s| s.result.clone())
+            .or_else(|| type_arguments.first().filter(|_| name == "json_decode").cloned())
             .or_else(|| conversion(name))
             .or_else(|| host_result(name)),
         Expr::StructLiteral { name, .. }
@@ -828,6 +866,7 @@ fn infer_generic_expr(
 
 fn specialize_call(
     name: &str,
+    type_arguments: &[Type],
     arguments: &[Expr],
     env: &HashMap<String, Type>,
     generic: &HashMap<String, Function>,
@@ -839,8 +878,23 @@ fn specialize_call(
     let Some(template) = generic.get(name) else {
         return name.into();
     };
+    if !type_arguments.is_empty() && type_arguments.len() != template.type_params.len() {
+        errors.push(Diagnostic {
+            message: format!(
+                "`{name}` has {} type parameter{}, but is given {}",
+                template.type_params.len(),
+                if template.type_params.len() == 1 { "" } else { "s" },
+                type_arguments.len()
+            ),
+            span: None,
+        });
+        return name.into();
+    }
+    // With its types written out, nothing has to be found from the arguments.
+    let written = !type_arguments.is_empty();
     let actuals: Option<Vec<_>> = arguments
         .iter()
+        .filter(|_| !written)
         .map(|a| infer_generic_expr(a, env, signatures))
         .collect();
     let Some(actuals) = actuals else {
@@ -850,10 +904,11 @@ fn specialize_call(
         });
         return name.into();
     };
-    if actuals.len() != template.params.len() {
+    if !written && actuals.len() != template.params.len() {
         return name.into();
     }
-    let mut substitutions = HashMap::new();
+    let mut substitutions: HashMap<String, Type> =
+        template.type_params.iter().cloned().zip(type_arguments.iter().cloned()).collect();
     for (param, actual) in template.params.iter().zip(&actuals) {
         if !unify_generic(&param.ty, actual, &mut substitutions) {
             errors.push(Diagnostic {
@@ -871,7 +926,7 @@ fn specialize_call(
         .unwrap_or_default();
     if concrete.len() != template.type_params.len() {
         errors.push(Diagnostic {
-            message: format!("cannot infer all type arguments for `{name}`"),
+            message: format!("cannot infer all type arguments for `{name}`; write them, as in `{name}<string>(...)`"),
             span: None,
         });
         return name.into();
@@ -1012,7 +1067,19 @@ fn substitute_expr(expr: &mut Expr, substitutions: &HashMap<String, Type>) {
             substitute_expr(body, substitutions);
         }
         Expr::Block(statements) => substitute_statements(statements, substitutions),
-        Expr::Call { arguments, .. } | Expr::Tuple(arguments) | Expr::List(arguments, _) => {
+        Expr::Call {
+            type_arguments,
+            arguments,
+            ..
+        } => {
+            for ty in type_arguments {
+                *ty = substitute_type(ty, substitutions);
+            }
+            for e in arguments {
+                substitute_expr(e, substitutions);
+            }
+        }
+        Expr::Tuple(arguments) | Expr::List(arguments, _) => {
             for e in arguments {
                 substitute_expr(e, substitutions);
             }
@@ -1383,9 +1450,11 @@ fn specialize_expr(
         ),
         Expr::Call {
             name,
+            type_arguments,
             arguments,
             span,
         } => {
+            let mut type_arguments = type_arguments.clone();
             let expected_parameters = signatures
                 .get(name)
                 .map(|signature| signature.parameters.clone());
@@ -1418,7 +1487,15 @@ fn specialize_expr(
                 .collect();
             let name = if generic.contains_key(name) {
                 specialize_call(
-                    name, &arguments, env, generic, signatures, cache, generated, errors,
+                    name,
+                    &std::mem::take(&mut type_arguments),
+                    &arguments,
+                    env,
+                    generic,
+                    signatures,
+                    cache,
+                    generated,
+                    errors,
                 )
             } else if let Some((receiver, method)) = name.split_once("__") {
                 if generic.contains_key(method) {
@@ -1427,6 +1504,7 @@ fn specialize_expr(
                     method_arguments.extend(arguments.iter().cloned());
                     let specialized = specialize_call(
                         method,
+                        &std::mem::take(&mut type_arguments),
                         &method_arguments,
                         env,
                         generic,
@@ -1444,6 +1522,7 @@ fn specialize_expr(
             };
             Expr::Call {
                 name,
+                type_arguments,
                 arguments,
                 span: *span,
             }
@@ -1994,11 +2073,44 @@ fn host_functions() -> Vec<(&'static str, Vec<Type>, Type)> {
     ]
 }
 
-/// The result of a function in `host_functions`.
+/// What the decoders that `decoder_source` writes are made of. A text comes with its index,
+/// from `host_json_index`, and a place in that; see `XenithJsonNode` in the runtime.
+fn json_host_functions() -> Vec<(&'static str, Vec<Type>, Type)> {
+    let place = || vec![Type::String, Type::Bytes, Type::I64];
+    let with = |mut parameters: Vec<Type>, more: Vec<Type>| {
+        parameters.extend(more);
+        parameters
+    };
+    vec![
+        ("host_json_index", vec![Type::String], Type::Bytes),
+        ("host_json_text", place(), Type::String),
+        ("host_json_i32", place(), Type::I32),
+        ("host_json_i64", place(), Type::I64),
+        ("host_json_float", place(), Type::Float),
+        ("host_json_bool", place(), Type::Bool),
+        ("host_json_null", place(), Type::Null),
+        ("host_json_is_null", vec![Type::Bytes, Type::I64], Type::Bool),
+        ("host_json_next", vec![Type::Bytes, Type::I64], Type::I64),
+        ("host_json_list", with(place(), vec![Type::I64]), Type::I64),
+        ("host_json_object", place(), Type::I64),
+        ("host_json_field", with(place(), vec![Type::String, Type::Bool]), Type::I64),
+        ("host_json_variant", place(), Type::String),
+        ("host_json_payload", vec![Type::Bytes, Type::I64], Type::I64),
+        ("host_json_unknown", with(place(), vec![Type::String]), Type::Null),
+    ]
+}
+
+/// The result of a function in `host_functions` or `json_host_functions`.
 pub(super) fn host_result(name: &str) -> Option<Type> {
     static RESULTS: std::sync::OnceLock<HashMap<&'static str, Type>> = std::sync::OnceLock::new();
     RESULTS
-        .get_or_init(|| host_functions().into_iter().map(|(name, _, result)| (name, result)).collect())
+        .get_or_init(|| {
+            host_functions()
+                .into_iter()
+                .chain(json_host_functions())
+                .map(|(name, _, result)| (name, result))
+                .collect()
+        })
         .get(name)
         .cloned()
 }
@@ -3528,8 +3640,18 @@ fn expr(
                 None
             }),
         Expr::Call {
-            name, arguments, ..
+            name,
+            type_arguments,
+            arguments,
+            ..
         } => {
+            // Those of generic functions are gone by now.
+            if !type_arguments.is_empty() && (name != "json_decode" || signatures.contains_key(name)) {
+                errors.push(Diagnostic {
+                    message: format!("`{name}` takes no type arguments"),
+                    span: None,
+                });
+            }
             if let Some((Type::Function(parameters, result), _)) = names.get(name) {
                 if arguments.len() != parameters.len() {
                     errors.push(Diagnostic {
@@ -3645,6 +3767,38 @@ fn expr(
                     };
                 }
                 return Some(Type::String);
+            }
+            if name == "json_decode" && !signatures.contains_key(name) {
+                let [ty] = type_arguments.as_slice() else {
+                    errors.push(Diagnostic {
+                        message: "json_decode needs the type to make, as in `json_decode<User>(text)`".into(),
+                        span: arguments.first().and_then(expression_span),
+                    });
+                    return None;
+                };
+                let given = match arguments.as_slice() {
+                    [text] => expr(text, names, signatures, layouts, errors),
+                    _ => None,
+                };
+                if given != Some(Type::String) {
+                    errors.push(Diagnostic {
+                        message: "json_decode takes one string".into(),
+                        span: arguments.first().and_then(expression_span),
+                    });
+                }
+                match json_encodable(ty, layouts, &mut Vec::new()) {
+                    Ok(()) => JSON_DECODE_CALLS.with(|calls| {
+                        calls.borrow_mut().insert(expression as *const Expr as usize, ty.clone());
+                    }),
+                    Err(reason) => errors.push(Diagnostic {
+                        message: format!(
+                            "cannot decode `{}` from JSON: {reason}",
+                            super::analyzer::display_type(ty)
+                        ),
+                        span: arguments.first().and_then(expression_span),
+                    }),
+                }
+                return Some(ty.clone());
             }
             // A program function called range takes precedence, as it does
             // in codegen.
@@ -5035,6 +5189,9 @@ thread_local! {
     /// each type and points the calls at them.
     static JSON_ENCODE_CALLS: std::cell::RefCell<HashMap<usize, Type>> =
         std::cell::RefCell::new(HashMap::new());
+    /// The same for `json_decode<T>(text)`, with the type that each one makes.
+    static JSON_DECODE_CALLS: std::cell::RefCell<HashMap<usize, Type>> =
+        std::cell::RefCell::new(HashMap::new());
 }
 
 /// Whether a value of `ty` has a JSON form, and if not, why.
@@ -5218,16 +5375,150 @@ fn encoder_source(ty: &Type, layouts: &HashMap<String, StructLayout>) -> String 
     format!("function {name}(__value: {parameter}) -> string {{\n{body}\n}}\n")
 }
 
-/// Every type an encoder for `ty` needs, `ty` included.
-fn encoder_types(ty: &Type, layouts: &HashMap<String, StructLayout>, out: &mut Vec<Type>) {
+fn decoder_name(ty: &Type) -> String {
+    format!("__json_decode_{}", type_key(ty))
+}
+
+/// The function that reads a `ty` at a place in a text.
+fn reader_name(ty: &Type) -> String {
+    format!("__json_read_{}", type_key(ty))
+}
+
+fn decoder_root_source(ty: &Type) -> String {
+    format!(
+        "function {}(__text: string) -> {} {{ return {}(__text, host_json_index(__text), 0i64); }}\n",
+        decoder_name(ty),
+        type_source(ty),
+        reader_name(ty)
+    )
+}
+
+/// Xenith source for the reader of `ty`, the other way around from `encoder_source`. What
+/// doesn't fit raises an error in the runtime, which says where in the text that is.
+fn decoder_source(
+    ty: &Type,
+    layouts: &HashMap<String, StructLayout>,
+    defaults: &HashMap<String, Vec<(String, Expr)>>,
+) -> String {
+    let shown = type_source(ty);
+    let read = |ty: &Type, place: &str| format!("{}(__text, __index, {place})", reader_name(ty));
+    let scalar = |name: &str| format!("    return host_json_{name}(__text, __index, __at);");
+    let body = match ty {
+        Type::I32 => scalar("i32"),
+        Type::I64 => scalar("i64"),
+        Type::Float => scalar("float"),
+        Type::Bool => scalar("bool"),
+        Type::String => scalar("text"),
+        Type::Null => scalar("null"),
+        Type::List(element) => format!(
+            "    let __end = host_json_list(__text, __index, __at, -1i64);\n    let mut __out: {shown} = [];\n    let mut __item = __at + 1i64;\n    while (__item < __end) {{\n        __out = append(__out, {});\n        __item = host_json_next(__index, __item);\n    }}\n    return __out;",
+            read(element, "__item")
+        ),
+        Type::Map(_, value) => format!(
+            "    let __end = host_json_object(__text, __index, __at);\n    let mut __out: {shown} = {{}};\n    let mut __key = __at + 1i64;\n    while (__key < __end) {{\n        __out[host_json_text(__text, __index, __key)] = {};\n        __key = host_json_next(__index, __key + 1i64);\n    }}\n    return __out;",
+            read(value, "__key + 1i64")
+        ),
+        Type::Tuple(items) => {
+            let mut lines = vec![
+                format!("    host_json_list(__text, __index, __at, {}i64);", items.len()),
+                "    let mut __item = __at + 1i64;".to_string(),
+            ];
+            for (index, item) in items.iter().enumerate() {
+                if index > 0 {
+                    lines.push("    __item = host_json_next(__index, __item);".into());
+                }
+                lines.push(format!("    let __item{index}: {} = {};", type_source(item), read(item, "__item")));
+            }
+            let names: Vec<_> = (0..items.len()).map(|index| format!("__item{index}")).collect();
+            lines.push(format!("    return ({});", names.join(", ")));
+            lines.join("\n")
+        }
+        Type::Named(name) => {
+            let layout = &layouts[name];
+            match (&layout.variants, optional_payload(ty, layouts)) {
+                (Some(_), Some(inner)) => format!(
+                    "    if (host_json_is_null(__index, __at)) return {name}::None;\n    return {name}::Some({});",
+                    read(inner, "__at")
+                ),
+                (Some(variants), None) => {
+                    let names: Vec<_> = variants.iter().map(|(variant, _)| variant.as_str()).collect();
+                    let mut lines = vec![
+                        "    let __name = host_json_variant(__text, __index, __at);".to_string(),
+                        "    let __inner = host_json_payload(__index, __at);".to_string(),
+                    ];
+                    for (index, (variant, payload)) in variants.iter().enumerate() {
+                        let (matches, value) = match payload.first() {
+                            None => ("< 0i64", format!("{name}::{variant}")),
+                            Some(inner) => (">= 0i64", format!("{name}::{variant}({})", read(inner, "__inner"))),
+                        };
+                        let found = format!("__name == \"{variant}\" && __inner {matches}");
+                        if index + 1 == variants.len() {
+                            lines.push(format!(
+                                "    if (!({found})) host_json_unknown(__text, __index, __at, \"{}\");",
+                                names.join(", ")
+                            ));
+                            lines.push(format!("    return {value};"));
+                        } else {
+                            lines.push(format!("    if ({found}) return {value};"));
+                        }
+                    }
+                    lines.join("\n")
+                }
+                (None, _) => {
+                    let mut lines = vec!["    host_json_object(__text, __index, __at);".to_string()];
+                    let mut given = Vec::new();
+                    let mut later = Vec::new();
+                    for (field, field_type) in &layout.fields {
+                        let has_default = defaults
+                            .get(name)
+                            .is_some_and(|defaults| defaults.iter().any(|(known, _)| known == field));
+                        let optional = has_default || optional_payload(field_type, layouts).is_some();
+                        lines.push(format!(
+                            "    let __at_{field} = host_json_field(__text, __index, __at, \"{field}\", {});",
+                            !optional
+                        ));
+                        let value = read(field_type, &format!("__at_{field}"));
+                        if has_default {
+                            later.push(format!("    if (__at_{field} >= 0i64) __out.{field} = {value};"));
+                            continue;
+                        }
+                        if optional {
+                            let ty = type_source(field_type);
+                            lines.push(format!("    let mut __field_{field}: {ty} = {ty}::None;"));
+                            lines.push(format!("    if (__at_{field} >= 0i64) __field_{field} = {value};"));
+                        } else {
+                            lines.push(format!("    let __field_{field}: {} = {value};", type_source(field_type)));
+                        }
+                        given.push(format!("{field}: __field_{field}"));
+                    }
+                    lines.push(format!("    let mut __out: {name} = {name} {{ {} }};", given.join(", ")));
+                    lines.extend(later);
+                    lines.push("    return __out;".into());
+                    lines.join("\n")
+                }
+            }
+        }
+        Type::Bytes | Type::Function(_, _) | Type::Generic(_) => {
+            unreachable!("json_encodable rejects {ty:?}")
+        }
+    };
+    format!(
+        "function {}(__text: string, __index: bytes, __at: i64) -> {shown} {{\n{body}\n}}\n",
+        reader_name(ty)
+    )
+}
+
+/// Every type an encoder for `ty` needs, `ty` included. An encoder writes an optional field
+/// through its payload, if `unwraps`; a decoder reads the optional value itself.
+fn encoder_types(ty: &Type, layouts: &HashMap<String, StructLayout>, unwraps: bool, out: &mut Vec<Type>) {
     if out.contains(ty) {
         return;
     }
     out.push(ty.clone());
     match ty {
-        Type::List(element) => encoder_types(element, layouts, out),
-        Type::Map(_, value) => encoder_types(value, layouts, out),
-        Type::Tuple(items) => items.iter().for_each(|item| encoder_types(item, layouts, out)),
+        Type::List(element) => encoder_types(element, layouts, unwraps, out),
+        Type::Map(_, value) => encoder_types(value, layouts, unwraps, out),
+        Type::Tuple(items) => items.iter().for_each(|item| encoder_types(item, layouts, unwraps, out)),
         Type::Named(name) => {
             let Some(layout) = layouts.get(name) else {
                 return;
@@ -5235,15 +5526,14 @@ fn encoder_types(ty: &Type, layouts: &HashMap<String, StructLayout>, out: &mut V
             match &layout.variants {
                 Some(variants) => {
                     for (_, payload) in variants {
-                        payload.iter().for_each(|inner| encoder_types(inner, layouts, out));
+                        payload.iter().for_each(|inner| encoder_types(inner, layouts, unwraps, out));
                     }
                 }
                 None => {
                     for (_, field) in &layout.fields {
-                        // An optional field is encoded through its payload.
-                        match optional_payload(field, layouts) {
-                            Some(inner) => encoder_types(inner, layouts, out),
-                            None => encoder_types(field, layouts, out),
+                        match optional_payload(field, layouts).filter(|_| unwraps) {
+                            Some(inner) => encoder_types(inner, layouts, unwraps, out),
+                            None => encoder_types(field, layouts, unwraps, out),
                         }
                     }
                 }

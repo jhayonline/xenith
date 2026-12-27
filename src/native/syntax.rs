@@ -195,6 +195,8 @@ pub enum Expr {
     },
     Call {
         name: String,
+        /// The types written in `name<User>(...)`, or none.
+        type_arguments: Vec<Type>,
         arguments: Vec<Expr>,
         span: Span,
     },
@@ -1348,27 +1350,54 @@ impl Parser {
         false
     }
 
-    fn has_generic_suffix(&self) -> bool {
-        if self.peek() != Some("<") {
-            return false;
+    /// The token after `<A, B>`, if that starts at `start`, and how many types it has. Only
+    /// what a type can have counts, so that `a < b) { if (c > (d` isn't one.
+    fn after_types(&self, start: usize) -> Option<(&str, usize)> {
+        if self.tokens.get(start).map(String::as_str) != Some("<") {
+            return None;
         }
-        let mut depth = 0usize;
-        for index in self.i..self.tokens.len() {
+        let mut angles = 1usize;
+        let mut parentheses = 0usize;
+        let mut types = 1;
+        for index in start + 1..self.tokens.len() {
             match self.tokens[index].as_str() {
-                "<" => depth += 1,
-                ">" => {
-                    depth = depth.saturating_sub(1);
-                    if depth == 0 {
-                        return matches!(
-                            self.tokens.get(index + 1).map(String::as_str),
-                            Some("(") | Some("{") | Some("::") | Some(".")
-                        );
-                    }
-                }
-                _ => {}
+                "<" => angles += 1,
+                ">" => angles -= 1,
+                "(" => parentheses += 1,
+                ")" => parentheses = parentheses.checked_sub(1)?,
+                "," => types += usize::from(angles == 1 && parentheses == 0),
+                "->" => {}
+                // `map` and `fn` are names in a type, but not identifiers.
+                name if name.starts_with(|first: char| first.is_ascii_alphabetic() || first == '_') => {}
+                _ => return None,
+            }
+            if angles == 0 {
+                return self.tokens.get(index + 1).map(|token| (token.as_str(), types));
             }
         }
-        false
+        None
+    }
+
+    /// Whether `<User>(` starts at this token: one type, then the arguments of a call.
+    /// Two or more could also be comparisons, as in `f(a.x < b, c > (d))`.
+    fn calls_with_type(&self, start: usize) -> bool {
+        self.after_types(start) == Some(("(", 1))
+    }
+
+    /// The types in `<A, B>`.
+    fn type_arguments(&mut self) -> Result<Vec<Type>, Vec<Diagnostic>> {
+        self.need("<")?;
+        let mut types = vec![self.ty()?];
+        while self.peek() == Some(",") {
+            self.take();
+            types.push(self.ty()?);
+        }
+        self.need(">")?;
+        Ok(types)
+    }
+
+    fn has_generic_suffix(&self) -> bool {
+        matches!(self.after_types(self.i), Some(("(" | "{" | "::" | ".", _)))
     }
     /// `condition ? then : otherwise`. Both values are full expressions, so
     /// `a ? b : c ? d : e` reads as `a ? b : (c ? d : e)`.
@@ -1457,6 +1486,11 @@ impl Parser {
             if self.peek() == Some(".") {
                 self.take();
                 let name = self.identifier("field name")?;
+                let type_arguments = if self.calls_with_type(self.i) {
+                    self.type_arguments()?
+                } else {
+                    Vec::new()
+                };
                 if self.peek() == Some("(") {
                     self.take();
                     let mut arguments = vec![left];
@@ -1471,6 +1505,7 @@ impl Parser {
                     self.need(")")?;
                     left = Expr::Call {
                         name,
+                        type_arguments,
                         arguments,
                         span: Span::new(0, 0),
                     };
@@ -1850,13 +1885,10 @@ impl Parser {
         }
         let mut s = s;
         if self.has_generic_suffix() {
-            self.take();
-            let mut arguments = vec![self.ty()?];
-            while self.peek() == Some(",") {
-                self.take();
-                arguments.push(self.ty()?);
+            let arguments = self.type_arguments()?;
+            if self.peek() == Some("(") {
+                return self.call(s, arguments);
             }
-            self.need(">")?;
             s = format!(
                 "{}__{}",
                 s,
@@ -2007,11 +2039,17 @@ impl Parser {
             self.need("}")?;
             Ok(Expr::StructLiteral { name: s, fields })
         } else if self.tokens.get(self.i).map(String::as_str) == Some(".")
-            && self.tokens.get(self.i + 2).map(String::as_str) == Some("(")
+            && (self.tokens.get(self.i + 2).map(String::as_str) == Some("(")
+                || self.calls_with_type(self.i + 2))
         {
             self.take();
             let member = self.identifier("module member")?;
-            self.call(format!("{s}__{member}"))
+            let type_arguments = if self.peek() == Some("<") {
+                self.type_arguments()?
+            } else {
+                Vec::new()
+            };
+            self.call(format!("{s}__{member}"), type_arguments)
         } else if s == "bytes"
             && self.tokens.get(self.i).map(String::as_str) == Some("(")
             && self.tokens.get(self.i + 1).is_some_and(|value| value.starts_with('"'))
@@ -2036,12 +2074,12 @@ impl Parser {
             self.need(")")?;
             Ok(Expr::Bytes(data, self.previous_location()))
         } else if self.tokens.get(self.i).map(String::as_str) == Some("(") {
-            self.call(s)
+            self.call(s, Vec::new())
         } else {
             Ok(Expr::Name(s))
         }
     }
-    fn call(&mut self, name: String) -> Result<Expr, Vec<Diagnostic>> {
+    fn call(&mut self, name: String, type_arguments: Vec<Type>) -> Result<Expr, Vec<Diagnostic>> {
         let span = self.location();
         self.need("(")?;
         let mut arguments = vec![];
@@ -2059,6 +2097,7 @@ impl Parser {
         self.need(")")?;
         Ok(Expr::Call {
             name,
+            type_arguments,
             arguments,
             span,
         })
@@ -2195,7 +2234,19 @@ fn genericize_expr(expression: &mut Expr, names: &std::collections::HashSet<Stri
             genericize_expr(body, names);
         }
         Expr::Block(statements) => genericize_statements(statements, names),
-        Expr::Call { arguments, .. } | Expr::Tuple(arguments) | Expr::List(arguments, _) => {
+        Expr::Call {
+            type_arguments,
+            arguments,
+            ..
+        } => {
+            for ty in type_arguments {
+                genericize_type(ty, names);
+            }
+            for argument in arguments {
+                genericize_expr(argument, names);
+            }
+        }
+        Expr::Tuple(arguments) | Expr::List(arguments, _) => {
             for argument in arguments {
                 genericize_expr(argument, names);
             }
