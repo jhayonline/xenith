@@ -3834,6 +3834,25 @@ mod tests {
     }
 
     #[test]
+    fn await_gives_the_type_of_the_result() {
+        let main = "struct User {\n    name: string\n}\nasync function load(id: i32) -> User { return User { name: \"a\" }; }\nasync function main() -> i32 {\n    let user = await load(1);\n    let task = load(2);\n    let later = await task;\n    echo(user.name);\n    echo(later.name);\n    echo((await task).name);\n    echo(task.name);\n    return 0;\n}\n";
+        let (_root, path, index) = web_program(main);
+        let offers_name = |receiver: &str, before: &str| {
+            let offset = main.find(before).unwrap() + before.len();
+            let items = index.completion_symbols(&path, Some(receiver), offset);
+            items.iter().any(|(name, _, _)| name == "name")
+        };
+        assert!(offers_name("user", "echo(user."));
+        assert!(offers_name("later", "echo(later."));
+        assert!(offers_name(")", "echo((await task)."));
+        assert!(!offers_name("task", "echo(task."));
+
+        let load = index.modules[&canonical_or_original(&path)].program.as_ref().unwrap();
+        let load = load.functions.iter().find(|function| function.name == "load").unwrap();
+        assert_eq!(function_detail(load), "async function load(id: i32) -> User");
+    }
+
+    #[test]
     fn a_name_that_is_not_imported_can_be() {
         let main = "# A program.\ngrab { Request } from \"web\";\n\nfunction main() -> i32 { return 0; }\n";
         let (_root, path, index) = web_program(main);
