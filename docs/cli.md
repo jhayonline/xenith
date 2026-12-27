@@ -7,7 +7,7 @@
 | `xenith build` | Build the project's executable |
 | `xenith run [args...]` | Build, then run with the arguments |
 | `xenith doctor` | Check that this machine can build Xenith programs |
-| `xenith --version` | Print the compiler version and newest edition, e.g. `xenith 0.1.0 (edition 2028)` |
+| `xenith --version` | Print the compiler version and newest edition, e.g. `xenith 0.8.1 (edition 2028)` |
 
 `check`, `build` and `run` work in the project that contains the current
 folder: the nearest folder above it with a `xenith.toml`.

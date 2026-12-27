@@ -241,6 +241,26 @@ function main() -> i32 {
 }
 ```
 
+`append(list, value)` gives a list with one more element. Assign it to the same variable
+to build a list step by step. That is fast: the list grows in place if no other variable
+has it, and is copied if one does, so appending never changes another variable's list.
+
+```xenith
+function main() -> i32 {
+    let mut squares: list<i32> = [];
+    for (n in range(1, 6)) squares = append(squares, n * n);
+
+    let before = squares;
+    squares = append(squares, 36);
+
+    echo("{len(before)} {len(squares)}");
+    return 0;
+}
+```
+
+This prints `5 6`. Assigning an element is different: after `let mut same = squares;`,
+both variables have the same list, so `same[0] = 100;` also changes `squares[0]`.
+
 A map keeps values under `string` keys. `counts[word] = 1` replaces the value of
 a key, or adds the key if the map doesn't have it, and `remove(counts, word)`
 takes one out. Reading a key that isn't there is a runtime error, so look with
@@ -349,5 +369,6 @@ export function hit(mut lives: i32) -> null {
 
 ## Current limits
 
-The native compiler is the only supported execution path. See
+The native compiler is the only supported execution path. How fast programs are, next to
+other languages, is in the [README](../../README.md#performance). See
 [editor setup](18-editor-setup.md) for compiler-backed diagnostics.

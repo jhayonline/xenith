@@ -1,10 +1,13 @@
 # Getting started
 
-Install Xenith from the repository:
+Install Xenith with Homebrew, and check that the machine can build programs:
 
 ```sh
-cargo install --path .
+brew install jhayonline/xenith/xenith
+xenith doctor
 ```
+
+To build it from source instead, run `cargo install --path .` in the repository.
 
 Create a project and compile it:
 
