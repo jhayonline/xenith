@@ -103,6 +103,7 @@ fn emit_object_on_this_thread(program: &TypedProgram, output: &Path) -> Result<(
     ERROR_SITES.with(|sites| sites.borrow_mut().clear());
     NEVER_FAIL.with(|functions| functions.borrow_mut().clear());
     DESCRIPTORS.with(|descriptors| descriptors.borrow_mut().clear());
+    EMPTY_LISTS.with(|lists| lists.borrow_mut().clear());
     CLOSURES.with(|closures| closures.take());
     let all_functions = &program.0.functions;
     let mut ids = HashMap::new();
@@ -1661,6 +1662,12 @@ fn references(ty: &Type, layouts: &HashMap<String, StructLayout>) -> Vec<Referen
 thread_local! {
     /// The `XenithDescriptor`s in the object, by their steps.
     static DESCRIPTORS: std::cell::RefCell<HashMap<Vec<i64>, DataId>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+thread_local! {
+    /// The empty lists in the object, by the width of their elements.
+    static EMPTY_LISTS: std::cell::RefCell<HashMap<u32, DataId>> =
         std::cell::RefCell::new(HashMap::new());
 }
 
@@ -7811,20 +7818,8 @@ fn lower_binding(
             )
         }
         (Some(Type::List(element)), Expr::List(elements, _)) if elements.is_empty() => {
-            let zero = b.ins().iconst(types::I64, 0);
-            let width = b
-                .ins()
-                .iconst(types::I64, return_layout(element, layouts).0 as i64);
-            let raw = runtime_call(
-                b,
-                m,
-                "xenith_list_new",
-                vec![AbiParam::new(types::I64), AbiParam::new(types::I64)],
-                vec![AbiParam::new(types::I64)],
-                &[zero, width],
-            );
-            describe_elements(b, m, raw[0], element, layouts);
-            (raw, Type::List(element.clone()))
+            let raw = empty_list(b, m, return_layout(element, layouts).0);
+            (vec![raw], Type::List(element.clone()))
         }
         (Some(Type::Map(key, value_type)), Expr::Map(pairs, _)) if pairs.is_empty() => {
             let zero = b.ins().iconst(types::I64, 0);
@@ -7854,6 +7849,27 @@ const TEXT_HEADER: i64 = 32;
 
 // `XENITH_RC_MAGIC` in runtime.rs.
 const RC_MAGIC: i64 = 0x5845_4e52;
+
+/// An empty list, which is a constant: a header of zeros, so that it is never freed, and
+/// a `XenithList`. The runtime makes a new list when something is appended.
+fn empty_list(b: &mut FunctionBuilder, m: &mut ObjectModule, width: u32) -> Value {
+    let known = EMPTY_LISTS.with(|lists| lists.borrow().get(&width).copied());
+    let data = known.unwrap_or_else(|| {
+        let id = constant_data(m, "empty_list", |_, data| {
+            let mut bytes = vec![0; (TEXT_HEADER + LIST_DATA) as usize];
+            let place = TEXT_HEADER as usize + 8;
+            bytes[place..place + 8].copy_from_slice(&i64::from(width).to_ne_bytes());
+            data.define(bytes.into());
+            data.set_align(8);
+        })
+        .expect("empty list definition");
+        EMPTY_LISTS.with(|lists| lists.borrow_mut().insert(width, id));
+        id
+    });
+    let data = m.declare_data_in_func(data, b.func);
+    let data = b.ins().symbol_value(m.target_config().pointer_type(), data);
+    b.ins().iadd_imm(data, TEXT_HEADER)
+}
 
 fn list_length(b: &mut FunctionBuilder, list: Value) -> Value {
     b.ins().load(types::I64, checks::length_flags(), list, 0)

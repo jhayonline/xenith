@@ -969,6 +969,13 @@ void xenith_host_call(int64_t function, void **arguments, void *result) {
 void *xenith_list_push(void *raw, int64_t width, const void *value, const XenithDescriptor *descriptor) {
     XenithList *list = raw;
     XenithRcHeader *header = xenith_rc_find(list);
+    if (!header && !list->length) {
+        // An empty list in the source. More elements are likely to follow this one.
+        list = xenith_list_new(8, width);
+        if (xenith_error_pending()) return raw;
+        list->length = 0;
+        header = (XenithRcHeader *)list - 1; header->capacity = 8;
+    }
     if (!header || header->references != 1 || list->width != width) {
         void *copy = xenith_list_append(raw, width, value, descriptor);
         if (xenith_error_pending()) return raw;
