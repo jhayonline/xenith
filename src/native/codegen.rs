@@ -1104,6 +1104,35 @@ fn lower_append(
     let (value, _) = lower_operand(b, &arguments[1], v, ids, m, l);
     locate_errors(*span);
     let (width, lanes) = return_layout(&element, l);
+    // A list that nothing else uses, and that has room, takes the element in place.
+    let done = replaces.then(|| {
+        let [fast, slow, done] = std::array::from_fn(|_| b.create_block());
+        b.append_block_param(done, types::I64);
+        b.set_cold_block(slow);
+        let length = list_length(b, list[0]);
+        let header = |field: i64| (field - TEXT_HEADER) as i32;
+        let count = b.ins().load(types::I64, own_flags(), list[0], header(8));
+        let capacity = b.ins().load(types::I64, own_flags(), list[0], header(24));
+        let is_only = b.ins().icmp_imm(IntCC::Equal, count, 1);
+        let has_room = b.ins().icmp(IntCC::SignedLessThan, length, capacity);
+        let in_place = b.ins().band(is_only, has_room);
+        b.ins().brif(in_place, fast, &[], slow, &[]);
+        b.switch_to_block(fast);
+        b.seal_block(fast);
+        let offset = b.ins().imul_imm(length, i64::from(width));
+        let place = b.ins().iadd(list[0], offset);
+        for (item, (_, offset)) in value.iter().copied().zip(&lanes) {
+            b.ins().store(MemFlags::new(), item, place, LIST_DATA as i32 + *offset);
+        }
+        emit_retain_borrowed(b, &arguments[1], &value, &element, m, l);
+        // The list has this length under the pointer value that `done` gives it.
+        let longer = b.ins().iadd_imm(length, 1);
+        b.ins().store(checks::length_flags(), longer, list[0], 0);
+        b.ins().jump(done, &[list[0]]);
+        b.switch_to_block(slow);
+        b.seal_block(slow);
+        done
+    });
     let slot = b.create_sized_stack_slot(StackSlotData::new(
         StackSlotKind::ExplicitSlot,
         width,
@@ -1117,7 +1146,8 @@ fn lower_append(
     }
     let width_value = b.ins().iconst(types::I64, width as i64);
     let descriptor = type_descriptor(b, m, &element, l);
-    let result = runtime_call(
+    let raises = unchecked_raises();
+    let mut result = runtime_call(
         b,
         m,
         if replaces {
@@ -1129,7 +1159,18 @@ fn lower_append(
         vec![AbiParam::new(types::I64)],
         &[list[0], width_value, pointer, descriptor],
     );
-    release_operands(b, operands, m, l);
+    if let Some(done) = done {
+        // Only this path can fail. The variable then still has its list.
+        emit_error_check(b, v, None, m, l);
+        UNCHECKED_RAISES.with(|unchecked| unchecked.set(raises));
+        release_operands(b, operands, m, l);
+        b.ins().jump(done, &result);
+        b.switch_to_block(done);
+        b.seal_block(done);
+        result = b.block_params(done).to_vec();
+    } else {
+        release_operands(b, operands, m, l);
+    }
     (result, Type::List(element))
 }
 
