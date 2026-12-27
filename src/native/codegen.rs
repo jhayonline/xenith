@@ -1201,11 +1201,15 @@ impl Inlined {
 
 /// Calls `visit` with every expression in the statements, from the outside in.
 fn visit_expressions(statements: &[Stmt], visit: &mut dyn FnMut(&Expr)) {
-    fn expression(value: &Expr, visit: &mut dyn FnMut(&Expr)) {
+    fn each(value: &mut Expr, visit: &mut dyn FnMut(&Expr)) {
         visit(value);
-        for child in children_mut(&mut value.clone()) {
-            expression(child, visit);
+        for child in children_mut(value) {
+            each(child, visit);
         }
+    }
+    // Nothing is changed, but there is only a way to reach the parts to change them.
+    fn expression(value: &Expr, visit: &mut dyn FnMut(&Expr)) {
+        each(&mut value.clone(), visit);
     }
     for statement in statements {
         match statement {
