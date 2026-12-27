@@ -25,6 +25,8 @@ fn run(source: &str) -> String {
     std::fs::write(&check, LEAK_CHECK).unwrap();
     let executable = directory.path().join("main");
     let status = Command::new("cc")
+        // Without pools, malloc sees each text that is freed.
+        .arg("-DXENITH_NO_POOLS")
         .args([&object, &runtime, &check])
         .arg("-o")
         .arg(&executable)

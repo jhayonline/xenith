@@ -84,7 +84,7 @@ static const XenithDescriptor xenith_object_elements = {1, {{XENITH_STEP_OBJECT,
 // without the magic number: they are never freed, and retaining them does nothing.
 // `capacity` is how many elements a list has room for, or how many slots a closure has.
 enum { XENITH_LIST = 0, XENITH_CLOSURE = 1, XENITH_TEXT = 2, XENITH_MAP = 3 };
-typedef struct { uint32_t magic, kind; int64_t references; const XenithDescriptor *descriptor; int64_t capacity; } XenithRcHeader;
+typedef struct { uint32_t magic; uint16_t kind, pool; int64_t references; const XenithDescriptor *descriptor; int64_t capacity; } XenithRcHeader;
 #define XENITH_RC_MAGIC UINT32_C(0x58454e52)
 static int64_t xenith_live_allocations = 0;
 static struct { XenithRcHeader header; unsigned char value[8]; } xenith_empty_text_object;
@@ -92,9 +92,76 @@ static struct { XenithRcHeader header; unsigned char value[8]; } xenith_empty_te
 void xenith_allocation_failure(void);
 void xenith_retain(void *);
 void xenith_release(void *);
+// Small blocks come from pools, one for each size, and go back to them when they are
+// freed. Taking one from a pool is a few instructions, which malloc isn't. Blocks are a
+// multiple of 16 bytes, and pool n has those of n * 16. The memory in a pool is only used
+// for blocks of that size from then on. A program has one thread, so there are no locks.
+// Tools that find mistakes with memory need to see every block, so they get no pools.
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define XENITH_NO_POOLS
+#endif
+#endif
+#if defined(XENITH_NO_POOLS) || defined(__SANITIZE_ADDRESS__)
+enum { XENITH_POOLS = 0 };
+#else
+enum { XENITH_POOLS = 32 };
+#endif
+enum { XENITH_CHUNK = 65536 };
+typedef struct XenithFreeBlock { struct XenithFreeBlock *next; } XenithFreeBlock;
+static XenithFreeBlock *xenith_pools[XENITH_POOLS + 1];
+static unsigned char *xenith_chunk; static size_t xenith_chunk_left;
+// The pool for a block, or 0 if it is too large for one.
+static inline unsigned xenith_pool_of(size_t size) { size_t pool = (size + 15) / 16; return pool <= XENITH_POOLS ? (unsigned)pool : 0; }
+static __attribute__((noinline)) void *xenith_pool_fill(unsigned pool) {
+    size_t size = pool * 16;
+    if (xenith_chunk_left < size) {
+        unsigned char *chunk = malloc(XENITH_CHUNK);
+        if (!chunk) return NULL;
+        if (xenith_chunk_left) { XenithFreeBlock *rest = (XenithFreeBlock *)xenith_chunk; unsigned fits = (unsigned)(xenith_chunk_left / 16); rest->next = xenith_pools[fits]; xenith_pools[fits] = rest; }
+        xenith_chunk = chunk; xenith_chunk_left = XENITH_CHUNK;
+    }
+    void *block = xenith_chunk;
+    xenith_chunk += size; xenith_chunk_left -= size;
+    return block;
+}
+static inline void *xenith_block_alloc(size_t size, unsigned pool) {
+    if (!pool) return malloc(size ? size : 1);
+    XenithFreeBlock *block = xenith_pools[pool];
+    if (!block) return xenith_pool_fill(pool);
+    xenith_pools[pool] = block->next;
+    return block;
+}
+static inline void xenith_block_free(void *raw, unsigned pool) {
+    if (!pool) { free(raw); return; }
+    XenithFreeBlock *block = raw;
+    block->next = xenith_pools[pool]; xenith_pools[pool] = block;
+}
+static XenithRcHeader *xenith_object_alloc(int64_t size, uint16_t kind) {
+    if (size < 0 || size > INT64_MAX - (int64_t)sizeof(XenithRcHeader)) { xenith_allocation_failure(); return NULL; }
+    size_t total = sizeof(XenithRcHeader) + (size_t)size; unsigned pool = xenith_pool_of(total);
+    XenithRcHeader *header = xenith_block_alloc(total, pool);
+    if (!header) { xenith_allocation_failure(); return NULL; }
+    *header = (XenithRcHeader){XENITH_RC_MAGIC, kind, (uint16_t)pool, 1, NULL, 0};
+    xenith_live_allocations++;
+    return header;
+}
+// Makes an object larger, which moves it. Gives NULL, and leaves it alone, if there is no room.
+static XenithRcHeader *xenith_object_grow(XenithRcHeader *header, int64_t size) {
+    if (size > INT64_MAX - (int64_t)sizeof(XenithRcHeader)) return NULL;
+    size_t total = sizeof(XenithRcHeader) + (size_t)size, old = header->pool * (size_t)16;
+    if (!header->pool) return realloc(header, total);
+    if (total <= old) return header;
+    unsigned pool = xenith_pool_of(total);
+    XenithRcHeader *grown = xenith_block_alloc(total, pool);
+    if (!grown) return NULL;
+    memcpy(grown, header, old); grown->pool = (uint16_t)pool;
+    xenith_block_free(header, header->pool);
+    return grown;
+}
 // Room for a text that the program will own. Text never changes once the program has it.
-static unsigned char *xenith_text_alloc(int64_t size) { XenithRcHeader *header = size < 0 || size > INT64_MAX - (int64_t)sizeof(XenithRcHeader) ? NULL : malloc(sizeof(XenithRcHeader) + (size_t)size); if (!header) { xenith_allocation_failure(); return NULL; } *header = (XenithRcHeader){XENITH_RC_MAGIC, XENITH_TEXT, 1, NULL, 0}; xenith_live_allocations++; return (unsigned char *)(header + 1); }
-static void *xenith_text_grow(void *text, int64_t size) { XenithRcHeader *header = size > INT64_MAX - (int64_t)sizeof(XenithRcHeader) ? NULL : realloc((XenithRcHeader *)text - 1, sizeof(XenithRcHeader) + (size_t)size); return header ? header + 1 : NULL; }
+static unsigned char *xenith_text_alloc(int64_t size) { XenithRcHeader *header = xenith_object_alloc(size, XENITH_TEXT); return header ? (unsigned char *)(header + 1) : NULL; }
+static void *xenith_text_grow(void *text, int64_t size) { XenithRcHeader *header = xenith_object_grow((XenithRcHeader *)text - 1, size); return header ? header + 1 : NULL; }
 // Makes a text the program owns out of any memory.
 static void xenith_text(const void *data, int64_t length, unsigned char **out, int64_t *out_len) { *out = xenith_empty_text; *out_len = 0; if (length <= 0) return; unsigned char *text = xenith_text_alloc(length); if (!text) return; memcpy(text, data, (size_t)length); *out = text; *out_len = length; }
 static _Thread_local unsigned char xenith_error_message_slot[256];
@@ -191,18 +258,20 @@ static void *xenith_next_reference(const XenithDescriptor *descriptor, int64_t *
 static void xenith_retain_value(const XenithDescriptor *descriptor, const void *value) { void *reference; for (int64_t step = 0; (reference = xenith_next_reference(descriptor, &step, value)); ) xenith_retain(reference); }
 static void xenith_release_value(const XenithDescriptor *descriptor, const void *value) { void *reference; for (int64_t step = 0; (reference = xenith_next_reference(descriptor, &step, value)); ) xenith_release(reference); }
 static int xenith_closure_reaches(void *current, void *target, int depth) { if (current == target) return 1; if (!current || depth >= 64) return 0; XenithRcHeader *header = xenith_rc_find(current); if (!header || header->kind != XENITH_CLOSURE) return 0; void *reference; for (int64_t step = 0; (reference = xenith_next_reference(header->descriptor, &step, current)); ) if (xenith_closure_reaches(reference, target, depth + 1)) return 1; return 0; }
-void *xenith_rc_alloc(int64_t size) { if (size < 0 || size > INT64_MAX - (int64_t)sizeof(XenithRcHeader)) { xenith_allocation_failure(); return NULL; } XenithRcHeader *header = calloc(1, sizeof(XenithRcHeader) + (size_t)size); if (!header) { xenith_allocation_failure(); return NULL; } header->magic = XENITH_RC_MAGIC; header->references = 1; xenith_live_allocations++; return header + 1; }
+void *xenith_rc_alloc(int64_t size) { XenithRcHeader *header = xenith_object_alloc(size, XENITH_LIST); return header ? memset(header + 1, 0, (size_t)size) : NULL; }
 void xenith_retain(void *raw) { XenithRcHeader *header = xenith_rc_find(raw); if (header && header->references > 0) header->references++; }
+static void *xenith_map_value_alloc(XenithMap *map) { return xenith_block_alloc((size_t)map->width, xenith_pool_of((size_t)map->width)); }
+static void xenith_map_value_free(XenithMap *map, void *value) { if (value) xenith_block_free(value, xenith_pool_of((size_t)map->width)); }
 static void xenith_destroy(XenithRcHeader *header) {
     void *raw = header + 1;
     if (header->kind == XENITH_CLOSURE) xenith_release_value(header->descriptor, raw);
     if (header->kind == XENITH_LIST && header->descriptor) { XenithList *list = raw; for (int64_t i = 0; i < list->length; i++) xenith_release_value(header->descriptor, list->data + i * list->width); }
     if (header->kind == XENITH_MAP) {
         XenithMap *map = raw;
-        for (int64_t i = 0; i < map->length; i++) { XenithMapEntry *entry = &map->entries[i]; if (entry->value) xenith_release_value(header->descriptor, entry->value); xenith_release((void *)entry->key); free(entry->value); }
+        for (int64_t i = 0; i < map->length; i++) { XenithMapEntry *entry = &map->entries[i]; if (entry->value) xenith_release_value(header->descriptor, entry->value); xenith_release((void *)entry->key); xenith_map_value_free(map, entry->value); }
         free(map->entries); free(map->index);
     }
-    header->magic = 0; xenith_live_allocations--; free(header);
+    header->magic = 0; xenith_live_allocations--; xenith_block_free(header, header->pool);
 }
 // Lists, maps and closures own the references in them, and text is shared like any other
 // object: what is kept is retained, and what isn't needed any more is released.
@@ -321,8 +390,8 @@ static XenithMapEntry *xenith_map_add(XenithMap *map, const unsigned char *key, 
         if (!entries) { xenith_allocation_failure(); return NULL; }
         map->entries = entries; map->capacity = capacity;
     }
-    unsigned char *copy = xenith_map_key(key, key_len), *value = malloc(map->width ? (size_t)map->width : 1);
-    if (!copy || !value) { xenith_release(copy); free(value); xenith_allocation_failure(); return NULL; }
+    unsigned char *copy = xenith_map_key(key, key_len), *value = xenith_map_value_alloc(map);
+    if (!copy || !value) { xenith_release(copy); xenith_map_value_free(map, value); xenith_allocation_failure(); return NULL; }
     XenithMapEntry *entry = &map->entries[map->length++];
     entry->key = copy; entry->key_len = key_len; entry->value = value; entry->hash = 0;
     if (map->index) {
@@ -344,7 +413,7 @@ void xenith_map_assign(void *raw, const unsigned char *key, int64_t key_len, con
     if (position >= 0) xenith_release_value(descriptor, entry->value);
     memcpy(entry->value, value, (size_t)map->width);
 }
-void xenith_map_put(void *raw, int64_t slot, const unsigned char *key, int64_t key_len, const void *value) { XenithMap *map = raw; if (xenith_error_pending() || slot < 0 || slot >= map->length) return; XenithMapEntry *entry = &map->entries[slot]; entry->key = xenith_map_key(key, key_len); if (!entry->key) return; entry->key_len = key_len; entry->value = malloc(map->width ? (size_t)map->width : 1); if (!entry->value) { xenith_allocation_failure(); return; } memcpy(entry->value, value, (size_t)map->width); }
+void xenith_map_put(void *raw, int64_t slot, const unsigned char *key, int64_t key_len, const void *value) { XenithMap *map = raw; if (xenith_error_pending() || slot < 0 || slot >= map->length) return; XenithMapEntry *entry = &map->entries[slot]; entry->key = xenith_map_key(key, key_len); if (!entry->key) return; entry->key_len = key_len; entry->value = xenith_map_value_alloc(map); if (!entry->value) { xenith_allocation_failure(); return; } memcpy(entry->value, value, (size_t)map->width); }
 typedef struct { const unsigned char *p; int64_t n; } XenithSpan;
 static int xenith_span_eq(XenithSpan a, const char *b) { size_t n = strlen(b); return a.n == (int64_t)n && !memcmp(a.p, b, n); }
 void xenith_cli_parse(void *raw, void **pos_out, void **opt_out, void **flag_out, unsigned char **err_out, int64_t *err_len) {
@@ -896,7 +965,7 @@ void *xenith_list_push(void *raw, int64_t width, const void *value, const Xenith
     if (list->length >= header->capacity) {
         int64_t capacity = list->length < 4 ? 8 : list->length * 2;
         if (width && capacity > (INT64_MAX - 4096) / width) { xenith_allocation_failure(); return raw; }
-        header = realloc(header, sizeof(XenithRcHeader) + sizeof(XenithList) + (size_t)(capacity * width));
+        header = xenith_object_grow(header, (int64_t)sizeof(XenithList) + capacity * width);
         if (!header) { xenith_allocation_failure(); return raw; }
         header->capacity = capacity;
         list = (XenithList *)(header + 1);
@@ -965,7 +1034,7 @@ int32_t xenith_map_remove(void *raw, const unsigned char *key, int64_t key_len) 
     map->length--;
     memmove(&map->entries[position], &map->entries[position + 1], (size_t)(map->length - position) * sizeof(XenithMapEntry));
     if (removed.value) xenith_release_value(xenith_map_descriptor(map), removed.value);
-    xenith_release((void *)removed.key); free(removed.value);
+    xenith_release((void *)removed.key); xenith_map_value_free(map, removed.value);
     return 1;
 }
 int8_t xenith_map_contains(void *raw, const unsigned char *key, int64_t key_len) { return xenith_map_find(raw, key, key_len) >= 0; }
