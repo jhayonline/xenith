@@ -322,7 +322,30 @@ fn edit_distance(left: &str, right: &str) -> usize {
     table[a.len()][b.len()]
 }
 
+/// Whether an error is about a task where its result belongs.
+pub fn needs_await(message: &str) -> bool {
+    let type_after = |words: &str| {
+        let rest = message.split_once(words)?.1;
+        rest.strip_prefix('`')?.split_once('`').map(|(ty, _)| ty)
+    };
+    let expected = ["expects ", "expected "].iter().find_map(|words| type_after(words));
+    let found = ["found ", "has type "].iter().find_map(|words| type_after(words));
+    matches!((expected, found), (Some(expected), Some(found)) if *found == format!("Task<{expected}>"))
+}
+
 pub fn diagnostic_help(message: &str) -> Option<(&'static str, Option<&'static str>)> {
+    if needs_await(message) {
+        return Some((
+            "an `async` function gives a task, whose result `await` waits for",
+            Some("put `await` before the value"),
+        ));
+    }
+    if message == super::syntax::MISSING_ASYNC {
+        return Some((
+            "`async` in its declaration tells that a function waits for others",
+            Some("put `async` before `function` or `fn`"),
+        ));
+    }
     if message.starts_with("unknown variant `") {
         Some((
             "an enum value is expected here, so the name must be one of its variants",

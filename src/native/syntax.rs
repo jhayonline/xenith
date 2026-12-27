@@ -13,6 +13,8 @@ pub enum Type {
     Map(Box<Type>, Box<Type>),
     Tuple(Vec<Type>),
     Function(Vec<Type>, Box<Type>),
+    /// What calling an `async` function gives, until `await` gives its result.
+    Task(Box<Type>),
     Named(String),
     /// A type parameter declared on a generic function.
     Generic(String),
@@ -90,6 +92,8 @@ pub struct Function {
     /// Whether the program that loads this one as a library provides the function, so
     /// that there is no body.
     pub external: bool,
+    /// `async function`. The checker turns it into two ordinary ones.
+    pub asynchronous: bool,
     pub type_params: Vec<String>,
     pub params: Vec<Parameter>,
     pub result: Type,
@@ -492,6 +496,8 @@ pub fn parse_recovering(file: &Path, source: &str) -> (Option<Program>, Vec<Diag
         source: source.into(),
         file: file.display().to_string(),
         missing: vec![],
+        // The compiler may use `await` where it likes.
+        waits: file == Path::new(GENERATED),
     };
     let result = p.program();
     let mut missing = p.missing;
@@ -540,6 +546,8 @@ struct Parser {
     file: String,
     /// Missing punctuation that parsing continued after.
     missing: Vec<Diagnostic>,
+    /// Whether this is in something `async`, where `await` may be used.
+    waits: bool,
 }
 /// What is wrong when a statement or declaration has no `;`.
 pub const MISSING_SEMICOLON: &str = "expected `;`";
@@ -547,6 +555,124 @@ pub const MISSING_SEMICOLON: &str = "expected `;`";
 pub const LET_AS_BODY: &str =
     "a `let` would be gone as soon as it was made: put the body in braces";
 pub const MISSING_PARENTHESES: &str = "a condition needs parentheses: `(condition)`";
+/// What is wrong with an `await` in a function that isn't `async`.
+pub const MISSING_ASYNC: &str = "`await` can only be used in an `async function` or an `async fn`";
+
+// What the parts of a task are called in the program. A name with a space can't be anyone
+// else's.
+/// `await task`, a call with the task as its argument.
+pub const AWAIT: &str = "await";
+/// Makes a task for a result of the type that is written.
+pub const NEW_TASK: &str = "async new";
+/// Starts a function for a task.
+pub const RUN_TASK: &str = "async run";
+/// Gives a task its result.
+pub const FINISH_TASK: &str = "async finish";
+const TASK: &str = "async task";
+const TASK_BODY: &str = "async body";
+
+fn internal_call(name: &str, type_arguments: Vec<Type>, arguments: Vec<Expr>) -> Expr {
+    Expr::Call {
+        name: name.into(),
+        method: false,
+        type_arguments,
+        arguments,
+        span: Span::new(0, 0),
+    }
+}
+
+/// The body of a function that starts `work`, which gives a `result`, and returns the task.
+pub fn start_task(result: &Type, work: Expr) -> Vec<Stmt> {
+    let task = || Expr::Name(TASK.into());
+    let finish = internal_call(FINISH_TASK, vec![], vec![task(), work]);
+    let run = Expr::Closure {
+        params: vec![],
+        result: Type::Null,
+        body: Box::new(Expr::Block(vec![Stmt::Expr(finish), Stmt::Return(Expr::Null)])),
+        span: Span::new(0, 0),
+    };
+    vec![
+        Stmt::Let {
+            name: TASK.into(),
+            mutable: false,
+            ty: Some(Type::Task(Box::new(result.clone()))),
+            value: internal_call(NEW_TASK, vec![result.clone()], vec![]),
+        },
+        Stmt::Expr(internal_call(RUN_TASK, vec![], vec![task(), run])),
+        Stmt::Return(task()),
+    ]
+}
+
+/// The function that the body made by `start_task` calls.
+pub fn started_function(body: &[Stmt]) -> Option<&str> {
+    let [Stmt::Let { name, .. }, Stmt::Expr(Expr::Call { arguments, .. }), _] = body else {
+        return None;
+    };
+    let [_, Expr::Closure { body, .. }] = arguments.as_slice() else {
+        return None;
+    };
+    let Expr::Block(statements) = &**body else {
+        return None;
+    };
+    let Some(Stmt::Expr(Expr::Call { arguments, .. })) = statements.first() else {
+        return None;
+    };
+    match arguments.as_slice() {
+        [_, Expr::Call { name: function, .. }] if name == TASK => Some(function),
+        _ => None,
+    }
+}
+
+/// `async fn(...) -> T { ... }`: a closure that starts a task with this body.
+fn async_closure(params: Vec<Parameter>, result: Type, body: Expr, span: Span) -> Expr {
+    let work = Expr::Closure {
+        params: vec![],
+        result: result.clone(),
+        body: Box::new(body),
+        span,
+    };
+    let mut statements = vec![Stmt::Let {
+        name: TASK_BODY.into(),
+        mutable: false,
+        ty: None,
+        value: work,
+    }];
+    statements.extend(start_task(&result, internal_call(TASK_BODY, vec![], vec![])));
+    Expr::Closure {
+        params,
+        result: Type::Task(Box::new(result)),
+        body: Box::new(Expr::Block(statements)),
+        span,
+    }
+}
+
+/// Whether a closure is an `async fn`.
+pub fn is_async_closure(closure: &Expr) -> bool {
+    let Expr::Closure { body, .. } = closure else {
+        return false;
+    };
+    matches!(&**body, Expr::Block(statements)
+        if matches!(statements.first(), Some(Stmt::Let { name, .. }) if name == TASK_BODY))
+}
+
+/// Makes an `async fn` an ordinary closure, which gives its result when it is called.
+pub fn make_ordinary(closure: &mut Expr) {
+    if !is_async_closure(closure) {
+        return;
+    }
+    let Expr::Closure { result, body, .. } = closure else {
+        return;
+    };
+    let Expr::Block(statements) = &mut **body else {
+        return;
+    };
+    if let Stmt::Let { value: Expr::Closure { result: given, body: inner, .. }, .. } =
+        statements.swap_remove(0)
+    {
+        *result = given;
+        *body = inner;
+    }
+}
 
 impl Parser {
     /// Parse the expression inside `{...}` of a string. `offset` is where
@@ -564,6 +690,7 @@ impl Parser {
             source: self.source.clone(),
             file: self.file.clone(),
             missing: vec![],
+            waits: self.waits,
         };
         let expression = parser.expr()?;
         if let Some(extra) = parser.tokens.get(parser.i) {
@@ -571,6 +698,9 @@ impl Parser {
                 format!("unexpected `{extra}` in interpolation"),
                 parser.location(),
             )]);
+        }
+        if !parser.missing.is_empty() {
+            return Err(parser.missing);
         }
         Ok(expression)
     }
@@ -685,6 +815,12 @@ impl Parser {
                 self.need("->")?;
                 Ok(Type::Function(parameters, Box::new(self.ty()?)))
             }
+            Some("Task") if self.peek() == Some("<") && !self.has_own_task() => {
+                self.need("<")?;
+                let result = self.ty()?;
+                self.need(">")?;
+                Ok(Type::Task(Box::new(result)))
+            }
             Some(name) if is_identifier(name) => {
                 let mut name = name.to_owned();
                 // `db.Row`, a type of the module imported as `db`.
@@ -719,6 +855,12 @@ impl Parser {
             )]),
             None => Err(vec![Diagnostic::at("expected type", self.location())]),
         }
+    }
+    /// Whether the file declares or imports a type `Task<...>` of its own.
+    fn has_own_task(&self) -> bool {
+        self.tokens.windows(3).any(|tokens| {
+            matches!(tokens[0].as_str(), "struct" | "enum") && tokens[1] == "Task" && tokens[2] == "<"
+        })
     }
     fn type_parameter_names(&mut self) -> Result<Vec<String>, Vec<Diagnostic>> {
         let mut names = Vec::new();
@@ -955,6 +1097,10 @@ impl Parser {
             if external {
                 self.take();
             }
+            let asynchronous = !external && self.peek() == Some("async");
+            if asynchronous {
+                self.take();
+            }
             if !matches!(self.peek(), Some("function" | "fn")) {
                 if errors.is_empty() {
                     errors.push(Diagnostic::at("expected `function`", self.location()));
@@ -993,6 +1139,12 @@ impl Parser {
             while self.tokens.get(self.i).map(String::as_str) != Some(")") {
                 let mutable = self.peek() == Some("mut");
                 if mutable {
+                    if asynchronous {
+                        errors.push(Diagnostic::at(
+                            "an `async` function can't have `mut` parameters: its caller has gone on by the time they change",
+                            self.location(),
+                        ));
+                    }
                     self.take();
                 }
                 let parameter_name = self.identifier("parameter name")?;
@@ -1031,7 +1183,11 @@ impl Parser {
                 self.semicolon();
                 vec![]
             } else {
-                match self.block() {
+                let outside = self.waits;
+                self.waits |= asynchronous;
+                let block = self.block();
+                self.waits = outside;
+                match block {
                     Ok(body) => body,
                     Err(mut block_errors) => {
                         errors.append(&mut block_errors);
@@ -1058,6 +1214,7 @@ impl Parser {
                 span: function_span,
                 exported,
                 external,
+                asynchronous,
                 type_params,
                 params,
                 result,
@@ -1102,7 +1259,7 @@ impl Parser {
         }
     }
     fn synchronize_top_level(&mut self) {
-        while !matches!(self.peek(), Some("fn" | "function" | "struct" | "enum" | "const" | "export" | "external"))
+        while !matches!(self.peek(), Some("async" | "fn" | "function" | "struct" | "enum" | "const" | "export" | "external"))
             && self.peek().is_some()
         {
             self.take();
@@ -1573,6 +1730,29 @@ impl Parser {
         if s == "!" {
             return Ok(Expr::Not(Box::new(self.unary_operand()?)));
         }
+        if s == AWAIT {
+            if !self.waits {
+                self.missing.push(Diagnostic::at(MISSING_ASYNC, span));
+            }
+            let task = self.unary_operand()?;
+            return Ok(Expr::Call {
+                name: s,
+                method: false,
+                type_arguments: Vec::new(),
+                arguments: vec![task],
+                span,
+            });
+        }
+        let asynchronous = s == "async";
+        if asynchronous {
+            if self.peek() != Some("fn") {
+                return Err(vec![Diagnostic::at(
+                    "`async` belongs before `function` or `fn`: an `async` function that is called without `await` runs beside the rest",
+                    span,
+                )]);
+            }
+            s = self.take().expect("peeked");
+        }
         if s == "fn" {
             self.need("(")?;
             let mut params = Vec::new();
@@ -1594,6 +1774,8 @@ impl Parser {
             self.need(")")?;
             self.need("->")?;
             let result = self.ty()?;
+            let outside = self.waits;
+            self.waits |= asynchronous;
             let body = match self.peek() {
                 Some("{") => {
                     let mut body = self.block()?;
@@ -1613,6 +1795,10 @@ impl Parser {
                     )]);
                 }
             };
+            self.waits = outside;
+            if asynchronous {
+                return Ok(async_closure(params, result, body, span));
+            }
             return Ok(Expr::Closure {
                 params,
                 result,
@@ -2137,7 +2323,7 @@ impl Parser {
 fn genericize_type(ty: &mut Type, names: &std::collections::HashSet<String>) {
     match ty {
         Type::Named(name) if names.contains(name) => *ty = Type::Generic(name.clone()),
-        Type::List(inner) => genericize_type(inner, names),
+        Type::List(inner) | Type::Task(inner) => genericize_type(inner, names),
         Type::Map(key, value) => {
             genericize_type(key, names);
             genericize_type(value, names);
@@ -2168,6 +2354,7 @@ fn type_key(ty: &Type) -> String {
         Type::Bytes => "bytes".into(),
         Type::Named(name) | Type::Generic(name) => name.clone(),
         Type::List(inner) => format!("list_{}", type_key(inner)),
+        Type::Task(inner) => format!("Task_{}", type_key(inner)),
         Type::Map(key, value) => format!("map_{}_{}", type_key(key), type_key(value)),
         Type::Tuple(items) => format!(
             "tuple_{}",
@@ -2369,7 +2556,9 @@ fn is_identifier(name: &str) -> bool {
         && characters.all(|character| character.is_ascii_alphanumeric() || "_$~@".contains(character))
         && !matches!(
             name,
-            "fn" | "struct"
+            "fn" | "async"
+                | "await"
+                | "struct"
                 | "let"
                 | "mut"
                 | "return"

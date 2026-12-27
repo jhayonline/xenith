@@ -4,7 +4,7 @@ use super::{
     compile::Compiler,
     error::NativeError,
     interface,
-    syntax::{Expr, Function, InterpolationPart, MatchArm, Span, Stmt, Type, unlocated},
+    syntax::{AWAIT, FINISH_TASK, NEW_TASK, RUN_TASK, Expr, Function, InterpolationPart, MatchArm, Span, Stmt, Type, unlocated},
 };
 use cranelift_codegen::{
     Context,
@@ -251,6 +251,7 @@ fn closure_function(
             span: *span,
             exported: false,
             external: false,
+            asynchronous: false,
             type_params: Vec::new(),
             params: params.clone(),
             result: result.clone(),
@@ -372,7 +373,7 @@ fn flat(ty: &Type, layouts: &HashMap<String, StructLayout>) -> Vec<cranelift_cod
         Type::Bool => vec![types::I8],
         Type::Null => vec![types::I8],
         Type::String => vec![types::I64, types::I64],
-        Type::Bytes | Type::List(_) | Type::Map(_, _) => vec![types::I64],
+        Type::Bytes | Type::List(_) | Type::Map(_, _) | Type::Task(_) => vec![types::I64],
         Type::Tuple(elements) => elements
             .iter()
             .flat_map(|element| flat(element, layouts))
@@ -1676,7 +1677,9 @@ fn references(ty: &Type, layouts: &HashMap<String, StructLayout>) -> Vec<Referen
         };
         match ty {
             Type::String => out.push(Reference::Text(lane)),
-            Type::List(_) | Type::Map(_, _) | Type::Bytes => out.push(Reference::Object(lane)),
+            Type::List(_) | Type::Map(_, _) | Type::Bytes | Type::Task(_) => {
+                out.push(Reference::Object(lane));
+            }
             Type::Function(_, _) => out.push(Reference::Object(lane + 1)),
             Type::Tuple(elements) => all(&mut elements.iter(), lane, out),
             Type::Named(name) => match &layouts[name].variants {
@@ -6646,6 +6649,9 @@ fn lower_inner(
                 );
                 return (vec![b.ins().iconst(types::I8, 0)], Type::Null);
             }
+            if let Some(lowered) = lower_task_call(b, x, v, ids, m, l) {
+                return lowered;
+            }
             if let Some((_, Type::Function(parameters, result))) = v.get(name) {
                 let operands = held();
                 let mut args = Vec::new();
@@ -6826,7 +6832,7 @@ fn lower_inner(
                 if callback_collection_supported_type(&element, l)
                     && parameters.len() == 1
                     && parameters[0] == *element
-                    && matches!(*result, Type::I32 | Type::I64)
+                    && matches!(*result, Type::I32 | Type::I64 | Type::Task(_))
                 {
                     let (offsets, widths, count) = lane_metadata(b, &element, l);
                     let count_value = b.ins().iconst(types::I64, count);
@@ -6850,6 +6856,7 @@ fn lower_inner(
                             widths,
                         ],
                     );
+                    describe_elements(b, m, mapped[0], &result, l);
                     return (mapped, Type::List(result));
                 }
                 if callback_collection_supported_type(&element, l)
@@ -7541,6 +7548,71 @@ fn runtime_call(
     b.func.dfg.ext_funcs[callee].colocated = true;
     let call = b.ins().call(callee, arguments);
     b.inst_results(call).to_vec()
+}
+
+/// Where the result is in an `XenithPromise`.
+const PROMISE_VALUE: i32 = 64;
+
+/// Lowers a call that has to do with tasks. `None` if it is another one.
+fn lower_task_call(
+    b: &mut FunctionBuilder,
+    expression: &Expr,
+    v: &Values,
+    ids: &HashMap<String, (FuncId, Type)>,
+    m: &mut ObjectModule,
+    l: &HashMap<String, StructLayout>,
+) -> Option<(Vec<Value>, Type)> {
+    let Expr::Call { name, type_arguments, arguments, .. } = expression else {
+        return None;
+    };
+    let word = || AbiParam::new(types::I64);
+    match name.as_str() {
+        NEW_TASK => {
+            let result = &type_arguments[0];
+            let size = b.ins().iconst(types::I64, i64::from(return_layout(result, l).0));
+            let descriptor = type_descriptor(b, m, result, l);
+            let task = runtime_call(
+                b, m, "xenith_promise_new", vec![word(); 2], vec![word()], &[size, descriptor],
+            );
+            Some((task, Type::Task(Box::new(result.clone()))))
+        }
+        RUN_TASK => {
+            let task = lower_operand(b, &arguments[0], v, ids, m, l).0[0];
+            let work = lower_operand(b, &arguments[1], v, ids, m, l).0;
+            let _ = runtime_call(
+                b, m, "xenith_promise_run", vec![word(); 3], vec![], &[task, work[0], work[1]],
+            );
+            Some((vec![b.ins().iconst(types::I8, 0)], Type::Null))
+        }
+        FINISH_TASK => {
+            let task = lower_operand(b, &arguments[0], v, ids, m, l).0[0];
+            // The task owns its result from here on.
+            let (lanes, ty) = lower(b, &arguments[1], v, ids, m, l);
+            for (lane, (_, offset)) in lanes.iter().zip(return_layout(&ty, l).1) {
+                b.ins().store(MemFlags::new(), *lane, task, PROMISE_VALUE + offset);
+            }
+            let _ = runtime_call(b, m, "xenith_promise_finish", vec![word()], vec![], &[task]);
+            Some((vec![b.ins().iconst(types::I8, 0)], Type::Null))
+        }
+        AWAIT => {
+            let task = lower(b, &arguments[0], v, ids, m, l);
+            // Another task may drop it in the meantime, such as from a list.
+            emit_retain_borrowed(b, &arguments[0], &task.0, &task.1, m, l);
+            hold(&task, l);
+            let Type::Task(result) = task.1 else { unreachable!() };
+            let place = runtime_call(
+                b, m, "xenith_promise_wait", vec![word()], vec![word()], &[task.0[0]],
+            )[0];
+            let lanes: Vec<Value> = return_layout(&result, l)
+                .1
+                .into_iter()
+                .map(|(ty, offset)| b.ins().load(ty, MemFlags::new(), place, offset))
+                .collect();
+            adjust_managed_value(b, &lanes, &result, true, m, l);
+            Some((lanes, *result))
+        }
+        _ => None,
+    }
 }
 
 /// Calls one of `check::host_functions`. Each lane of the result has 8 bytes, whatever its

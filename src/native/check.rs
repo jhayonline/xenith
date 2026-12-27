@@ -87,6 +87,38 @@ fn with_option_enum(program: &Program) -> Program {
     program
 }
 
+/// Makes two functions of each `async` one: its body, and one that starts this as a task
+/// and has its name. `main` is only started by the system, which waits for it.
+fn with_starters(program: &Program) -> Program {
+    let mut program = program.clone();
+    let mut bodies = Vec::new();
+    for function in &mut program.functions {
+        if !std::mem::take(&mut function.asynchronous) || function.name == "main" {
+            continue;
+        }
+        let mut body = function.clone();
+        // It has the same name in messages.
+        body.name = match function.name.strip_suffix('$') {
+            Some(name) => format!("{name}~async$"),
+            None => format!("{}$main~async$", function.name),
+        };
+        let work = Expr::Call {
+            name: body.name.clone(),
+            method: false,
+            type_arguments: function.type_params.iter().cloned().map(Type::Generic).collect(),
+            arguments: function.params.iter().map(|param| Expr::Name(param.name.clone())).collect(),
+            span: Span::new(0, 0),
+        };
+        function.body = start_task(&function.result, work);
+        function.result = Type::Task(Box::new(function.result.clone()));
+        // A program that loads this one as a library waits for the result.
+        function.exported = false;
+        bodies.push(body);
+    }
+    program.functions.extend(bodies);
+    program
+}
+
 fn check_with_stats(
     program: &Program,
     previous: Option<&TypedProgram>,
@@ -97,6 +129,7 @@ fn check_with_stats(
     ANONYMOUS_STRUCTS.with(|structs| structs.borrow_mut().clear());
     LIST_CONCATS.with(|concats| concats.borrow_mut().clear());
     FLAT_MAPS.with(|calls| calls.borrow_mut().clear());
+    AWAITED_LISTS.with(|calls| calls.borrow_mut().clear());
     DEFAULTED_FIELDS.with(|fields| fields.borrow_mut().clear());
     CONSTANTS.with(|constants| constants.borrow_mut().clear());
     CONSTANT_USES.with(|uses| uses.borrow_mut().clear());
@@ -121,6 +154,13 @@ fn check_with_stats(
         with_option = with_option_enum(program);
         &with_option
     };
+    let started;
+    let program = if program.functions.iter().any(|function| function.asynchronous) {
+        started = with_starters(program);
+        &started
+    } else {
+        program
+    };
     let mut layout_errors = Vec::new();
     let layouts = layouts(program, &mut layout_errors);
     let mut program = match monomorphize(program, &layouts) {
@@ -135,6 +175,13 @@ fn check_with_stats(
                 .collect());
         }
     };
+    STARTED.with(|started| {
+        *started.borrow_mut() = program
+            .functions
+            .iter()
+            .filter_map(|function| Some((function.name.clone(), started_function(&function.body)?.to_owned())))
+            .collect();
+    });
     let mut signatures = signatures(&program, &mut errors);
     errors.extend(layout_errors);
     for name in layouts.keys() {
@@ -359,8 +406,9 @@ fn check_with_stats(
     let decode_calls = JSON_DECODE_CALLS.with(|calls| std::mem::take(&mut *calls.borrow_mut()));
     let concats = LIST_CONCATS.with(|concats| std::mem::take(&mut *concats.borrow_mut()));
     let flat_maps = FLAT_MAPS.with(|calls| std::mem::take(&mut *calls.borrow_mut()));
+    let awaited_lists = AWAITED_LISTS.with(|calls| std::mem::take(&mut *calls.borrow_mut()));
     let generates = [&encode_calls, &decode_calls, &concats].iter().any(|calls| !calls.is_empty());
-    if errors.is_empty() && (generates || !flat_maps.is_empty()) {
+    if errors.is_empty() && (generates || !flat_maps.is_empty() || !awaited_lists.is_empty()) {
         let mut types = Vec::new();
         for ty in encode_calls.values() {
             encoder_types(ty, &layouts, true, &mut types);
@@ -396,6 +444,13 @@ fn check_with_stats(
             if !flat_map_types.contains(&types) {
                 flat_map_types.push(types);
                 source.push_str(&flat_map_source(&types.0, &types.1));
+            }
+        }
+        let mut awaited_types: Vec<&Type> = Vec::new();
+        for result in awaited_lists.values() {
+            if !awaited_types.contains(&result) {
+                awaited_types.push(result);
+                source.push_str(&await_all_source(result));
             }
         }
         match parse(std::path::Path::new("std::generated"), &source) {
@@ -435,6 +490,11 @@ fn check_with_stats(
                             (flat_maps.get(&address), &mut *expression)
                         {
                             *name = flat_map_name(element, result);
+                        }
+                        if let (Some(result), Expr::Call { name, .. }) =
+                            (awaited_lists.get(&address), &mut *expression)
+                        {
+                            *name = await_all_name(result);
                         }
                         if let Some(element) = concats.get(&address)
                             && let Expr::Binary(left, _, right, span) = expression
@@ -600,6 +660,7 @@ fn substitute_type(ty: &Type, substitutions: &HashMap<String, Type>) -> Type {
             .cloned()
             .unwrap_or_else(|| ty.clone()),
         Type::List(inner) => Type::List(Box::new(substitute_type(inner, substitutions))),
+        Type::Task(inner) => Type::Task(Box::new(substitute_type(inner, substitutions))),
         Type::Map(key, value) => Type::Map(
             Box::new(substitute_type(key, substitutions)),
             Box::new(substitute_type(value, substitutions)),
@@ -633,6 +694,9 @@ fn unify_generic(pattern: &Type, actual: &Type, substitutions: &mut HashMap<Stri
         Type::List(inner) => {
             matches!(actual, Type::List(value) if unify_generic(inner, value, substitutions))
         }
+        Type::Task(inner) => {
+            matches!(actual, Type::Task(value) if unify_generic(inner, value, substitutions))
+        }
         Type::Map(key, value) => {
             matches!(actual, Type::Map(actual_key, actual_value) if unify_generic(key, actual_key, substitutions) && unify_generic(value, actual_value, substitutions))
         }
@@ -640,10 +704,20 @@ fn unify_generic(pattern: &Type, actual: &Type, substitutions: &mut HashMap<Stri
             matches!(actual, Type::Tuple(actual_items) if items.len() == actual_items.len() && items.iter().zip(actual_items).all(|(a,b)| unify_generic(a,b,substitutions)))
         }
         Type::Function(params, result) => {
-            matches!(actual, Type::Function(actual_params, actual_result) if params.len() == actual_params.len() && params.iter().zip(actual_params).all(|(a,b)| unify_generic(a,b,substitutions)) && unify_generic(result, actual_result, substitutions))
+            matches!(actual, Type::Function(actual_params, actual_result) if params.len() == actual_params.len() && params.iter().zip(actual_params).all(|(a,b)| unify_generic(a,b,substitutions)) && unify_result(result, actual_result, substitutions))
         }
         _ => pattern == actual,
     }
+}
+
+/// An `async` function can also be used as one that gives its result right away.
+fn unify_result(pattern: &Type, actual: &Type, substitutions: &mut HashMap<String, Type>) -> bool {
+    let before = substitutions.clone();
+    if unify_generic(pattern, actual, substitutions) {
+        return true;
+    }
+    *substitutions = before;
+    matches!(actual, Type::Task(result) if unify_generic(pattern, result, substitutions))
 }
 
 fn specialization_key(types: &[Type]) -> String {
@@ -669,6 +743,10 @@ fn type_key(ty: &Type) -> String {
         Type::List(t) => {
             let key = type_key(t);
             format!("l{}_{}", key.len(), key)
+        }
+        Type::Task(t) => {
+            let key = type_key(t);
+            format!("a{}_{}", key.len(), key)
         }
         Type::Map(k, v) => {
             let key = type_key(k);
@@ -738,7 +816,7 @@ fn map_collection_supported(ty: &Type, layouts: &HashMap<String, StructLayout>) 
         match ty {
             Type::I32 | Type::I64 | Type::Bool => Some(1),
             Type::String | Type::Function(_, _) => Some(2),
-            Type::Bytes | Type::List(_) | Type::Map(_, _) => Some(1),
+            Type::Bytes | Type::List(_) | Type::Map(_, _) | Type::Task(_) => Some(1),
             Type::Named(name) => layouts.get(name).and_then(|layout| {
                 layout.fields.iter().try_fold(0usize, |count, (_, field)| {
                     Some(count + lanes(field, layouts)?)
@@ -758,7 +836,7 @@ fn callback_collection_supported(ty: &Type, layouts: &HashMap<String, StructLayo
         match ty {
             Type::I32 | Type::I64 | Type::Bool => Some(1),
             Type::String | Type::Function(_, _) => Some(2),
-            Type::Bytes | Type::List(_) | Type::Map(_, _) => Some(1),
+            Type::Bytes | Type::List(_) | Type::Map(_, _) | Type::Task(_) => Some(1),
             Type::Tuple(items) => items
                 .iter()
                 .try_fold(0usize, |sum, item| Some(sum + lanes(item, layouts)?)),
@@ -777,9 +855,12 @@ fn callback_collection_supported(ty: &Type, layouts: &HashMap<String, StructLayo
 fn has_managed_enum_payload(ty: &Type, layouts: &HashMap<String, StructLayout>) -> bool {
     fn managed(ty: &Type, layouts: &HashMap<String, StructLayout>) -> bool {
         match ty {
-            Type::String | Type::Bytes | Type::List(_) | Type::Map(_, _) | Type::Function(_, _) => {
-                true
-            }
+            Type::String
+            | Type::Bytes
+            | Type::List(_)
+            | Type::Map(_, _)
+            | Type::Function(_, _)
+            | Type::Task(_) => true,
             Type::Tuple(items) => items.iter().any(|item| managed(item, layouts)),
             Type::Named(name) => layouts.get(name).is_some_and(|layout| {
                 layout.variants.as_ref().map_or_else(
@@ -904,6 +985,9 @@ fn infer_generic_expr(
             if let Some(Type::Function(_, result)) = env.get(names::plain(name)) {
                 return Some((**result).clone());
             }
+            if let Some(ty) = infer_task_call(name, type_arguments, arguments, env, signatures) {
+                return Some(ty);
+            }
             if matches!(name, "append" | "filter") {
                 return infer_generic_expr(arguments.first()?, env, signatures);
             }
@@ -938,6 +1022,33 @@ fn infer_generic_expr(
         )),
         Expr::Block(_) => None,
         Expr::Match { arms, .. } => infer_generic_expr(&arms.first()?.body, env, signatures),
+    }
+}
+
+/// The type of a call that has to do with tasks.
+fn infer_task_call(
+    name: &str,
+    type_arguments: &[Type],
+    arguments: &[Expr],
+    env: &HashMap<String, Type>,
+    signatures: &HashMap<String, FunctionSignature>,
+) -> Option<Type> {
+    match name {
+        AWAIT => awaited(&infer_generic_expr(arguments.first()?, env, signatures)?),
+        NEW_TASK => Some(Type::Task(Box::new(type_arguments.first()?.clone()))),
+        _ => None,
+    }
+}
+
+/// What `await` makes of a value of this type.
+pub(super) fn awaited(ty: &Type) -> Option<Type> {
+    match ty {
+        Type::Task(result) => Some((**result).clone()),
+        Type::List(element) => match &**element {
+            Type::Task(result) => Some(Type::List(result.clone())),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -1072,7 +1183,11 @@ fn specialize_function_value(
             return None;
         }
     }
-    if !unify_generic(&template.result, result, &mut substitutions) {
+    let given = match &template.result {
+        Type::Task(given) if !matches!(**result, Type::Task(_)) => given,
+        given => given,
+    };
+    if !unify_generic(given, result, &mut substitutions) {
         errors.push(Diagnostic {
             message: format!(
                 "generic result type for `{name}` does not match the expected function type"
@@ -1774,7 +1889,7 @@ fn validate_type(ty: &Type, layouts: &HashMap<String, StructLayout>, errors: &mu
             message: format!("unknown type `{name}`"),
             span: None,
         }),
-        Type::List(element) => validate_type(element, layouts, errors),
+        Type::List(element) | Type::Task(element) => validate_type(element, layouts, errors),
         Type::Map(key, value) => {
             validate_type(key, layouts, errors);
             validate_type(value, layouts, errors);
@@ -3722,6 +3837,9 @@ fn expr(
             arguments,
             ..
         } => {
+            if let Some(ty) = check_task_call(expression, names, signatures, layouts, errors) {
+                return ty;
+            }
             let address = expression as *const Expr as usize;
             let variable = names::plain(name);
             let chosen;
@@ -4034,11 +4152,11 @@ fn expr(
                         });
                     }
                     if !callback_collection_supported(&element, layouts)
-                        || !(matches!(&*result, Type::I32 | Type::I64 | Type::String)
+                        || !(matches!(&*result, Type::I32 | Type::I64 | Type::String | Type::Task(_))
                             || (matches!(&*result, Type::Named(_))
                                 && map_collection_supported(&result, layouts)))
                     {
-                        errors.push(Diagnostic { message: "map supports callback-compatible list elements mapped to i32, i64, string, or a supported struct or enum".into(), span: None });
+                        errors.push(Diagnostic { message: "map supports callback-compatible list elements mapped to i32, i64, string, a task, or a supported struct or enum".into(), span: None });
                     }
                     return Some(Type::List(result));
                 }
@@ -4414,6 +4532,16 @@ fn expr(
                     });
                     None
                 }),
+            Some(ty @ Type::Task(_)) => {
+                errors.push(Diagnostic {
+                    message: format!(
+                        "a `{}` has no field `{name}`: `await` its result first",
+                        super::analyzer::display_type(&ty)
+                    ),
+                    span: None,
+                });
+                None
+            }
             _ => {
                 errors.push(Diagnostic {
                     message: "field access requires a struct".into(),
@@ -4478,6 +4606,14 @@ fn expr(
             if left != right {
                 errors.push(Diagnostic {
                     message: "comparison operands must have same type".into(),
+                    span: None,
+                });
+            } else if let Some(ty @ Type::Task(_)) = &left {
+                errors.push(Diagnostic {
+                    message: format!(
+                        "a `{}` can't be compared: `await` its result first",
+                        super::analyzer::display_type(ty)
+                    ),
                     span: None,
                 });
             } else if !matches!(operator.as_str(), "==" | "!=")
@@ -4623,7 +4759,109 @@ fn expect_type(
             }
             expected.cloned()
         }
-        _ => expr(expression, names, signatures, layouts, errors),
+        _ => {
+            let ty = expr(expression, names, signatures, layouts, errors);
+            if used_as_ordinary(unlocated(expression), ty.as_ref(), expected, names) {
+                return expected.cloned();
+            }
+            ty
+        }
+    }
+}
+
+/// Whether an `async` function stands where an ordinary one is expected. Whoever calls it
+/// there waits for its result.
+fn used_as_ordinary(
+    node: &Expr,
+    ty: Option<&Type>,
+    expected: Option<&Type>,
+    names: &HashMap<String, (Type, bool)>,
+) -> bool {
+    let (Some(Type::Function(given, task)), Some(Type::Function(parameters, result))) = (ty, expected) else {
+        return false;
+    };
+    if given != parameters || !matches!(&**task, Type::Task(given) if given == result) {
+        return false;
+    }
+    let function = match node {
+        Expr::Name(name) if !names.contains_key(name) => {
+            let started = STARTED.with(|started| started.borrow().get(name).cloned());
+            if started.is_none() {
+                return false;
+            }
+            started
+        }
+        closure if is_async_closure(closure) => None,
+        _ => return false,
+    };
+    let address = node as *const Expr as usize;
+    ORDINARY.with(|functions| functions.borrow_mut().insert(address, function));
+    true
+}
+
+/// Checks a call that has to do with tasks. `None` if it is another one.
+fn check_task_call(
+    expression: &Expr,
+    names: &HashMap<String, (Type, bool)>,
+    signatures: &HashMap<String, FunctionSignature>,
+    layouts: &HashMap<String, StructLayout>,
+    errors: &mut Vec<Diagnostic>,
+) -> Option<Option<Type>> {
+    let Expr::Call { name, type_arguments, arguments, .. } = expression else {
+        return None;
+    };
+    match name.as_str() {
+        NEW_TASK => return Some(Some(Type::Task(Box::new(type_arguments[0].clone())))),
+        RUN_TASK | FINISH_TASK => {
+            for argument in arguments {
+                expr(argument, names, signatures, layouts, errors);
+            }
+            return Some(Some(Type::Null));
+        }
+        AWAIT => {}
+        _ => return None,
+    }
+    let Some(ty) = expr(&arguments[0], names, signatures, layouts, errors) else {
+        return Some(None);
+    };
+    let address = expression as *const Expr as usize;
+    let argument = unlocated(&arguments[0]);
+    let called = match argument {
+        Expr::Call { name, method, .. } => {
+            let address = argument as *const Expr as usize;
+            let chosen = METHODS.with(|methods| methods.borrow().get(&address).cloned()).flatten();
+            chosen.or_else(|| (!method).then(|| name.clone()))
+        }
+        _ => None,
+    };
+    let result = awaited(&ty);
+    match (&result, &ty) {
+        (Some(result), Type::Task(_)) => {
+            let started = called
+                .filter(|name| !names.contains_key(name))
+                .and_then(|name| STARTED.with(|started| started.borrow().get(&name).cloned()));
+            if let Some(started) = started {
+                DIRECT_AWAITS.with(|awaits| awaits.borrow_mut().insert(address, started));
+            }
+            Some(Some(result.clone()))
+        }
+        (Some(result), _) => {
+            if let Type::List(element) = result {
+                AWAITED_LISTS.with(|lists| lists.borrow_mut().insert(address, (**element).clone()));
+            }
+            Some(Some(result.clone()))
+        }
+        (None, _) => {
+            let found = super::analyzer::display_type(&ty);
+            errors.push(Diagnostic {
+                message: match called {
+                    Some(name) => format!("nothing to `await`: `{name}` isn't an `async` function, and gives a `{found}`"),
+                    None => format!("nothing to `await`: this is a `{found}`, not a task"),
+                },
+                span: expression_span(&arguments[0]),
+            });
+            Some(None)
+        }
     }
 }
 
@@ -4728,6 +4966,19 @@ thread_local! {
     static CONSTANT_USES: std::cell::RefCell<HashMap<usize, String>> =
         std::cell::RefCell::new(HashMap::new());
     static TUPLE_INDEXES: std::cell::RefCell<HashSet<usize>> = std::cell::RefCell::new(HashSet::new());
+    /// The functions that start another one as a task, with that one.
+    static STARTED: std::cell::RefCell<HashMap<String, String>> =
+        std::cell::RefCell::new(HashMap::new());
+    /// `await load(1)` calls, by node address, with the function to call without a task.
+    static DIRECT_AWAITS: std::cell::RefCell<HashMap<usize, String>> =
+        std::cell::RefCell::new(HashMap::new());
+    /// `await` of a list of tasks, by node address, with the type of a result.
+    static AWAITED_LISTS: std::cell::RefCell<HashMap<usize, Type>> =
+        std::cell::RefCell::new(HashMap::new());
+    /// `async` functions and closures where an ordinary function is expected, by node
+    /// address, with the function to use instead of a name.
+    static ORDINARY: std::cell::RefCell<HashMap<usize, Option<String>>> =
+        std::cell::RefCell::new(HashMap::new());
 }
 
 /// The type of constant `name`, recording `expression` as a use of it.
@@ -5257,6 +5508,7 @@ fn json_encodable(
         Type::I32 | Type::I64 | Type::Float | Type::Bool | Type::Null | Type::String => Ok(()),
         Type::Bytes => Err("bytes have no JSON form".into()),
         Type::Function(_, _) => Err("functions have no JSON form".into()),
+        Type::Task(_) => Err("a task has no JSON form: `await` its result first".into()),
         Type::Generic(name) => Err(format!("`{name}` is not a concrete type")),
         Type::List(element) => json_encodable(element, layouts, visiting),
         Type::Map(key, value) => {
@@ -5329,6 +5581,7 @@ fn type_source(ty: &Type) -> String {
         Type::String => "string".into(),
         Type::Bytes => "bytes".into(),
         Type::List(element) => format!("list<{}>", type_source(element)),
+        Type::Task(result) => format!("Task<{}>", type_source(result)),
         Type::Map(key, value) => format!("map<{}, {}>", type_source(key), type_source(value)),
         Type::Tuple(items) => format!(
             "tuple<{}>",
@@ -5421,7 +5674,7 @@ fn encoder_source(ty: &Type, layouts: &HashMap<String, StructLayout>) -> String 
                 }
             }
         }
-        Type::Bytes | Type::Function(_, _) | Type::Generic(_) => {
+        Type::Bytes | Type::Function(_, _) | Type::Task(_) | Type::Generic(_) => {
             unreachable!("json_encodable rejects {ty:?}")
         }
     };
@@ -5551,7 +5804,7 @@ fn decoder_source(
                 }
             }
         }
-        Type::Bytes | Type::Function(_, _) | Type::Generic(_) => {
+        Type::Bytes | Type::Function(_, _) | Type::Task(_) | Type::Generic(_) => {
             unreachable!("json_encodable rejects {ty:?}")
         }
     };
@@ -5604,6 +5857,8 @@ struct Rewrites {
     anonymous: HashMap<usize, String>,
     constants: HashMap<usize, String>,
     tuple_indexes: HashSet<usize>,
+    direct_awaits: HashMap<usize, String>,
+    ordinary: HashMap<usize, Option<String>>,
 }
 
 impl Rewrites {
@@ -5614,6 +5869,8 @@ impl Rewrites {
             anonymous: ANONYMOUS_STRUCTS.with(|structs| std::mem::take(&mut *structs.borrow_mut())),
             constants: CONSTANT_USES.with(|uses| std::mem::take(&mut *uses.borrow_mut())),
             tuple_indexes: TUPLE_INDEXES.with(|indexes| std::mem::take(&mut *indexes.borrow_mut())),
+            direct_awaits: DIRECT_AWAITS.with(|awaits| std::mem::take(&mut *awaits.borrow_mut())),
+            ordinary: ORDINARY.with(|functions| std::mem::take(&mut *functions.borrow_mut())),
         }
     }
 }
@@ -5626,6 +5883,23 @@ fn apply_rewrite(expression: &mut Expr, rewrites: &Rewrites, defaults: &HashMap<
         && let Some(value) = CONSTANTS.with(|constants| constants.borrow().get(name).map(|(_, value)| value.clone()))
     {
         *expression = value;
+        return;
+    }
+    if let Some(function) = rewrites.direct_awaits.get(&address)
+        && let Expr::Call { arguments, .. } = expression
+        && let Some(mut call) = arguments.pop()
+    {
+        if let Expr::Call { name, .. } = unlocated_mut(&mut call) {
+            name.clone_from(function);
+        }
+        *expression = call;
+        return;
+    }
+    if let Some(function) = rewrites.ordinary.get(&address) {
+        match (function, &mut *expression) {
+            (Some(function), Expr::Name(name)) => name.clone_from(function),
+            _ => make_ordinary(expression),
+        }
         return;
     }
     if let Expr::Int(_, ty, _) = expression
@@ -5677,6 +5951,19 @@ fn flat_map_source(element: &Type, result: &Type) -> String {
         "function {}(__items: {items}, __callback: fn({}) -> {list}) -> {list} {{\n    let mut __out: {list} = [];\n    for (__item in __items) {{\n        for (__part in __callback(__item)) {{\n            __out = append(__out, __part);\n        }}\n    }}\n    return __out;\n}}\n",
         flat_map_name(element, result),
         type_source(element),
+    )
+}
+
+fn await_all_name(result: &Type) -> String {
+    format!("__await_all_{}", type_key(result))
+}
+
+/// `await tasks` for a list of them, in Xenith.
+fn await_all_source(result: &Type) -> String {
+    let result_type = type_source(result);
+    format!(
+        "function {}(__tasks: list<Task<{result_type}>>) -> list<{result_type}> {{\n    let mut __out: list<{result_type}> = [];\n    for (__task in __tasks) {{\n        __out = append(__out, await __task);\n    }}\n    return __out;\n}}\n",
+        await_all_name(result),
     )
 }
 
@@ -5941,6 +6228,7 @@ fn check_closure_body(
         span: *span,
         exported: false,
         external: false,
+        asynchronous: false,
         type_params: Vec::new(),
         params: params.clone(),
         result: result.clone(),

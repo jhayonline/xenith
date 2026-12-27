@@ -2927,6 +2927,7 @@ pub fn display_type(ty: &Type) -> String {
         Type::String => "string".into(),
         Type::Bytes => "bytes".into(),
         Type::List(inner) => format!("list<{}>", display_type(inner)),
+        Type::Task(inner) => format!("Task<{}>", display_type(inner)),
         Type::Map(key, value) => format!("map<{}, {}>", display_type(key), display_type(value)),
         Type::Tuple(elements) => format!(
             "({})",

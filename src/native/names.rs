@@ -279,7 +279,7 @@ pub fn in_modules_of(ty: &Type, name: &str) -> Vec<String> {
                 _ => vec![format!("{name}{MAIN}"), name.to_owned()],
             })
             .collect(),
-        Type::List(element) => in_modules_of(element, name),
+        Type::List(element) | Type::Task(element) => in_modules_of(element, name),
         Type::Map(key, value) => [in_modules_of(key, name), in_modules_of(value, name)].concat(),
         Type::Tuple(elements) => {
             elements.iter().flat_map(|element| in_modules_of(element, name)).collect()
@@ -474,7 +474,7 @@ impl Resolver<'_> {
     fn ty(&mut self, ty: &mut Type) {
         match ty {
             Type::Named(name) => self.type_name(name),
-            Type::List(element) => self.ty(element),
+            Type::List(element) | Type::Task(element) => self.ty(element),
             Type::Map(key, value) => {
                 self.ty(key);
                 self.ty(value);

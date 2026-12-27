@@ -26,6 +26,8 @@ struct XenithTask {
     // How the wait ended: 1 for what it waited for, 0 for the time, -1 if the socket was closed.
     int woken;
     XenithError error; const XenithErrorSite *site, *raised_at;
+    // Where the result of an `async` function goes. What the task runs holds it.
+    struct XenithPromise *promise;
 #if XENITH_ASAN
     void *fake_stack; const void *bottom; size_t size;
 #endif
@@ -348,11 +350,88 @@ static void xenith_blocking(void (*run)(void *), void *argument) {
     errno = job.error;
 }
 
+// What a program has of an `async` function that it called: a `Task<T>`. The code generator
+// writes the result to `value`, and the descriptor of the block tells what that holds.
+typedef struct XenithPromise {
+    XenithTask *task;
+    int64_t state;
+    // Of an error: whether someone waited for it, and what `xenith_error` had.
+    int64_t seen, message_length, code_length, name_length;
+    unsigned char *texts; const XenithErrorSite *raised_at;
+    _Alignas(16) unsigned char value[];
+} XenithPromise;
+enum { XENITH_STARTED = 0, XENITH_FINISHED = 1, XENITH_FAILED = 2 };
+_Static_assert(offsetof(XenithPromise, value) == 64, "codegen.rs knows this offset");
+
+void *xenith_promise_new(int64_t size, const XenithDescriptor *descriptor) {
+    void *raw = xenith_rc_alloc((int64_t)sizeof(XenithPromise) + size);
+    if (!raw) { xenith_allocation_failure(); return NULL; }
+    XenithRcHeader *header = (XenithRcHeader *)raw - 1; header->kind = XENITH_PROMISE; header->descriptor = descriptor;
+    return raw;
+}
+void xenith_host_task_spawn(int64_t code, int64_t environment, int64_t *out);
+void xenith_promise_run(void *raw, int64_t code, int64_t environment) {
+    int64_t id = 0;
+    if (!raw || xenith_error_pending()) return;
+    xenith_host_task_spawn(code, environment, &id);
+    if (!id) return;
+    // The newest task comes first.
+    XenithPromise *promise = raw; promise->task = xenith_main_task.after; promise->task->promise = promise;
+}
+void xenith_promise_finish(void *raw) { ((XenithPromise *)raw)->state = XENITH_FINISHED; }
+// Keeps the error that ended a task until someone waits for it.
+static void xenith_promise_fail(XenithPromise *promise) {
+    promise->state = XENITH_FAILED; promise->raised_at = xenith_raised_at;
+    promise->message_length = xenith_error.message_len; promise->code_length = xenith_error.code_len; promise->name_length = xenith_error.name_len;
+    promise->texts = malloc((size_t)(promise->message_length + promise->code_length + promise->name_length) + 1);
+    if (!promise->texts) xenith_error_abort_if_pending();
+    memcpy(promise->texts, xenith_error.message, (size_t)promise->message_length);
+    memcpy(promise->texts + promise->message_length, xenith_error.code, (size_t)promise->code_length);
+    memcpy(promise->texts + promise->message_length + promise->code_length, xenith_error.name, (size_t)promise->name_length);
+    xenith_error_clear();
+}
+static void xenith_promise_raise(XenithPromise *promise) {
+    const XenithErrorSite *site = xenith_error_site;
+    const unsigned char *code = promise->texts + promise->message_length;
+    xenith_error_site = promise->raised_at;
+    xenith_error_raise(promise->texts, promise->message_length, code, promise->code_length, code + promise->code_length, promise->name_length);
+    xenith_error_site = site;
+}
+// Waits until there is a result, and gives its place. The caller holds the block.
+void *xenith_promise_wait(void *raw) {
+    XenithPromise *promise = raw;
+    if (!promise) return xenith_error_slot;
+    if (xenith_error_pending()) return promise->value;
+    if (promise->state == XENITH_STARTED) {
+        if (!promise->task || promise->task == xenith_task) { xenith_raise("a task can't wait until it is over itself", "XEN300", "Task Error"); return promise->value; }
+        xenith_wait_in(&promise->task->watchers);
+        xenith_give_way();
+    }
+    if (promise->state == XENITH_FAILED) { promise->seen = 1; xenith_promise_raise(promise); }
+    return promise->value;
+}
+// An error that nobody waited for is reported, and the program goes on.
+static void xenith_promise_free(void *raw, const XenithDescriptor *descriptor) {
+    XenithPromise *promise = raw;
+    if (promise->state == XENITH_FINISHED) xenith_release_value(descriptor, promise->value);
+    if (promise->state != XENITH_FAILED) return;
+    if (!promise->seen) {
+        XenithError current = xenith_error; const XenithErrorSite *raised_at = xenith_raised_at;
+        xenith_error = (XenithError){1, promise->texts, promise->message_length, promise->texts + promise->message_length, promise->code_length, promise->texts + promise->message_length + promise->code_length, promise->name_length};
+        xenith_raised_at = promise->raised_at;
+        fflush(stdout); xenith_error_report();
+        xenith_error = current; xenith_raised_at = raised_at;
+    }
+    free(promise->texts);
+}
+
 static void xenith_task_starts(void) {
     xenith_turn_starts();
     XenithTask *self = xenith_task;
     ((int8_t (*)(int64_t))(intptr_t)self->code)(self->environment);
+    if (xenith_error_pending() && self->promise) xenith_promise_fail(self->promise);
     xenith_error_abort_if_pending();
+    if (self->promise) self->promise->task = NULL;
     xenith_release((void *)(intptr_t)self->environment);
     for (XenithTask *task = self->watchers, *next; task; task = next) { next = task->next; xenith_make_ready(task); }
     self->before->after = self->after; if (self->after) self->after->before = self->before;
