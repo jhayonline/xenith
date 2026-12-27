@@ -418,3 +418,30 @@ function main() -> i32 {
 "#);
     assert_eq!(output, "-871.0 2568\n");
 }
+
+#[test]
+fn a_large_program_compiles_the_same_functions_on_many_threads() {
+    let mut source = String::new();
+    for number in 0..400 {
+        source += &format!(
+            "function f{number}(n: i32) -> i32 {{\n    let mut total = {number};\n    \
+             for (i in range(0, n)) total += i * {number};\n    let text = \"{{total}}\";\n    \
+             return total + len(text) + {};\n}}\n",
+            if number % 20 == 0 { "0".into() } else { format!("f{}(n)", number - 1) },
+        );
+    }
+    source += "function main() -> i32 {\n    let mut total = 0;\n";
+    for number in 0..400 {
+        source += &format!("    total += f{number}(3);\n");
+    }
+    source += "    echo(\"{total}\");\n    return 0;\n}\n";
+
+    let value = |number: i32| -> i32 {
+        let total = number + 3 * number;
+        total + total.to_string().len() as i32
+    };
+    let sum: i32 = (0..400)
+        .map(|number| (number / 20 * 20..=number).map(value).sum::<i32>())
+        .sum();
+    assert_eq!(run(&source), format!("{sum}\n"));
+}

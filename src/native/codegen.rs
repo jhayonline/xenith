@@ -1,12 +1,13 @@
 use super::{
     check::{StructLayout, TypedProgram, children_mut},
     checks,
+    compile::Compiler,
     error::NativeError,
-    frames,
     interface,
     syntax::{Expr, Function, InterpolationPart, MatchArm, Span, Stmt, Type, unlocated},
 };
 use cranelift_codegen::{
+    Context,
     ir::{
         AbiParam, AliasRegion, ArgumentPurpose, Block, InstBuilder, MemFlags, Signature, StackSlotData,
         StackSlotKind, TrapCode, Type as ClifType, Value,
@@ -94,9 +95,10 @@ fn emit_object_on_this_thread(program: &TypedProgram, output: &Path) -> Result<(
         .finish(settings::Flags::new(flags))
         .map_err(|e| NativeError::not_implemented(e.to_string()))?;
     let mut module = ObjectModule::new(
-        ObjectBuilder::new(isa, "xenith", default_libcall_names())
+        ObjectBuilder::new(isa.clone(), "xenith", default_libcall_names())
             .map_err(|e| NativeError::not_implemented(e.to_string()))?,
     );
+    let mut compiler = Compiler::new(isa, CODEGEN_STACK_BYTES);
     ERROR_SOURCES.with(|sources| sources.borrow_mut().clear());
     ERROR_SITES.with(|sites| sites.borrow_mut().clear());
     NEVER_FAIL.with(|functions| functions.borrow_mut().clear());
@@ -155,20 +157,22 @@ fn emit_object_on_this_thread(program: &TypedProgram, output: &Path) -> Result<(
     for f in callees_first(all_functions) {
         if let Some(number) = external_numbers.get(&f.name) {
             let result = &original_results[&f.name];
-            emit_external(&mut module, f, *number, result, &ids, &program.2)?;
+            let context = emit_external(&mut module, f, *number, result, &program.2)?;
+            compiler.add(ids[&f.name].0, context);
             continue;
         }
-        let id = ids[&f.name].0;
-        emit(&mut module, f, id, &ids, &program.2, &[])?;
+        compiler.add(ids[&f.name].0, emit(&mut module, f, &ids, &program.2, &[]));
     }
     // Closures are found in the functions around them, and can have closures in them.
     while let Some(closure) = CLOSURES.with(|closures| closures.borrow_mut().pending.pop()) {
         let Closure { function, id, captures } = closure;
-        emit(&mut module, &function, id, &ids, &program.2, &captures)?;
+        compiler.add(id, emit(&mut module, &function, &ids, &program.2, &captures));
     }
     if let Some(description) = description {
         for f in interface::exports(&program.0) {
-            emit_export(&mut module, f, &original_results[&f.name], &ids, &program.2)?;
+            let result = &original_results[&f.name];
+            let (id, context) = emit_export(&mut module, f, result, &ids, &program.2)?;
+            compiler.add(id, context);
         }
         let mut data = DataDescription::new();
         data.define([description.as_bytes(), b"\0"].concat().into());
@@ -177,6 +181,7 @@ fn emit_object_on_this_thread(program: &TypedProgram, output: &Path) -> Result<(
             .and_then(|id| module.define_data(id, &data))
             .map_err(|e| NativeError::not_implemented(e.to_string()))?;
     }
+    compiler.finish(&mut module).map_err(NativeError::not_implemented)?;
     fs::write(
         output,
         module
@@ -396,9 +401,8 @@ fn emit_external(
     f: &Function,
     number: i64,
     result: &Type,
-    ids: &HashMap<String, (FuncId, Type)>,
     l: &HashMap<String, StructLayout>,
-) -> Result<(), NativeError> {
+) -> Result<Context, NativeError> {
     let mut c = m.make_context();
     c.func.signature = signature(m, f, l);
     let mut bc = FunctionBuilderContext::new();
@@ -493,7 +497,7 @@ fn emit_external(
     }
     FUNCTION_EXIT.with(|exit| exit.borrow_mut().take());
     b.finalize();
-    frames::define(m, ids[&f.name].0, &mut c).map_err(NativeError::not_implemented)
+    Ok(c)
 }
 
 fn holds_text(ty: &Type, layouts: &HashMap<String, StructLayout>) -> bool {
@@ -545,7 +549,7 @@ fn emit_export(
     result: &Type,
     ids: &HashMap<String, (FuncId, Type)>,
     l: &HashMap<String, StructLayout>,
-) -> Result<(), NativeError> {
+) -> Result<(FuncId, Context), NativeError> {
     let mut c = m.make_context();
     c.func.signature.params = vec![AbiParam::new(types::I64); 4];
     c.func.signature.returns = vec![AbiParam::new(types::I64)];
@@ -689,17 +693,16 @@ fn emit_export(
     b.ins().return_(&[count]);
     b.seal_all_blocks();
     b.finalize();
-    frames::define(m, id, &mut c).map_err(NativeError::not_implemented)
+    Ok((id, c))
 }
 
 fn emit(
     m: &mut ObjectModule,
     f: &Function,
-    id: FuncId,
     ids: &HashMap<String, (FuncId, Type)>,
     l: &HashMap<String, StructLayout>,
     captures: &[(String, Type)],
-) -> Result<(), NativeError> {
+) -> Context {
     let mut c = m.make_context();
     c.func.signature = signature(m, f, l);
     let mut bc = FunctionBuilderContext::new();
@@ -927,11 +930,7 @@ fn emit(
     if !CAN_FAIL.with(|can| can.get()) {
         NEVER_FAIL.with(|functions| functions.borrow_mut().insert(f.name.clone()));
     }
-    checks::remove_known(&mut c.func);
-    frames::define(m, id, &mut c)
-        .map_err(|e| NativeError::not_implemented(format!("{e}\n{}", c.func.display())))?;
-    m.clear_context(&mut c);
-    Ok(())
+    c
 }
 type Values = HashMap<String, (Vec<Value>, Type)>;
 

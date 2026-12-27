@@ -3,6 +3,7 @@ pub mod cache;
 pub mod check;
 mod checks;
 pub mod codegen;
+mod compile;
 pub mod doctor;
 pub mod error;
 mod frames;

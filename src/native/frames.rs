@@ -11,10 +11,6 @@
 //!
 //! There are as many instructions as before, so nothing else in the function moves.
 
-use cranelift_codegen::{Context, control::ControlPlane};
-use cranelift_module::{FuncId, Module};
-use cranelift_object::ObjectModule;
-
 /// `stp x29, x30, [sp, #-16]!` and `mov x29, sp`, which start a function.
 const ENTER: [u32; 2] = [0xa9bf_7bfd, 0x9100_03fd];
 /// `ldp x29, x30, [sp], #16`, which comes after the restores.
@@ -100,23 +96,8 @@ impl Kind {
     }
 }
 
-/// Compiles a function into the object, like `Module::define_function`.
-pub fn define(m: &mut ObjectModule, id: FuncId, context: &mut Context) -> Result<(), String> {
-    let compiled = context
-        .compile(m.isa(), &mut ControlPlane::default())
-        .map_err(|error| format!("{:?}", error.inner))?;
-    let alignment = u64::from(compiled.buffer.alignment);
-    let mut code = compiled.code_buffer().to_vec();
-    let relocations = compiled.buffer.relocs().to_vec();
-    if m.isa().name() == "aarch64" {
-        join_steps(&mut code);
-    }
-    m.define_function_bytes(id, &context.func, alignment, &code, &relocations)
-        .map_err(|error| error.to_string())
-}
-
 /// Leaves the code as it is unless all saves and restores are where they should be.
-fn join_steps(code: &mut [u8]) {
+pub fn join_steps(code: &mut [u8]) {
     let mut words: Vec<u32> = code
         .chunks_exact(4)
         .map(|word| u32::from_le_bytes(word.try_into().expect("four bytes")))
