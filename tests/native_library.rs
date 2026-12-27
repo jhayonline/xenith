@@ -183,6 +183,143 @@ fn a_program_can_load_a_library() {
     }
 }
 
+const TEXTS: &str = r#"
+export struct Label { id: i32, text: string, note: Option<string> }
+external function ask(question: string) -> string;
+external function fill(mut label: Label) -> null;
+
+export function keep(text: string) -> i32 { return len(text + "!"); }
+export function change(mut label: Label, mut kept: string, add: bool) -> string {
+    let old = label.text;
+
+    if (add) {
+        label.text = label.text + "+";
+        label.note = Some("note {label.id}");
+    }
+    if (label.id == 7) panic("not {label.text}");
+    return old;
+}
+export function talk(name: string) -> string {
+    let mut label = Label { id: 1, text: "for {name}", note: None };
+    label.fill();
+    let note = match label.note {
+        Some(note) => note
+        None => "none"
+    };
+    return ask("who {name}") + "/" + label.text + "/" + note;
+}
+"#;
+
+/// The host's own texts, which can be anywhere in memory.
+static ANSWER: &[u8] = b"answer";
+static FILLED: &[u8] = b"filled";
+
+type Text = (*const u8, i64);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Label {
+    id: i32,
+    text: Text,
+    has_note: i32,
+    note: Text,
+}
+
+static RELEASE: Mutex<Option<unsafe extern "C" fn(*mut c_void)>> = Mutex::new(None);
+
+unsafe extern "C" fn text_host(function: i64, arguments: *mut *mut c_void, result: *mut c_void) {
+    let release = RELEASE.lock().unwrap().unwrap();
+    unsafe {
+        if function == 0 {
+            let question = *(*arguments).cast::<Text>();
+            assert_eq!(read(question), "who ann");
+            release(question.0.cast_mut().cast());
+            *result.cast::<Text>() = (ANSWER.as_ptr(), ANSWER.len() as i64);
+        } else {
+            let label = &mut *(*arguments).cast::<Label>();
+            assert_eq!(read(label.text), "for ann");
+            release(label.text.0.cast_mut().cast());
+            label.text = (FILLED.as_ptr(), FILLED.len() as i64);
+        }
+    }
+}
+
+unsafe fn read((data, length): Text) -> String {
+    let bytes = unsafe { std::slice::from_raw_parts(data, length as usize) };
+    String::from_utf8(bytes.to_vec()).unwrap()
+}
+
+#[test]
+fn texts_go_in_and_out_of_a_library() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("texts");
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(
+        root.join("xenith.toml"),
+        "[package]\nname = \"texts\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("src/main.xen"), TEXTS).unwrap();
+    let artifact = native::build(&Project::discover(&root).unwrap()).unwrap();
+    let library = unsafe { libloading::Library::new(&artifact.executable) }.unwrap();
+
+    unsafe {
+        let function = |name: &str| -> Export { *library.get::<Export>(name.as_bytes()).unwrap() };
+        let live = library.get::<unsafe extern "C" fn() -> i64>(b"xenith_rc_live").unwrap();
+        let release = *library.get::<unsafe extern "C" fn(*mut c_void)>(b"xenith_release").unwrap();
+        *RELEASE.lock().unwrap() = Some(release);
+        let place = library.get::<Option<Host>>(b"xenith_host").unwrap().into_raw().into_raw();
+        *place.cast::<Option<Host>>() = Some(text_host);
+        let call = |export: Export, arguments: &[*mut c_void], result: *mut c_void| -> i64 {
+            let strides = vec![0; arguments.len()];
+            export(1, arguments.as_ptr(), strides.as_ptr(), result)
+        };
+
+        let mut name: Text = (b"ann".as_ptr(), 3);
+        let mut length = 0i32;
+        let name_place = (&raw mut name).cast();
+        assert_eq!(call(function("xenith_export_keep"), &[name_place], (&raw mut length).cast()), 1);
+        assert_eq!((length, live()), (4, 0));
+
+        let mut answer: Text = (std::ptr::null(), 0);
+        let out = (&raw mut answer).cast();
+        assert_eq!(call(function("xenith_export_talk"), &[name_place], out), 1);
+        assert_eq!(read(answer), "answer/filled/none");
+        release(answer.0.cast_mut().cast());
+        assert_eq!(live(), 0);
+
+        let change = function("xenith_export_change");
+        let own = Label { id: 1, text: name, has_note: 1, note: (std::ptr::null(), 0) };
+        let mut label = own;
+        let mut add = false;
+        let arguments = [(&raw mut label).cast(), name_place, (&raw mut add).cast()];
+        // What the function leaves alone stays the host's.
+        assert_eq!(call(change, &arguments, out), 1);
+        assert_eq!((label.text.0, name.0), (own.text.0, own.text.0));
+        assert_eq!(read(answer), "ann");
+        release(answer.0.cast_mut().cast());
+        assert_eq!(live(), 0);
+
+        add = true;
+        let arguments = [(&raw mut label).cast(), name_place, (&raw mut add).cast()];
+        assert_eq!(call(change, &arguments, out), 1);
+        assert_eq!((read(label.text), read(label.note)), ("ann+".into(), "note 1".into()));
+        assert_eq!(live(), 3);
+        for text in [answer, label.text, label.note] {
+            release(text.0.cast_mut().cast());
+        }
+        assert_eq!(live(), 0);
+
+        // After an error the host's values are as they were.
+        label = Label { id: 7, ..own };
+        let arguments = [(&raw mut label).cast(), name_place, (&raw mut add).cast()];
+        assert_eq!(call(change, &arguments, out), 0);
+        assert_eq!(label.text.0, own.text.0);
+        library.get::<unsafe extern "C" fn()>(b"xenith_error_clear").unwrap()();
+        assert_eq!(live(), 0);
+    }
+}
+
 #[test]
 fn external_functions_have_no_body() {
     let parse = |source| native::syntax::parse(std::path::Path::new("main.xen"), source);
