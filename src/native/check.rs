@@ -404,17 +404,21 @@ fn check_with_stats(
     // function, then the calls and operators are pointed at them.
     let encode_calls = JSON_ENCODE_CALLS.with(|calls| std::mem::take(&mut *calls.borrow_mut()));
     let decode_calls = JSON_DECODE_CALLS.with(|calls| std::mem::take(&mut *calls.borrow_mut()));
+    let fields_calls = FIELDS_DECODE_CALLS.with(|calls| std::mem::take(&mut *calls.borrow_mut()));
     let concats = LIST_CONCATS.with(|concats| std::mem::take(&mut *concats.borrow_mut()));
     let flat_maps = FLAT_MAPS.with(|calls| std::mem::take(&mut *calls.borrow_mut()));
     let awaited_lists = AWAITED_LISTS.with(|calls| std::mem::take(&mut *calls.borrow_mut()));
-    let generates = [&encode_calls, &decode_calls, &concats].iter().any(|calls| !calls.is_empty());
+    let generates = [&encode_calls, &decode_calls, &fields_calls, &concats].iter().any(|calls| !calls.is_empty());
     if errors.is_empty() && (generates || !flat_maps.is_empty() || !awaited_lists.is_empty()) {
         let mut types = Vec::new();
         for ty in encode_calls.values() {
             encoder_types(ty, &layouts, true, &mut types);
         }
+        if !fields_calls.is_empty() {
+            encoder_types(&fields_type(), &layouts, true, &mut types);
+        }
         let mut source: String = types.iter().map(|ty| encoder_source(ty, &layouts)).collect();
-        if !decode_calls.is_empty() {
+        if !decode_calls.is_empty() || !fields_calls.is_empty() {
             let mut types = Vec::new();
             let mut roots: Vec<&Type> = Vec::new();
             for ty in decode_calls.values() {
@@ -422,6 +426,14 @@ fn check_with_stats(
                 if !roots.contains(&ty) {
                     roots.push(ty);
                     source.push_str(&decoder_root_source(ty));
+                }
+            }
+            let mut roots: Vec<&Type> = Vec::new();
+            for ty in fields_calls.values() {
+                encoder_types(ty, &layouts, false, &mut types);
+                if !roots.contains(&ty) {
+                    roots.push(ty);
+                    source.push_str(&fields_decoder_root_source(ty));
                 }
             }
             for ty in &types {
@@ -484,6 +496,12 @@ fn check_with_stats(
                             (decode_calls.get(&address), &mut *expression)
                         {
                             *name = decoder_name(ty);
+                            type_arguments.clear();
+                        }
+                        if let (Some(ty), Expr::Call { name, type_arguments, .. }) =
+                            (fields_calls.get(&address), &mut *expression)
+                        {
+                            *name = fields_decoder_name(ty);
                             type_arguments.clear();
                         }
                         if let (Some((element, result)), Expr::Call { name, .. }) =
@@ -900,7 +918,8 @@ pub(super) fn is_builtin(name: &str) -> bool {
     matches!(
         name,
         "echo" | "len" | "append" | "remove" | "contains" | "map" | "filter" | "find" | "reduce"
-            | "flat_map" | "range" | "json_encode" | "json_decode" | "bytes" | "string" | "Error"
+            | "flat_map" | "range" | "json_encode" | "json_decode" | "fields_decode"
+            | "bytes" | "string" | "Error"
     ) || conversion(name).is_some()
         || host_result(name).is_some()
 }
@@ -994,7 +1013,7 @@ fn infer_generic_expr(
             signatures
             .get(name)
             .map(|s| s.result.clone())
-            .or_else(|| type_arguments.first().filter(|_| name == "json_decode").cloned())
+            .or_else(|| type_arguments.first().filter(|_| matches!(name, "json_decode" | "fields_decode")).cloned())
             .or_else(|| conversion(name))
             .or_else(|| host_result(name))
         }
@@ -2284,6 +2303,7 @@ fn json_host_functions() -> Vec<(&'static str, Vec<Type>, Type)> {
     };
     vec![
         ("host_json_index", vec![Type::String], Type::Bytes),
+        ("host_fields_index", vec![Type::String], Type::Bytes),
         ("host_json_text", place(), Type::String),
         ("host_json_i32", place(), Type::I32),
         ("host_json_i64", place(), Type::I64),
@@ -3890,7 +3910,7 @@ fn expr(
                 name
             };
             // Those of generic functions are gone by now.
-            if !type_arguments.is_empty() && (name != "json_decode" || signatures.contains_key(name)) {
+            if !type_arguments.is_empty() && (!matches!(name.as_str(), "json_decode" | "fields_decode") || signatures.contains_key(name)) {
                 errors.push(Diagnostic {
                     message: format!("`{name}` takes no type arguments"),
                     span: None,
@@ -4037,6 +4057,38 @@ fn expr(
                     Err(reason) => errors.push(Diagnostic {
                         message: format!(
                             "cannot decode `{}` from JSON: {reason}",
+                            super::analyzer::display_type(ty)
+                        ),
+                        span: arguments.first().and_then(expression_span),
+                    }),
+                }
+                return Some(ty.clone());
+            }
+            if name == "fields_decode" && !signatures.contains_key(name) {
+                let [ty] = type_arguments.as_slice() else {
+                    errors.push(Diagnostic {
+                        message: "fields_decode needs the type to make, as in `fields_decode<SignUp>(fields)`".into(),
+                        span: arguments.first().and_then(expression_span),
+                    });
+                    return None;
+                };
+                let given = match arguments.as_slice() {
+                    [fields] => expr(fields, names, signatures, layouts, errors),
+                    _ => None,
+                };
+                if given != Some(fields_type()) {
+                    errors.push(Diagnostic {
+                        message: "fields_decode takes one `map<string, list<string>>`".into(),
+                        span: arguments.first().and_then(expression_span),
+                    });
+                }
+                match fields_decodable(ty, layouts) {
+                    Ok(()) => FIELDS_DECODE_CALLS.with(|calls| {
+                        calls.borrow_mut().insert(expression as *const Expr as usize, ty.clone());
+                    }),
+                    Err(reason) => errors.push(Diagnostic {
+                        message: format!(
+                            "cannot make `{}` from fields: {reason}",
                             super::analyzer::display_type(ty)
                         ),
                         span: arguments.first().and_then(expression_span),
@@ -5508,6 +5560,9 @@ thread_local! {
     /// The same for `json_decode<T>(text)`, with the type that each one makes.
     static JSON_DECODE_CALLS: std::cell::RefCell<HashMap<usize, Type>> =
         std::cell::RefCell::new(HashMap::new());
+    /// The same for `fields_decode<T>(fields)`.
+    static FIELDS_DECODE_CALLS: std::cell::RefCell<HashMap<usize, Type>> =
+        std::cell::RefCell::new(HashMap::new());
 }
 
 /// Whether a value of `ty` has a JSON form, and if not, why.
@@ -5558,6 +5613,45 @@ fn json_encodable(
             result
         }
     }
+}
+
+/// What `fields_decode` takes: every value that each field has.
+fn fields_type() -> Type {
+    Type::Map(Box::new(Type::String), Box::new(Type::List(Box::new(Type::String))))
+}
+
+/// Whether `ty` is a struct of values that a text can be, and if not, why.
+fn fields_decodable(ty: &Type, layouts: &HashMap<String, StructLayout>) -> Result<(), String> {
+    fn one(ty: &Type, layouts: &HashMap<String, StructLayout>) -> bool {
+        match ty {
+            Type::I32 | Type::I64 | Type::Float | Type::Bool | Type::String => true,
+            Type::Named(name) => layouts
+                .get(name)
+                .and_then(|layout| layout.variants.as_ref())
+                .is_some_and(|variants| variants.iter().all(|(_, payload)| payload.is_empty())),
+            _ => false,
+        }
+    }
+    let layout = match ty {
+        Type::Named(name) => layouts.get(name).filter(|layout| layout.variants.is_none()),
+        _ => None,
+    };
+    let Some(layout) = layout else {
+        return Err("it isn't a struct".into());
+    };
+    for (field, field_type) in &layout.fields {
+        let value = match field_type {
+            Type::List(element) => element,
+            _ => optional_payload(field_type, layouts).unwrap_or(field_type),
+        };
+        if !one(value, layouts) {
+            return Err(format!(
+                "`{field}` is a `{}`, and a field holds text, a number, a bool, a name of an enum, or an `Option` or list of those",
+                super::analyzer::display_type(field_type)
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The payload type of an `Option`-shaped enum: variants `Some(T)` and `None`.
@@ -5707,6 +5801,21 @@ fn decoder_root_source(ty: &Type) -> String {
         "function {}(__text: string) -> {} {{ return {}(__text, host_json_index(__text), 0i64); }}\n",
         decoder_name(ty),
         type_source(ty),
+        reader_name(ty)
+    )
+}
+
+fn fields_decoder_name(ty: &Type) -> String {
+    format!("__fields_decode_{}", type_key(ty))
+}
+
+fn fields_decoder_root_source(ty: &Type) -> String {
+    format!(
+        "function {}(__fields: {}) -> {} {{\n    let __text = {}(__fields);\n    return {}(__text, host_fields_index(__text), 0i64);\n}}\n",
+        fields_decoder_name(ty),
+        type_source(&fields_type()),
+        type_source(ty),
+        encoder_name(&fields_type()),
         reader_name(ty)
     )
 }

@@ -1340,6 +1340,17 @@ invalid:
         xenith_json_raise(message);
     }
 }
+// fields_decode<T>: the same readers for the fields of a form, where every value is text. The
+// text is an object with a list of strings for each field. Its lists become nodes of kind 'F'
+// and their strings 'S', and for those the readers make numbers and more from text.
+void xenith_host_fields_index(const unsigned char *text, int64_t length, int64_t *out) {
+    xenith_host_json_index(text, length, out); if (xenith_error_pending()) return;
+    XenithList *index = (XenithList *)(intptr_t)out[0]; XenithJsonNode *nodes = (XenithJsonNode *)index->data;
+    for (uint32_t key = 1; key < nodes[0].next; key = nodes[key + 1].next) {
+        nodes[key + 1].kind = 'F';
+        for (uint32_t item = key + 2; item < nodes[key + 1].next; item++) nodes[item].kind = 'S';
+    }
+}
 static const XenithJsonNode *xenith_json_node(void *raw, int64_t at) { return (const XenithJsonNode *)((XenithList *)raw)->data + at; }
 // Adds a part of a path if it fits, and reports whether it did.
 static int xenith_json_path_add(char *path, size_t size, size_t *used, const char *before, const char *part, size_t length, const char *after) {
@@ -1376,16 +1387,35 @@ static void xenith_json_problem(const unsigned char *text, void *raw, int64_t at
     snprintf(message, sizeof(message), "%s%s%s", path, used ? ": " : "", problem);
     xenith_json_raise(message);
 }
+// The first text of a field, or the text itself in a list. NULL for a value of JSON.
+static const XenithJsonNode *xenith_field_node(void *raw, int64_t at) { const XenithJsonNode *node = xenith_json_node(raw, at); return node->kind == 'F' ? node + 1 : node->kind == 'S' ? node : NULL; }
+// What a field has, without quotes and without spaces around it. Escapes stay, since nothing
+// that a number or a bool can be has one.
+static const unsigned char *xenith_field_text(const unsigned char *text, const XenithJsonNode *node, int64_t *length) {
+    int64_t start = node->start + 1, end = (int64_t)node->end - 1;
+    while (start < end && text[start] == ' ') start++;
+    while (end > start && text[end - 1] == ' ') end--;
+    *length = end - start; return text + start;
+}
 static void xenith_json_expected(const unsigned char *text, void *raw, int64_t at, const char *expected) {
     uint32_t kind = xenith_json_node(raw, at)->kind; char problem[160];
+    const XenithJsonNode *field = xenith_field_node(raw, at);
+    if (field) {
+        int64_t size = (int64_t)field->end - field->start - 2, shown = size > 60 ? 60 : size; const char *value = (const char *)text + field->start + 1;
+        while (shown < size && shown && ((unsigned char)value[shown] & 0xc0) == 0x80) shown--;
+        if (size) snprintf(problem, sizeof(problem), "expected %s, found \"%.*s%s\"", expected, (int)shown, value, shown < size ? "..." : "");
+        else snprintf(problem, sizeof(problem), "expected %s, found nothing", expected);
+        xenith_json_problem(text, raw, at, problem);
+        return;
+    }
     const char *found = kind == '{' ? "an object" : kind == '[' ? "a list" : kind == '"' ? "a string" : kind == '0' ? "a number" : kind == 'n' ? "null" : kind == 't' ? "true" : "false";
     snprintf(problem, sizeof(problem), "expected %s, found %s", expected, found);
     xenith_json_problem(text, raw, at, problem);
 }
 void xenith_host_json_text(const unsigned char *text, int64_t length, void *raw, int64_t at, int64_t *out) {
     (void)length; out[0] = (int64_t)(intptr_t)xenith_empty_text; out[1] = 0;
-    const XenithJsonNode *node = xenith_json_node(raw, at);
-    if (node->kind != '"') { xenith_json_expected(text, raw, at, "a string"); return; }
+    const XenithJsonNode *field = xenith_field_node(raw, at), *node = field ? field : xenith_json_node(raw, at);
+    if (!field && node->kind != '"') { xenith_json_expected(text, raw, at, "a string"); return; }
     unsigned char *value = xenith_empty_text, *error = xenith_empty_text; int64_t value_length = 0, error_length = 0;
     int64_t size = (int64_t)node->end - node->start;
     if (!memchr(text + node->start, '\\', (size_t)size)) xenith_text(text + node->start + 1, size - 2, &value, &value_length);
@@ -1394,10 +1424,14 @@ void xenith_host_json_text(const unsigned char *text, int64_t length, void *raw,
     out[0] = (int64_t)(intptr_t)value; out[1] = value_length;
 }
 static int64_t xenith_json_whole(const unsigned char *text, void *raw, int64_t at, int64_t least, int64_t most, const char *name) {
-    const XenithJsonNode *node = xenith_json_node(raw, at); char problem[64];
-    if (node->kind != '0') { xenith_json_expected(text, raw, at, "a whole number"); return 0; }
-    int64_t i = node->start, value = 0; int negative = text[i] == '-'; if (negative) i++;
-    for (; i < node->end; i++) {
+    const XenithJsonNode *node = xenith_json_node(raw, at), *field = xenith_field_node(raw, at); char problem[64];
+    int64_t i = node->start, end = node->end, value = 0;
+    if (field) {
+        i = xenith_field_text(text, field, &end) - text; end += i;
+        int64_t digits = i + (i < end && text[i] == '-'); if (!xenith_json_digits(text, end, &digits) || digits != end) { xenith_json_expected(text, raw, at, "a whole number"); return 0; }
+    } else if (node->kind != '0') { xenith_json_expected(text, raw, at, "a whole number"); return 0; }
+    int negative = text[i] == '-'; if (negative) i++;
+    for (; i < end; i++) {
         if (text[i] < '0' || text[i] > '9') { xenith_json_problem(text, raw, at, "expected a whole number"); return 0; }
         int digit = text[i] - '0';
         if (__builtin_mul_overflow(value, 10, &value) || __builtin_sub_overflow(value, digit, &value)) goto outside;
@@ -1413,24 +1447,41 @@ void xenith_host_json_i32(const unsigned char *text, int64_t length, void *raw, 
 void xenith_host_json_i64(const unsigned char *text, int64_t length, void *raw, int64_t at, int64_t *out) { (void)length; out[0] = xenith_json_whole(text, raw, at, INT64_MIN, INT64_MAX, "i64"); }
 void xenith_host_json_float(const unsigned char *text, int64_t length, void *raw, int64_t at, int64_t *out) {
     (void)length; out[0] = 0;
-    const XenithJsonNode *node = xenith_json_node(raw, at);
-    if (node->kind != '0') { xenith_json_expected(text, raw, at, "a number"); return; }
-    size_t size = node->end - node->start; char small[64]; char *buffer = size < sizeof(small) ? small : malloc(size + 1);
+    const XenithJsonNode *node = xenith_json_node(raw, at), *field = xenith_field_node(raw, at);
+    const unsigned char *number = text + node->start; int64_t length_of_field = 0, checked = 0;
+    if (field) {
+        // Browsers also send `.5`, which JSON doesn't have.
+        number = xenith_field_text(text, field, &length_of_field); checked = length_of_field && number[0] == '-';
+        int whole = xenith_json_digits(number, length_of_field, &checked), fits = whole;
+        if (checked < length_of_field && number[checked] == '.') { checked++; fits = xenith_json_digits(number, length_of_field, &checked); }
+        if (fits && checked < length_of_field && (number[checked] == 'e' || number[checked] == 'E')) { checked++; if (checked < length_of_field && (number[checked] == '+' || number[checked] == '-')) checked++; fits = xenith_json_digits(number, length_of_field, &checked); }
+        if (!fits || checked != length_of_field) { xenith_json_expected(text, raw, at, "a number"); return; }
+    } else if (node->kind != '0') { xenith_json_expected(text, raw, at, "a number"); return; }
+    size_t size = field ? (size_t)length_of_field : node->end - node->start; char small[64]; char *buffer = size < sizeof(small) ? small : malloc(size + 1);
     if (!buffer) { xenith_allocation_failure(); return; }
-    memcpy(buffer, text + node->start, size); buffer[size] = 0;
+    memcpy(buffer, number, size); buffer[size] = 0;
     double value = strtod(buffer, NULL);
     if (buffer != small) free(buffer);
     if (!isfinite(value)) { xenith_json_problem(text, raw, at, "the number doesn't fit in a float"); return; }
     memcpy(out, &value, 8);
 }
-void xenith_host_json_bool(const unsigned char *text, int64_t length, void *raw, int64_t at, int64_t *out) { (void)length; uint32_t kind = xenith_json_node(raw, at)->kind; out[0] = kind == 't'; if (kind != 't' && kind != 'f') xenith_json_expected(text, raw, at, "true or false"); }
+void xenith_host_json_bool(const unsigned char *text, int64_t length, void *raw, int64_t at, int64_t *out) {
+    (void)length; uint32_t kind = xenith_json_node(raw, at)->kind; const XenithJsonNode *field = xenith_field_node(raw, at);
+    if (field) {
+        // A box that is ticked is `on`. One that isn't is left out by browsers.
+        static const char *const words[] = {"on", "true", "1", "off", "false", "0", ""}; int64_t size; const unsigned char *word = xenith_field_text(text, field, &size);
+        for (int i = 0; i < 7; i++) if ((int64_t)strlen(words[i]) == size && !memcmp(words[i], word, (size_t)size)) { out[0] = i < 3; return; }
+        out[0] = 0; xenith_json_expected(text, raw, at, "true or false"); return;
+    }
+    out[0] = kind == 't'; if (kind != 't' && kind != 'f') xenith_json_expected(text, raw, at, "true or false");
+}
 void xenith_host_json_null(const unsigned char *text, int64_t length, void *raw, int64_t at) { (void)length; if (xenith_json_node(raw, at)->kind != 'n') xenith_json_expected(text, raw, at, "null"); }
-void xenith_host_json_is_null(void *raw, int64_t at, int64_t *out) { out[0] = xenith_json_node(raw, at)->kind == 'n'; }
+void xenith_host_json_is_null(void *raw, int64_t at, int64_t *out) { const XenithJsonNode *field = xenith_field_node(raw, at); out[0] = field ? field->end - field->start == 2 : xenith_json_node(raw, at)->kind == 'n'; }
 void xenith_host_json_next(void *raw, int64_t at, int64_t *out) { out[0] = xenith_json_node(raw, at)->next; }
 // Both give the place after the last child. `count` is how many values there have to be, or -1.
 void xenith_host_json_list(const unsigned char *text, int64_t length, void *raw, int64_t at, int64_t count, int64_t *out) {
     (void)length; const XenithJsonNode *node = xenith_json_node(raw, at); out[0] = node->next;
-    if (node->kind != '[') { xenith_json_expected(text, raw, at, "a list"); return; }
+    if (node->kind != '[' && node->kind != 'F') { xenith_json_expected(text, raw, at, "a list"); return; }
     if (count < 0) return;
     int64_t found = 0; char problem[96];
     for (int64_t item = at + 1; item < node->next; item = xenith_json_node(raw, item)->next) found++;
@@ -1444,7 +1495,7 @@ void xenith_host_json_field(const unsigned char *text, int64_t length, void *raw
         const XenithJsonNode *node = xenith_json_node(raw, key); const unsigned char *start = text + node->start;
         int64_t size = (int64_t)node->end - node->start;
         int same = size - 2 == name_length && !memcmp(start + 1, name, (size_t)name_length);
-        if (same || (size - 2 > name_length && memchr(start, '\\', (size_t)size) && xenith_json_key_matches(text, node->start, node->end, name, name_length))) out[0] = key + 1;
+        if (same || (size - 2 > name_length && memchr(start, '\\', (size_t)size) && xenith_json_key_matches(text, node->start, node->end, name, name_length))) out[0] = node[1].kind == 'F' && node[1].next == key + 2 ? -1 : key + 1;
     }
     if (out[0] >= 0 || !needed) return;
     char path[200], message[512]; size_t used = xenith_json_path(text, raw, at, path, sizeof(path));
@@ -1455,7 +1506,7 @@ void xenith_host_json_field(const unsigned char *text, int64_t length, void *raw
 void xenith_host_json_variant(const unsigned char *text, int64_t length, void *raw, int64_t at, int64_t *out) {
     out[0] = (int64_t)(intptr_t)xenith_empty_text; out[1] = 0;
     const XenithJsonNode *node = xenith_json_node(raw, at);
-    if (node->kind == '"') { xenith_host_json_text(text, length, raw, at, out); return; }
+    if (node->kind == '"' || xenith_field_node(raw, at)) { xenith_host_json_text(text, length, raw, at, out); return; }
     if (node->kind != '{') { xenith_json_expected(text, raw, at, "a string or an object"); return; }
     if (node->next == at + 1 || xenith_json_node(raw, at + 2)->next != node->next) { xenith_json_problem(text, raw, at, "expected an object with one field"); return; }
     xenith_host_json_text(text, length, raw, at + 1, out);

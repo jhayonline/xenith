@@ -1068,10 +1068,10 @@ fn error_function(
     })
 }
 
-/// Whether check.rs wrote this function for `json_decode`. An error in one happens where the
-/// program called `json_decode`, not in source that nobody can see.
+/// Whether check.rs wrote this function for `json_decode` or `fields_decode`. An error in one happens where the
+/// program called that, not in source that nobody can see.
 fn is_decoder(name: &str) -> bool {
-    name.starts_with("__json_decode_") || name.starts_with("__json_read_")
+    ["__json_decode_", "__json_read_", "__fields_decode_"].iter().any(|start| name.starts_with(start))
 }
 
 /// What errors in a function report as their place, unless its caller has said that.

@@ -3320,6 +3320,11 @@ pub fn completion_words(analysis: &Analysis) -> Vec<(String, String, CompletionI
             CompletionItemKind::FUNCTION,
         ),
         (
+            "fields_decode",
+            "fields_decode<T>(fields) -> T: make a struct from the texts of a form, or raise an error",
+            CompletionItemKind::FUNCTION,
+        ),
+        (
             "panic",
             "raise a runtime error",
             CompletionItemKind::FUNCTION,
