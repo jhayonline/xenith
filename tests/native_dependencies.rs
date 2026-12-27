@@ -274,7 +274,7 @@ fn importing_a_declaration_the_library_also_imports_is_not_a_duplicate() {
 }
 
 #[test]
-fn two_different_functions_under_one_name_are_still_duplicates() {
+fn two_modules_can_export_functions_of_one_name() {
     let directory = tempfile::tempdir().unwrap();
     let config = package(
         &directory.path().join("config"),
@@ -287,8 +287,7 @@ fn two_different_functions_under_one_name_are_still_duplicates() {
             ("main.xen", "grab { other } from \"b\";\ngrab { value } from \"c\";\nfunction main() -> i32 { return other() + value(); }\n"),
         ],
     );
-    let error = build_error(&config);
-    assert!(error.contains("duplicate function `value`"), "{error}");
+    assert_eq!(build_and_run(&config, "config").status.code(), Some(3));
 }
 
 #[test]

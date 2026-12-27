@@ -3,18 +3,12 @@
 
 use super::check::children_mut;
 use super::syntax::{Expr, Program, Stmt};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 pub fn separate_names(program: &mut Program) {
-    let functions: HashSet<String> = program
-        .functions
-        .iter()
-        .map(|function| function.name.clone())
-        .collect();
     for function in &mut program.functions {
         let mut scope = Scope {
             names: HashMap::new(),
-            functions: &functions,
         };
         for parameter in &function.params {
             scope.names.insert(parameter.name.clone(), parameter.name.clone());
@@ -25,12 +19,11 @@ pub fn separate_names(program: &mut Program) {
 
 /// The variables visible at some point, and the names they go by from now on.
 #[derive(Clone)]
-struct Scope<'a> {
+struct Scope {
     names: HashMap<String, String>,
-    functions: &'a HashSet<String>,
 }
 
-impl Scope<'_> {
+impl Scope {
     fn declare(&mut self, name: &mut String, count: &mut usize) {
         let source_name = name.clone();
         if self.names.contains_key(name) {
@@ -44,22 +37,6 @@ impl Scope<'_> {
     fn rename(&self, name: &mut String) {
         if let Some(current) = self.names.get(name) {
             name.clone_from(current);
-        }
-    }
-
-    /// Renames a function value that is called, or the receiver in `receiver.function()`,
-    /// which the parser writes as `receiver__function`.
-    fn call(&self, name: &mut String) {
-        if self.functions.contains(name) {
-            return;
-        }
-        match name.split_once("__") {
-            Some((receiver, function)) if !self.names.contains_key(name) => {
-                let mut receiver = receiver.to_owned();
-                self.rename(&mut receiver);
-                *name = format!("{receiver}__{function}");
-            }
-            _ => self.rename(name),
         }
     }
 
@@ -173,7 +150,7 @@ impl Scope<'_> {
             Expr::Block(statements) => self.nested(statements, count),
             _ => {
                 if let Expr::Call { name, .. } = expression {
-                    self.call(name);
+                    self.rename(name);
                 }
                 for child in children_mut(expression) {
                     self.expression(child, count);

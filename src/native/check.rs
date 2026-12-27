@@ -1,3 +1,4 @@
+use super::names;
 use super::syntax::*;
 use std::collections::{HashMap, HashSet};
 
@@ -61,7 +62,12 @@ pub fn check_incremental_with_files(
     program: &Program,
     previous: Option<&TypedProgram>,
 ) -> Result<TypedProgram, Vec<LocatedDiagnostic>> {
-    check_with_stats(program, previous).map(|(typed, _)| typed)
+    check_with_stats(program, previous).map(|(typed, _)| typed).map_err(|mut errors| {
+        for error in &mut errors {
+            error.diagnostic.message = names::display(&error.diagnostic.message);
+        }
+        errors
+    })
 }
 
 /// `Option<T>` is built in: `Some(value)` or `None`, for a value that may be
@@ -94,7 +100,20 @@ fn check_with_stats(
     DEFAULTED_FIELDS.with(|fields| fields.borrow_mut().clear());
     CONSTANTS.with(|constants| constants.borrow_mut().clear());
     CONSTANT_USES.with(|uses| uses.borrow_mut().clear());
+    METHODS.with(|methods| methods.borrow_mut().clear());
     CONTEXTUAL_VARIANTS.with(|variants| variants.borrow_mut().clear());
+    let alone;
+    let program = if program.linked {
+        program
+    } else {
+        alone = names::link_alone(program).map_err(|diagnostics| {
+            diagnostics
+                .into_iter()
+                .map(|diagnostic| LocatedDiagnostic { file: None, diagnostic })
+                .collect::<Vec<_>>()
+        })?;
+        &alone
+    };
     let with_option;
     let program = if declares_type(program, "Option") {
         program
@@ -102,9 +121,9 @@ fn check_with_stats(
         with_option = with_option_enum(program);
         &with_option
     };
-    let mut desugared = program.clone();
-    desugar_builtin_methods(&mut desugared);
-    let mut program = match monomorphize(&desugared) {
+    let mut layout_errors = Vec::new();
+    let layouts = layouts(program, &mut layout_errors);
+    let mut program = match monomorphize(program, &layouts) {
         Ok(program) => program,
         Err(errors) => {
             return Err(errors
@@ -117,7 +136,7 @@ fn check_with_stats(
         }
     };
     let mut signatures = signatures(&program, &mut errors);
-    let layouts = layouts(&program, &mut errors);
+    errors.extend(layout_errors);
     for name in layouts.keys() {
         signatures.remove(&format!("{name}__all"));
         signatures.remove(&format!("{name}__filter"));
@@ -319,6 +338,19 @@ fn check_with_stats(
         }
         error_files.resize(errors.len(), Some(function.file.clone()));
     }
+    // What follows goes by the names of functions, so methods get theirs first.
+    let methods = METHODS.with(|methods| std::mem::take(&mut *methods.borrow_mut()));
+    for function in &mut program.functions {
+        visit_exprs_post_mut(&mut function.body, &mut |expression| {
+            let address = expression as *const Expr as usize;
+            if let Expr::Call { name, method, .. } = expression
+                && let Some(Some(function)) = methods.get(&address)
+            {
+                name.clone_from(function);
+                *method = false;
+            }
+        });
+    }
     // Generate the helpers checked code asked for, as Xenith source: a JSON
     // encoder for each type json_encode is given, a decoder for each that
     // json_decode makes, and a concatenation for each element type `+` joins lists of. They are checked like any other
@@ -411,6 +443,7 @@ fn check_with_stats(
                             let right = std::mem::replace(&mut **right, Expr::Null);
                             *expression = Expr::Call {
                                 name: concat_name(element),
+                                method: false,
                                 type_arguments: Vec::new(),
                                 arguments: vec![left, right],
                                 span: *span,
@@ -485,35 +518,7 @@ fn function_fingerprint(function: &Function) -> String {
 /// Expand generic functions at their call sites before the ordinary checker and
 /// native backend see them. Native code generation therefore only ever receives
 /// concrete signatures and does not need a runtime type system.
-/// `items.map(f)` is `map(items, f)`. The parser writes a call on a name as
-/// `items__map`, which the checker resolves for user functions; for built-in
-/// operations such as `map`, `filter`, `append` and `flat_map`, a call on a
-/// parameter or local becomes the plain call here.
-fn desugar_builtin_methods(program: &mut Program) {
-    let user_functions: HashSet<String> = program.functions.iter().map(|function| function.name.clone()).collect();
-    for function in &mut program.functions {
-        let mut locals: HashSet<String> = function.params.iter().map(|param| param.name.clone()).collect();
-        super::project::bound_names(&mut function.body, &mut locals);
-        visit_statement_roots_mut(&mut function.body, &mut |root| {
-            visit_expr_post_mut(root, &mut |expression| {
-                let Expr::Call { name, arguments, .. } = expression else {
-                    return;
-                };
-                let Some((receiver, method)) = name.split_once("__") else {
-                    return;
-                };
-                if !locals.contains(receiver) || user_functions.contains(method) || !super::analyzer::is_identifier(method) {
-                    return;
-                }
-                let receiver = Expr::Name(receiver.to_owned());
-                *name = method.to_owned();
-                arguments.insert(0, receiver);
-            });
-        });
-    }
-}
-
-fn monomorphize(program: &Program) -> Result<Program, Vec<Diagnostic>> {
+fn monomorphize(program: &Program, layouts: &HashMap<String, StructLayout>) -> Result<Program, Vec<Diagnostic>> {
     let generic: HashMap<_, _> = program
         .functions
         .iter()
@@ -523,6 +528,7 @@ fn monomorphize(program: &Program) -> Result<Program, Vec<Diagnostic>> {
     if generic.is_empty() {
         return Ok(program.clone());
     }
+    INFERENCE_LAYOUTS.with(|known| known.borrow_mut().clone_from(layouts));
     let mut signatures = HashMap::new();
     for f in &program.functions {
         signatures.insert(
@@ -797,6 +803,59 @@ fn has_managed_enum_payload(ty: &Type, layouts: &HashMap<String, StructLayout>) 
         && managed(ty, layouts)
 }
 
+thread_local! {
+    /// The fields of structs, while the types of generic functions are worked out.
+    static INFERENCE_LAYOUTS: std::cell::RefCell<HashMap<String, StructLayout>> =
+        std::cell::RefCell::new(HashMap::new());
+    /// The functions that calls turned out to be, where that depends on types: methods, and
+    /// names that a variable has too. By node address. A method on the
+    /// result of another would otherwise be worked out again for each one after it.
+    static METHODS: std::cell::RefCell<HashMap<usize, Option<String>>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+/// Whether the compiler itself provides a function or type of this name.
+pub(super) fn is_builtin(name: &str) -> bool {
+    matches!(
+        name,
+        "echo" | "len" | "append" | "remove" | "contains" | "map" | "filter" | "find" | "reduce"
+            | "flat_map" | "range" | "json_encode" | "json_decode" | "bytes" | "string" | "Error"
+    ) || conversion(name).is_some()
+        || host_result(name).is_some()
+}
+
+/// The function that `value.name(...)` calls, for a value of type `receiver`: one that the
+/// file can use, one that the module declaring the type exports, or a built-in. `name` is
+/// what the file knows the function as.
+fn method_of(
+    name: &str,
+    receiver: Option<&Type>,
+    signatures: &HashMap<String, FunctionSignature>,
+) -> Option<String> {
+    let Some(receiver) = receiver else {
+        return signatures.contains_key(name).then(|| name.to_owned());
+    };
+    let takes = |function: &str| {
+        signatures
+            .get(function)
+            .and_then(|signature| signature.parameters.first())
+            .is_some_and(|parameter| unify_generic(parameter, receiver, &mut HashMap::new()))
+    };
+    if takes(name) {
+        return Some(name.to_owned());
+    }
+    let plain = names::plain(name);
+    let functions = names::in_modules_of(receiver, plain);
+    if let Some(function) = functions.into_iter().find(|name| takes(name)) {
+        return Some(function);
+    }
+    if is_builtin(plain) {
+        return Some(plain.to_owned());
+    }
+    // It doesn't fit, which gives a better message than that there is none.
+    signatures.contains_key(name).then(|| name.to_owned())
+}
+
 fn infer_generic_expr(
     expr: &Expr,
     env: &HashMap<String, Type>,
@@ -835,22 +894,40 @@ fn infer_generic_expr(
             Type::Bytes => Some(Type::I32),
             _ => None,
         },
-        Expr::Call { name, type_arguments, .. } => signatures
+        Expr::Call { name, method, type_arguments, arguments, .. } => {
+            let mut name = name.clone();
+            if *method {
+                let receiver = infer_generic_expr(arguments.first()?, env, signatures);
+                name = method_of(&name, receiver.as_ref(), signatures).unwrap_or(name);
+            }
+            let name = name.as_str();
+            if let Some(Type::Function(_, result)) = env.get(names::plain(name)) {
+                return Some((**result).clone());
+            }
+            if matches!(name, "append" | "filter") {
+                return infer_generic_expr(arguments.first()?, env, signatures);
+            }
+            signatures
             .get(name)
-            .or_else(|| {
-                // A method: `request__param` is `param(request, ...)`.
-                let (receiver, method) = name.split_once("__")?;
-                env.get(receiver).and_then(|_| signatures.get(method))
-            })
             .map(|s| s.result.clone())
             .or_else(|| type_arguments.first().filter(|_| name == "json_decode").cloned())
             .or_else(|| conversion(name))
-            .or_else(|| host_result(name)),
+            .or_else(|| host_result(name))
+        }
         Expr::StructLiteral { name, .. }
         | Expr::EnumVariant {
             enum_name: name, ..
         } => Some(Type::Named(name.clone())),
-        Expr::Field { .. } => None,
+        Expr::Field { base, name } => {
+            let Type::Named(structure) = infer_generic_expr(base, env, signatures)? else {
+                return None;
+            };
+            INFERENCE_LAYOUTS.with(|layouts| {
+                let layouts = layouts.borrow();
+                let fields = &layouts.get(&structure)?.fields;
+                Some(fields.iter().find(|(field, _)| field == name)?.1.clone())
+            })
+        }
         Expr::Conditional { then, .. } => infer_generic_expr(then, env, signatures),
         Expr::Neg(e) | Expr::Not(e) => infer_generic_expr(e, env, signatures),
         Expr::Logical(_, _, _) | Expr::Compare(_, _, _) => Some(Type::Bool),
@@ -1450,11 +1527,27 @@ fn specialize_expr(
         ),
         Expr::Call {
             name,
+            method,
             type_arguments,
             arguments,
             span,
         } => {
             let mut type_arguments = type_arguments.clone();
+            let variable = names::plain(name).to_owned();
+            let is_variable = matches!(env.get(&variable), Some(Type::Function(..)));
+            let chosen = if is_variable {
+                Some(variable)
+            } else {
+                method.then(|| {
+                // Its own calls have to be specialized for its type to be known.
+                let receiver = specialize_expr(
+                    arguments.first()?, env, generic, signatures, cache, generated, &mut Vec::new(),
+                );
+                let receiver = infer_generic_expr(&receiver, env, signatures);
+                method_of(name, receiver.as_ref(), signatures)
+            }).flatten()
+            };
+            let name = chosen.as_ref().unwrap_or(name);
             let expected_parameters = signatures
                 .get(name)
                 .map(|signature| signature.parameters.clone());
@@ -1497,31 +1590,12 @@ fn specialize_expr(
                     generated,
                     errors,
                 )
-            } else if let Some((receiver, method)) = name.split_once("__") {
-                if generic.contains_key(method) {
-                    let mut method_arguments = Vec::with_capacity(arguments.len() + 1);
-                    method_arguments.push(Expr::Name(receiver.to_owned()));
-                    method_arguments.extend(arguments.iter().cloned());
-                    let specialized = specialize_call(
-                        method,
-                        &std::mem::take(&mut type_arguments),
-                        &method_arguments,
-                        env,
-                        generic,
-                        signatures,
-                        cache,
-                        generated,
-                        errors,
-                    );
-                    format!("{receiver}__{specialized}")
-                } else {
-                    name.clone()
-                }
             } else {
                 name.clone()
             };
             Expr::Call {
                 name,
+                method: *method,
                 type_arguments,
                 arguments,
                 span: *span,
@@ -3643,10 +3717,48 @@ fn expr(
             }),
         Expr::Call {
             name,
+            method,
             type_arguments,
             arguments,
             ..
         } => {
+            let address = expression as *const Expr as usize;
+            let variable = names::plain(name);
+            let chosen;
+            let name = if matches!(names.get(variable), Some((Type::Function(..), _))) {
+                chosen = variable.to_owned();
+                METHODS.with(|methods| methods.borrow_mut().insert(address, Some(chosen.clone())));
+                &chosen
+            } else if *method {
+                let known = METHODS.with(|methods| methods.borrow().get(&address).cloned());
+                let found = known.unwrap_or_else(|| {
+                    // The receiver is checked again as an argument, which reports its errors.
+                    let receiver = expr(&arguments[0], names, signatures, layouts, &mut Vec::new());
+                    let found = method_of(name, receiver.as_ref(), signatures);
+                    METHODS.with(|methods| methods.borrow_mut().insert(address, found.clone()));
+                    if let (None, Some(receiver)) = (&found, receiver) {
+                        errors.push(Diagnostic {
+                            message: format!(
+                                "no function `{}` for `{}`",
+                                names::plain(name),
+                                super::analyzer::display_type(&receiver)
+                            ),
+                            span: None,
+                        });
+                    }
+                    found
+                });
+                let Some(found) = found else {
+                    for argument in arguments {
+                        expr(argument, names, signatures, layouts, errors);
+                    }
+                    return None;
+                };
+                chosen = found;
+                &chosen
+            } else {
+                name
+            };
             // Those of generic functions are gone by now.
             if !type_arguments.is_empty() && (name != "json_decode" || signatures.contains_key(name)) {
                 errors.push(Diagnostic {
@@ -4174,53 +4286,6 @@ fn expr(
                     return Some(Type::Bool);
                 }
                 let Some(signature) = signatures.get(name) else {
-                    if let Some((receiver, method)) = name.split_once("__") {
-                        if let (Some((receiver_type, _)), Some(method_signature)) =
-                            (names.get(receiver), signatures.get(method))
-                        {
-                            let mut argument_types = vec![Some(receiver_type.clone())];
-                            // The receiver is parameter 0.
-                            argument_types.extend(arguments.iter().enumerate().map(
-                                |(index, argument)| {
-                                    expect_type(
-                                        argument,
-                                        method_signature.parameters.get(index + 1),
-                                        names,
-                                        signatures,
-                                        layouts,
-                                        errors,
-                                    )
-                                },
-                            ));
-                            if argument_types.len() != method_signature.parameters.len() {
-                                errors.push(Diagnostic {
-                                    message: format!(
-                                        "method `{method}` expects {} arguments including receiver",
-                                        method_signature.parameters.len()
-                                    ),
-                                    span: None,
-                                });
-                            }
-                            for (index, (actual, expected)) in argument_types
-                                .iter()
-                                .zip(&method_signature.parameters)
-                                .enumerate()
-                            {
-                                if *actual != Some(expected.clone()) {
-                                    errors.push(Diagnostic {
-                                        message: format!(
-                                            "argument {} to method `{method}` has type `{}`, but the parameter expects `{}`",
-                                            index + 1,
-                                            display_optional_type(actual.as_ref()),
-                                            super::analyzer::display_type(expected),
-                                        ),
-                                        span: arguments.get(index).and_then(expression_span),
-                                    });
-                                }
-                            }
-                            return Some(method_signature.result.clone());
-                        }
-                    }
                     errors.push(Diagnostic {
                         message: format!("unknown function `{name}`"),
                         span: None,
@@ -4328,18 +4393,6 @@ fn expr(
                 }
             }
             Some(Type::Named(name.clone()))
-        }
-        // `settings.TERMINAL`, a constant from a namespace import.
-        Expr::Field { base, name }
-            if matches!(unlocated(base), Expr::Name(namespace) if !names.contains_key(namespace))
-                && constant_use(expression, &format!("{}__{name}", root_name(base).unwrap_or_default())).is_some() =>
-        {
-            CONSTANTS.with(|constants| {
-                constants
-                    .borrow()
-                    .get(&format!("{}__{name}", root_name(base).unwrap_or_default()))
-                    .map(|(ty, _)| ty.clone())
-            })
         }
         Expr::Field { base, name } => match expr(base, names, signatures, layouts, errors) {
             Some(Type::Named(structure)) => layouts
@@ -4692,9 +4745,6 @@ fn constant_value(expression: &Expr, variants: &HashSet<String>, constants: &Has
     let constant = |expression: &Expr| constant_value(expression, variants, constants);
     match unlocated(expression) {
         Expr::Name(name) if constants.contains(name) => true,
-        Expr::Field { base, name } => {
-            root_name(base).is_some_and(|namespace| constants.contains(&format!("{namespace}__{name}")))
-        }
         Expr::Call { name, arguments, .. } => variants.contains(name) && arguments.iter().all(constant),
         Expr::Neg(inner) => constant(inner),
         Expr::Binary(left, _, right, _) => constant(left) && constant(right),
@@ -4722,7 +4772,8 @@ fn struct_literal_keys(pairs: &[(Expr, Expr)]) -> Option<Vec<String>> {
     pairs
         .iter()
         .map(|(key, _)| match unlocated(key) {
-            Expr::Name(name) => Some(name.clone()),
+            // One that is also in scope stands for a declaration by now.
+            Expr::Name(name) => Some(names::plain(name).to_owned()),
             _ => None,
         })
         .collect()
@@ -5741,11 +5792,8 @@ fn collect_expr_names(expression: &Expr, names: &mut HashSet<String>) {
             names.extend(inside);
         }
         Expr::Call { name, arguments, .. } => {
-            // A closure in a variable, or the receiver in `receiver.function()`.
+            // A closure in a variable.
             names.insert(name.clone());
-            if let Some((receiver, _)) = name.split_once("__") {
-                names.insert(receiver.to_owned());
-            }
             for argument in arguments {
                 collect_expr_names(argument, names);
             }

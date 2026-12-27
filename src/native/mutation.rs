@@ -34,7 +34,6 @@ impl Mutating {
 }
 
 struct Functions {
-    all: HashSet<String>,
     mutating: HashMap<String, Mutating>,
 }
 
@@ -52,33 +51,18 @@ impl Functions {
             })
             .collect();
         Self {
-            all: functions.iter().map(|function| function.name.clone()).collect(),
             mutating,
         }
-    }
-
-    /// The function with `mut` parameters that a call reaches, and the receiver when it
-    /// is written as `receiver.function()`.
-    fn called<'a>(&self, name: &'a str) -> Option<(&'a str, Option<&'a str>, &Mutating)> {
-        if self.all.contains(name) {
-            return Some((name, None, self.mutating.get(name)?));
-        }
-        let (receiver, method) = name.split_once("__")?;
-        Some((method, Some(receiver), self.mutating.get(method)?))
     }
 
     fn call(&self, expression: &Expr) -> Option<Call> {
         let Expr::Call { name, arguments, span, .. } = unlocated(expression) else {
             return None;
         };
-        let (name, receiver, mutating) = self.called(name)?;
+        let mutating = self.mutating.get(name)?;
         Some(Call {
             name: name.to_owned(),
-            arguments: receiver
-                .map(|receiver| Expr::Name(receiver.to_owned()))
-                .into_iter()
-                .chain(arguments.iter().cloned())
-                .collect(),
+            arguments: arguments.clone(),
             span: *span,
             mutating: mutating.clone(),
         })
@@ -470,6 +454,7 @@ impl Writer<'_> {
         let changed = call.changed();
         let result = Expr::Call {
             name: call.name,
+            method: false,
             type_arguments: Vec::new(),
             arguments: call.arguments,
             span: call.span,

@@ -1,9 +1,10 @@
 use super::{
     NativeError,
-    syntax::{self, Diagnostic, Enum, Expr, Function, Program, Stmt, Struct, Type},
+    names::{self, Module},
+    syntax::{self, Diagnostic, Program},
 };
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     fs,
     path::{Path, PathBuf},
 };
@@ -59,21 +60,28 @@ fn load_program_inner(
     if !main_path.is_file() && !source_overrides.contains_key(main_path) {
         return Err(NativeError::NotImplemented("missing src/main.xen".into()));
     }
-    let mut visiting = HashSet::new();
-    let mut loaded = HashSet::new();
-    let mut cache = HashMap::new();
-    let mut stack = Vec::new();
-    let mut paths = Vec::new();
-    let program = load_module(
-        main_path,
-        true,
-        &mut visiting,
-        &mut loaded,
-        &mut cache,
-        &mut stack,
-        &mut paths,
+    let mut loader = Loader {
         source_overrides,
-    )?;
+        modules: Vec::new(),
+        positions: HashMap::new(),
+        stack: Vec::new(),
+    };
+    loader.load(main_path)?;
+    let paths = loader
+        .modules
+        .iter()
+        .map(|module| module.path.clone())
+        .filter(|path| !path.to_string_lossy().starts_with("std::"))
+        .collect();
+    let sources: Vec<_> = loader
+        .modules
+        .iter()
+        .map(|module| (module.path.clone(), module.source.clone()))
+        .collect();
+    let program = names::link(loader.modules).map_err(|failure| {
+        let (path, source) = sources[failure.module].clone();
+        NativeError::diagnostics(path, source, failure.diagnostics)
+    })?;
     Ok((program, paths))
 }
 
@@ -193,833 +201,80 @@ fn dependency_directory(path: &str, manifest_directory: &Path, home: Option<&Pat
     }
 }
 
-fn load_module(
-    path: &Path,
-    root: bool,
-    visiting: &mut HashSet<PathBuf>,
-    loaded: &mut HashSet<PathBuf>,
-    cache: &mut HashMap<PathBuf, Program>,
-    stack: &mut Vec<PathBuf>,
-    paths: &mut Vec<PathBuf>,
-    source_overrides: &HashMap<PathBuf, String>,
-) -> Result<Program, NativeError> {
-    let is_standard = path.to_string_lossy().starts_with("std::");
-    let path = if is_standard {
-        path.to_path_buf()
-    } else {
-        path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
-    };
-    if let Some(program) = cache.get(&path) {
-        return Ok(program.clone());
-    }
-    if !visiting.insert(path.clone()) {
-        let mut chain: Vec<String> = stack
-            .iter()
-            .map(|item| item.display().to_string())
-            .collect();
-        chain.push(path.display().to_string());
-        return Err(NativeError::diagnostics(
-            path,
-            String::new(),
-            vec![Diagnostic {
-                message: format!("circular native module import: {}", chain.join(" -> ")),
-                span: None,
-            }],
-        ));
-    }
-    stack.push(path.clone());
-    let source = if is_standard {
-        let path_name = path.to_string_lossy();
-        let name = path_name.trim_start_matches("std::");
-        standard_native_source(name)
-            .ok_or_else(|| {
-                NativeError::NotImplemented(format!("unknown standard module `{name}`"))
-            })?
-            .to_string()
-    } else if let Some(source) = source_overrides.get(&path) {
-        source.clone()
-    } else {
-        fs::read_to_string(&path).map_err(NativeError::io)?
-    };
-    let mut parsed = parse_module(&path, &source)
-        .map_err(|e| NativeError::diagnostics(path.clone(), source.clone(), e))?;
-    if !root {
-        keep_private_declarations(&mut parsed, &path);
-    }
-    let mut structs = Vec::new();
-    let mut enums = Vec::new();
-    let mut functions = Vec::new();
-    let mut constants: Vec<syntax::Constant> = Vec::new();
-    let mut imported_names = HashSet::new();
-    let mut imported_namespaces = HashSet::new();
-    let mut standard_types = Vec::new();
-    for import in &parsed.imports {
-        let imported_path = if import.path.starts_with("std::") {
-            PathBuf::from(&import.path)
+/// Reads the files of a program, each after the modules that it imports.
+struct Loader<'a> {
+    source_overrides: &'a HashMap<PathBuf, String>,
+    modules: Vec<Module>,
+    /// Where each module is in `modules`.
+    positions: HashMap<PathBuf, usize>,
+    /// The files being read, each imported by the one before it.
+    stack: Vec<PathBuf>,
+}
+
+impl Loader<'_> {
+    fn load(&mut self, path: &Path) -> Result<usize, NativeError> {
+        let standard = path.to_str().and_then(|path| path.strip_prefix("std::"));
+        let path = match standard {
+            Some(_) => path.to_path_buf(),
+            None => path.canonicalize().unwrap_or_else(|_| path.to_path_buf()),
+        };
+        if let Some(position) = self.positions.get(&path) {
+            return Ok(*position);
+        }
+        if self.stack.contains(&path) {
+            let chain: Vec<String> =
+                self.stack.iter().chain([&path]).map(|item| item.display().to_string()).collect();
+            let message = format!("circular native module import: {}", chain.join(" -> "));
+            return Err(NativeError::diagnostics(
+                path,
+                String::new(),
+                vec![Diagnostic {
+                    message,
+                    span: None,
+                }],
+            ));
+        }
+        let source = if let Some(name) = standard {
+            standard_native_source(name)
+                .ok_or_else(|| {
+                    NativeError::NotImplemented(format!("unknown standard module `{name}`"))
+                })?
+                .to_string()
+        } else if let Some(source) = self.source_overrides.get(&path) {
+            source.clone()
         } else {
-            resolve_import(&path, &import.path).map_err(|message| {
-                NativeError::diagnostics(
-                    path.clone(),
-                    source.clone(),
-                    vec![Diagnostic {
+            fs::read_to_string(&path).map_err(NativeError::io)?
+        };
+        let program = parse_module(&path, &source)
+            .map_err(|errors| NativeError::diagnostics(path.clone(), source.clone(), errors))?;
+
+        self.stack.push(path.clone());
+        let mut imports = Vec::new();
+        for import in &program.imports {
+            let imported = if import.path.starts_with("std::") {
+                PathBuf::from(&import.path)
+            } else {
+                resolve_import(&path, &import.path).map_err(|message| {
+                    let problem = Diagnostic {
                         message,
                         span: None,
-                    }],
-                )
-            })?
-        };
-        let dependency = load_module(
-            &imported_path,
-            false,
-            visiting,
-            loaded,
-            cache,
-            stack,
-            paths,
-            source_overrides,
-        )?;
-        if let Some(namespace) = &import.namespace {
-            if !imported_namespaces.insert(namespace.clone()) {
-                return Err(NativeError::diagnostics(
-                    path.clone(),
-                    source.clone(),
-                    vec![Diagnostic {
-                        message: format!("duplicate import namespace `{namespace}`"),
-                        span: None,
-                    }],
-                ));
-            }
-            let exported_functions: HashSet<String> = dependency
-                .functions
-                .iter()
-                .filter(|item| item.exported)
-                .map(|item| item.name.clone())
-                .collect();
-            let exported_constants: HashSet<String> = dependency
-                .constants
-                .iter()
-                .filter(|item| item.exported)
-                .map(|item| item.name.clone())
-                .collect();
-            let exported_types: HashSet<String> = dependency
-                .structs
-                .iter()
-                .filter(|item| item.exported)
-                .map(|item| item.name.clone())
-                .chain(
-                    dependency
-                        .enums
-                        .iter()
-                        .filter(|item| item.exported)
-                        .map(|item| item.name.clone()),
-                )
-                .collect();
-            let exported_values = exported_constants.union(&exported_functions).cloned().collect();
-            for function in dependency.functions.iter().filter(|item| item.exported) {
-                let mut function = namespace_function(
-                    function.clone(),
-                    namespace,
-                    &exported_functions,
-                    &exported_types,
-                );
-                rename_values(&mut function, namespace, &exported_values);
-                functions.push(function);
-            }
-            for structure in dependency.structs.iter().filter(|item| item.exported) {
-                structs.push(namespace_struct(
-                    structure.clone(),
-                    namespace,
-                    &exported_types,
-                ));
-            }
-            for enumeration in dependency.enums.iter().filter(|item| item.exported) {
-                enums.push(namespace_enum(
-                    enumeration.clone(),
-                    namespace,
-                    &exported_types,
-                ));
-            }
-            for constant in dependency.constants.iter().filter(|item| item.exported) {
-                let mut constant = constant.clone();
-                constant.name = qualified_name(namespace, &constant.name);
-                namespace_type(&mut constant.ty, namespace, &exported_types);
-                namespace_expr(&mut constant.value, namespace, &HashSet::new(), &exported_types);
-                rename_constants_in_value(&mut constant.value, namespace, &exported_constants);
-                constants.push(constant);
-            }
-            continue;
+                    };
+                    NativeError::diagnostics(path.clone(), source.clone(), vec![problem])
+                })?
+            };
+            imports.push(self.load(&imported)?);
         }
-        for name in &import.names {
-            if !imported_names.insert(name.local.clone()) {
-                return Err(NativeError::diagnostics(
-                    path.clone(),
-                    source.clone(),
-                    vec![Diagnostic {
-                        message: format!("ambiguous imported name `{}`", name.local),
-                        span: None,
-                    }],
-                ));
-            }
-            let function = dependency
-                .functions
-                .iter()
-                .find(|f| f.name == name.original && f.exported)
-                .cloned();
-            let structure = dependency
-                .structs
-                .iter()
-                .find(|s| s.name == name.original && s.exported)
-                .cloned();
-            let enumeration = dependency
-                .enums
-                .iter()
-                .find(|e| e.name == name.original && e.exported)
-                .cloned();
-            if let Some(position) = dependency
-                .constants
-                .iter()
-                .position(|c| c.name == name.original && c.exported)
-            {
-                // A constant may use the ones declared before it, so those come first,
-                // as they would through a namespace import.
-                for earlier in dependency.constants[..position].iter().filter(|item| item.exported) {
-                    if !constants.iter().any(|item| item.name == earlier.name) {
-                        constants.push(earlier.clone());
-                    }
-                }
-                let mut constant = dependency.constants[position].clone();
-                constant.name = name.local.clone();
-                if !constants.iter().any(|existing| {
-                    existing.name == constant.name
-                        && existing.file == constant.file
-                        && existing.span.start == constant.span.start
-                }) {
-                    constants.push(constant);
-                }
-                continue;
-            }
-            match (function, structure, enumeration) {
-                // A diamond, where this file and a module it imports both
-                // import the same declaration, brings it in twice: once here
-                // and once through that module's transitive exports. The same
-                // declaration under the same name is one declaration, not a
-                // duplicate; a different one under that name still is.
-                (Some(mut f), None, None) => {
-                    f.name = name.local.clone();
-                    if !functions.iter().any(|existing| {
-                        existing.name == f.name
-                            && existing.file == f.file
-                            && existing.span.start == f.span.start
-                    }) {
-                        functions.push(f)
-                    }
-                }
-                (None, Some(mut s), None) => {
-                    s.name = name.local.clone();
-                    let declaration = format!("{s:?}");
-                    if !structs.iter().any(|existing| format!("{existing:?}") == declaration) {
-                        structs.push(s)
-                    }
-                }
-                (None, None, Some(mut e)) => {
-                    e.name = name.local.clone();
-                    let declaration = format!("{e:?}");
-                    if !enums.iter().any(|existing| format!("{existing:?}") == declaration) {
-                        enums.push(e)
-                    }
-                }
-                _ => {
-                    return Err(NativeError::diagnostics(
-                        path.clone(),
-                        source.clone(),
-                        vec![Diagnostic {
-                            message: format!(
-                                "module `{}` does not export `{}`",
-                                import.path, name.original
-                            ),
-                            span: None,
-                        }],
-                    ));
-                }
-            }
-        }
-        // Imported declarations may themselves call or reference exported
-        // declarations from a source-file dependency. Keep those original
-        // names in the flattened native program so transitive imports
-        // type-check without making every standard-library helper visible at
-        // the root import site.
-        if !import.path.starts_with("std::") {
-            for function in dependency.functions.iter().filter(|item| item.exported) {
-                if !functions.iter().any(|item| item.name == function.name) {
-                    functions.push(function.clone());
-                }
-            }
-            for structure in dependency.structs.iter().filter(|item| item.exported) {
-                if !structs.iter().any(|item| item.name == structure.name) {
-                    structs.push(structure.clone());
-                }
-            }
-            for enumeration in dependency.enums.iter().filter(|item| item.exported) {
-                if !enums.iter().any(|item| item.name == enumeration.name) {
-                    enums.push(enumeration.clone());
-                }
-            }
-            for constant in dependency.constants.iter().filter(|item| item.exported) {
-                if !constants.iter().any(|item| item.name == constant.name) {
-                    constants.push(constant.clone());
-                }
-            }
-        } else {
-            let wanted: HashSet<&str> =
-                import.names.iter().map(|name| name.original.as_str()).collect();
-            standard_types.push(signature_types(&dependency, &wanted));
-        }
-    }
-    // A standard function brings the types it takes and returns, so they don't have
-    // to be imported to call it. Types that this file imports or declares come first.
-    for (more_structs, more_enums) in standard_types {
-        for structure in more_structs {
-            let taken = structs.iter().chain(&parsed.structs).any(|item| item.name == structure.name)
-                || enums.iter().chain(&parsed.enums).any(|item| item.name == structure.name);
-            if !taken {
-                structs.push(structure);
-            }
-        }
-        for enumeration in more_enums {
-            let taken = structs.iter().chain(&parsed.structs).any(|item| item.name == enumeration.name)
-                || enums.iter().chain(&parsed.enums).any(|item| item.name == enumeration.name);
-            if !taken {
-                enums.push(enumeration);
-            }
-        }
-    }
-    if root {
-        structs.extend(parsed.structs);
-        enums.extend(parsed.enums);
-        functions.extend(parsed.functions);
-        constants.extend(parsed.constants);
-    } else {
-        structs.extend(parsed.structs.into_iter().filter(|item| item.exported));
-        enums.extend(parsed.enums.into_iter().filter(|item| item.exported));
-        functions.extend(parsed.functions.into_iter().filter(|item| item.exported));
-        constants.extend(parsed.constants.into_iter().filter(|item| item.exported));
-    }
-    visiting.remove(&path);
-    stack.pop();
-    if loaded.insert(path.clone()) && !is_standard {
-        paths.push(path.clone());
-    }
-    let program = Program {
-        file: parsed.file,
-        source: String::new(),
-        imports: vec![],
-        structs,
-        enums,
-        functions,
-        constants,
-    };
-    cache.insert(path, program.clone());
-    Ok(program)
-}
+        self.stack.pop();
 
-/// The types that the wanted functions and structs of a module mention, and the types
-/// those mention in turn.
-fn signature_types(module: &Program, wanted: &HashSet<&str>) -> (Vec<Struct>, Vec<Enum>) {
-    let mut names = HashSet::new();
-    for function in module.functions.iter().filter(|item| wanted.contains(item.name.as_str())) {
-        function.params.iter().for_each(|parameter| type_names(&parameter.ty, &mut names));
-        type_names(&function.result, &mut names);
-    }
-    for structure in module.structs.iter().filter(|item| wanted.contains(item.name.as_str())) {
-        structure.fields.iter().for_each(|field| type_names(&field.ty, &mut names));
-    }
-    loop {
-        let before = names.len();
-        for structure in module.structs.iter().filter(|item| names.contains(&item.name)).collect::<Vec<_>>() {
-            structure.fields.iter().for_each(|field| type_names(&field.ty, &mut names));
-        }
-        for enumeration in module.enums.iter().filter(|item| names.contains(&item.name)).collect::<Vec<_>>() {
-            enumeration.variants.iter().flat_map(|variant| &variant.payload)
-                .for_each(|payload| type_names(payload, &mut names));
-        }
-        if names.len() == before {
-            break;
-        }
-    }
-    (
-        module.structs.iter().filter(|item| names.contains(&item.name)).cloned().collect(),
-        module.enums.iter().filter(|item| names.contains(&item.name)).cloned().collect(),
-    )
-}
-
-/// Collect the names in a type. `Outcome<i64, JsonError>` is written
-/// `Outcome__i64__JsonError` and gives each part.
-fn type_names(ty: &Type, names: &mut HashSet<String>) {
-    match ty {
-        Type::Named(name) => names.extend(name.split("__").map(str::to_owned)),
-        Type::List(element) => type_names(element, names),
-        Type::Map(key, value) => {
-            type_names(key, names);
-            type_names(value, names);
-        }
-        Type::Tuple(elements) => elements.iter().for_each(|element| type_names(element, names)),
-        Type::Function(parameters, result) => {
-            parameters.iter().for_each(|parameter| type_names(parameter, names));
-            type_names(result, names);
-        }
-        _ => {}
-    }
-}
-
-fn qualified_name(namespace: &str, name: &str) -> String {
-    format!("{namespace}__{name}")
-}
-
-fn namespace_type(ty: &mut Type, namespace: &str, exported_types: &HashSet<String>) {
-    match ty {
-        Type::Named(name) if exported_types.contains(name) => {
-            *name = qualified_name(namespace, name);
-        }
-        Type::Named(name) => {
-            if let Some(base) = exported_types
-                .iter()
-                .filter(|base| name.starts_with(&format!("{base}__")))
-                .max_by_key(|base| base.len())
-            {
-                let suffix = name[base.len() + 2..]
-                    .split("__")
-                    .map(|part| {
-                        if exported_types.contains(part) {
-                            qualified_name(namespace, part)
-                        } else {
-                            part.to_owned()
-                        }
-                    })
-                    .collect::<Vec<_>>()
-                    .join("__");
-                *name = format!("{}__{suffix}", qualified_name(namespace, base));
-            }
-        }
-        Type::List(element) => namespace_type(element, namespace, exported_types),
-        Type::Map(key, value) => {
-            namespace_type(key, namespace, exported_types);
-            namespace_type(value, namespace, exported_types);
-        }
-        Type::Tuple(elements) => {
-            for element in elements {
-                namespace_type(element, namespace, exported_types);
-            }
-        }
-        Type::Function(parameters, result) => {
-            for parameter in parameters {
-                namespace_type(parameter, namespace, exported_types);
-            }
-            namespace_type(result, namespace, exported_types);
-        }
-        _ => {}
-    }
-}
-
-fn namespace_struct(
-    mut structure: Struct,
-    namespace: &str,
-    exported_types: &HashSet<String>,
-) -> Struct {
-    structure.name = qualified_name(namespace, &structure.name);
-    for field in &mut structure.fields {
-        namespace_type(&mut field.ty, namespace, exported_types);
-        // A default is a constant, so it names types and enum variants but
-        // never functions.
-        if let Some(default) = &mut field.default {
-            namespace_expr(default, namespace, &HashSet::new(), exported_types);
-        }
-    }
-    structure
-}
-
-fn namespace_enum(
-    mut enumeration: Enum,
-    namespace: &str,
-    exported_types: &HashSet<String>,
-) -> Enum {
-    enumeration.name = qualified_name(namespace, &enumeration.name);
-    for variant in &mut enumeration.variants {
-        for payload in &mut variant.payload {
-            namespace_type(payload, namespace, exported_types);
-        }
-    }
-    enumeration
-}
-
-fn namespace_function(
-    mut function: Function,
-    namespace: &str,
-    exported_functions: &HashSet<String>,
-    exported_types: &HashSet<String>,
-) -> Function {
-    function.name = qualified_name(namespace, &function.name);
-    for parameter in &mut function.params {
-        namespace_type(&mut parameter.ty, namespace, exported_types);
-    }
-    namespace_type(&mut function.result, namespace, exported_types);
-    namespace_statements(
-        &mut function.body,
-        namespace,
-        exported_functions,
-        exported_types,
-    );
-    function
-}
-
-fn namespace_statements(
-    statements: &mut [Stmt],
-    namespace: &str,
-    exported_functions: &HashSet<String>,
-    exported_types: &HashSet<String>,
-) {
-    for statement in statements {
-        match statement {
-            Stmt::While { condition, body } => {
-                namespace_expr(condition, namespace, exported_functions, exported_types);
-                namespace_statements(body, namespace, exported_functions, exported_types);
-            }
-            Stmt::For {
-                init,
-                condition,
-                step,
-                body,
-            } => {
-                namespace_statements(
-                    std::slice::from_mut(init.as_mut()),
-                    namespace,
-                    exported_functions,
-                    exported_types,
-                );
-                namespace_expr(condition, namespace, exported_functions, exported_types);
-                namespace_statements(
-                    std::slice::from_mut(step.as_mut()),
-                    namespace,
-                    exported_functions,
-                    exported_types,
-                );
-                namespace_statements(body, namespace, exported_functions, exported_types);
-            }
-            Stmt::ForIn { iterable, body, .. } => {
-                namespace_expr(iterable, namespace, exported_functions, exported_types);
-                namespace_statements(body, namespace, exported_functions, exported_types);
-            }
-            Stmt::If {
-                condition,
-                then_body,
-                else_body,
-            } => {
-                namespace_expr(condition, namespace, exported_functions, exported_types);
-                namespace_statements(then_body, namespace, exported_functions, exported_types);
-                namespace_statements(else_body, namespace, exported_functions, exported_types);
-            }
-            Stmt::Let { ty, value, .. } => {
-                if let Some(ty) = ty {
-                    namespace_type(ty, namespace, exported_types);
-                }
-                namespace_expr(value, namespace, exported_functions, exported_types);
-            }
-            Stmt::Assign { value, .. } | Stmt::Return(value) | Stmt::Expr(value) => {
-                namespace_expr(value, namespace, exported_functions, exported_types);
-            }
-            Stmt::IndexAssign { base, index, value } => {
-                namespace_expr(base, namespace, exported_functions, exported_types);
-                namespace_expr(index, namespace, exported_functions, exported_types);
-                namespace_expr(value, namespace, exported_functions, exported_types);
-            }
-            Stmt::FieldAssign { target, value } => {
-                namespace_expr(target, namespace, exported_functions, exported_types);
-                namespace_expr(value, namespace, exported_functions, exported_types);
-            }
-            Stmt::Panic { value, .. } => {
-                namespace_expr(value, namespace, exported_functions, exported_types);
-            }
-            Stmt::TryCatch {
-                body, catch_body, ..
-            } => {
-                namespace_statements(body, namespace, exported_functions, exported_types);
-                namespace_statements(catch_body, namespace, exported_functions, exported_types);
-            }
-            Stmt::Stop | Stmt::Skip => {}
-        }
-    }
-}
-
-fn namespace_expr(
-    expression: &mut Expr,
-    namespace: &str,
-    exported_functions: &HashSet<String>,
-    exported_types: &HashSet<String>,
-) {
-    match expression {
-        Expr::Located(inner, _) => {
-            namespace_expr(inner, namespace, exported_functions, exported_types);
-        }
-        Expr::Interpolated(parts, _) => {
-            for part in parts {
-                if let syntax::InterpolationPart::Expr(inner) = part {
-                    namespace_expr(inner, namespace, exported_functions, exported_types);
-                }
-            }
-        }
-        Expr::Int(_, ty, _) => namespace_type(ty, namespace, exported_types),
-        Expr::List(values, _) | Expr::Tuple(values) => {
-            for value in values {
-                namespace_expr(value, namespace, exported_functions, exported_types);
-            }
-        }
-        Expr::Map(entries, _) => {
-            for (key, value) in entries {
-                namespace_expr(key, namespace, exported_functions, exported_types);
-                namespace_expr(value, namespace, exported_functions, exported_types);
-            }
-        }
-        Expr::Closure {
-            params,
-            result,
-            body,
-            ..
-        } => {
-            for parameter in params {
-                namespace_type(&mut parameter.ty, namespace, exported_types);
-            }
-            namespace_type(result, namespace, exported_types);
-            namespace_expr(body, namespace, exported_functions, exported_types);
-        }
-        Expr::Block(statements) => {
-            namespace_statements(statements, namespace, exported_functions, exported_types);
-        }
-        Expr::EnumVariant {
-            enum_name,
-            arguments,
-            ..
-        } => {
-            let mut enum_type = Type::Named(enum_name.clone());
-            namespace_type(&mut enum_type, namespace, exported_types);
-            if let Type::Named(name) = enum_type {
-                *enum_name = name;
-            }
-            for argument in arguments {
-                namespace_expr(argument, namespace, exported_functions, exported_types);
-            }
-        }
-        Expr::Match { subject, arms } => {
-            namespace_expr(subject, namespace, exported_functions, exported_types);
-            for arm in arms {
-                if let Some(enum_name) = &mut arm.enum_name {
-                    let mut enum_type = Type::Named(enum_name.clone());
-                    namespace_type(&mut enum_type, namespace, exported_types);
-                    if let Type::Named(name) = enum_type {
-                        *enum_name = name;
-                    }
-                }
-                namespace_expr(&mut arm.body, namespace, exported_functions, exported_types);
-            }
-        }
-        Expr::Call {
-            name,
-            type_arguments,
-            arguments,
-            ..
-        } => {
-            if exported_functions.contains(name) {
-                *name = qualified_name(namespace, name);
-            }
-            for ty in type_arguments {
-                namespace_type(ty, namespace, exported_types);
-            }
-            for argument in arguments {
-                namespace_expr(argument, namespace, exported_functions, exported_types);
-            }
-        }
-        Expr::StructLiteral { name, fields } => {
-            if exported_types.contains(name) {
-                *name = qualified_name(namespace, name);
-            }
-            for (_, value) in fields {
-                namespace_expr(value, namespace, exported_functions, exported_types);
-            }
-        }
-        Expr::Field { base, .. } => {
-            namespace_expr(base, namespace, exported_functions, exported_types);
-        }
-        Expr::Index { base, index, .. } => {
-            namespace_expr(base, namespace, exported_functions, exported_types);
-            namespace_expr(index, namespace, exported_functions, exported_types);
-        }
-        Expr::Conditional { condition, then, otherwise } => {
-            namespace_expr(condition, namespace, exported_functions, exported_types);
-            namespace_expr(then, namespace, exported_functions, exported_types);
-            namespace_expr(otherwise, namespace, exported_functions, exported_types);
-        }
-        Expr::Neg(value) | Expr::Not(value) => {
-            namespace_expr(value, namespace, exported_functions, exported_types);
-        }
-        Expr::Logical(left, _, right)
-        | Expr::Compare(left, _, right)
-        | Expr::Binary(left, _, right, _) => {
-            namespace_expr(left, namespace, exported_functions, exported_types);
-            namespace_expr(right, namespace, exported_functions, exported_types);
-        }
-        Expr::Float(_)
-        | Expr::Bool(_)
-        | Expr::Null
-        | Expr::String(_)
-        | Expr::Name(_)
-        | Expr::Bytes(_, _) => {}
-    }
-}
-
-/// Rename uses of `values`, constants and functions that aren't called there, in a
-/// function to `namespace__NAME`, except where a parameter or local of the same name
-/// hides them.
-fn rename_values(function: &mut Function, namespace: &str, values: &HashSet<String>) {
-    let mut locals: HashSet<String> = function.params.iter().map(|param| param.name.clone()).collect();
-    bound_names(&mut function.body, &mut locals);
-    let visible: HashSet<&String> = values.iter().filter(|name| !locals.contains(*name)).collect();
-    if visible.is_empty() {
-        return;
-    }
-    super::check::visit_statement_roots_mut(&mut function.body, &mut |root| {
-        super::check::visit_expr_post_mut(root, &mut |expression| {
-            if let Expr::Name(name) = expression
-                && visible.contains(name)
-            {
-                *name = qualified_name(namespace, name);
-            }
+        let position = self.modules.len();
+        self.positions.insert(path.clone(), position);
+        self.modules.push(Module {
+            path,
+            source,
+            program,
+            imports,
         });
-    });
-}
-
-fn rename_constants_in_value(value: &mut Expr, namespace: &str, constants: &HashSet<String>) {
-    super::check::visit_expr_post_mut(value, &mut |expression| {
-        if let Expr::Name(name) = expression
-            && constants.contains(name)
-        {
-            *name = qualified_name(namespace, name);
-        }
-    });
-}
-
-/// Every name a function body binds: locals, loop variables, catch
-/// bindings, closure parameters and match bindings.
-pub(crate) fn bound_names(statements: &mut [Stmt], names: &mut HashSet<String>) {
-    for statement in statements.iter_mut() {
-        match statement {
-            Stmt::Let { name, .. } => {
-                names.insert(name.clone());
-            }
-            Stmt::ForIn { names: bound, body, .. } => {
-                names.extend(bound.iter().cloned());
-                bound_names(body, names);
-            }
-            Stmt::While { body, .. } => bound_names(body, names),
-            Stmt::For { init, step, body, .. } => {
-                bound_names(std::slice::from_mut(init.as_mut()), names);
-                bound_names(std::slice::from_mut(step.as_mut()), names);
-                bound_names(body, names);
-            }
-            Stmt::If { then_body, else_body, .. } => {
-                bound_names(then_body, names);
-                bound_names(else_body, names);
-            }
-            Stmt::TryCatch { body, binding, catch_body } => {
-                names.insert(binding.clone());
-                bound_names(body, names);
-                bound_names(catch_body, names);
-            }
-            _ => {}
-        }
-    }
-    super::check::visit_statement_roots_mut(statements, &mut |root| {
-        super::check::visit_expr_post_mut(root, &mut |expression| match expression {
-            Expr::Closure { params, .. } => names.extend(params.iter().map(|param| param.name.clone())),
-            Expr::Block(statements) => bound_names(statements, names),
-            Expr::Match { arms, .. } => names.extend(arms.iter().filter_map(|arm| arm.binding.clone())),
-            _ => {}
-        });
-    });
-}
-
-/// A library module's private declarations are kept, under names no other
-/// module can write or collide with, and are exported so they travel with
-/// the exported declarations that use them. References inside the module
-/// are renamed to match.
-fn keep_private_declarations(program: &mut Program, path: &Path) {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    path.hash(&mut hasher);
-    let namespace = format!("__private_{:x}", hasher.finish());
-    let values: HashSet<String> = program
-        .functions
-        .iter()
-        .filter(|item| !item.exported)
-        .map(|item| item.name.clone())
-        .collect();
-    let private_constants: HashSet<String> = program
-        .constants
-        .iter()
-        .filter(|item| !item.exported)
-        .map(|item| item.name.clone())
-        .collect();
-    let types: HashSet<String> = program
-        .structs
-        .iter()
-        .filter(|item| !item.exported)
-        .map(|item| item.name.clone())
-        .chain(program.enums.iter().filter(|item| !item.exported).map(|item| item.name.clone()))
-        .collect();
-    if values.is_empty() && types.is_empty() && private_constants.is_empty() {
-        return;
-    }
-    let private_values = private_constants.union(&values).cloned().collect();
-    for function in &mut program.functions {
-        if !function.exported {
-            function.name = qualified_name(&namespace, &function.name);
-            function.exported = true;
-        }
-        for parameter in &mut function.params {
-            namespace_type(&mut parameter.ty, &namespace, &types);
-        }
-        namespace_type(&mut function.result, &namespace, &types);
-        namespace_statements(&mut function.body, &namespace, &values, &types);
-        rename_values(function, &namespace, &private_values);
-    }
-    for structure in &mut program.structs {
-        if !structure.exported {
-            structure.name = qualified_name(&namespace, &structure.name);
-            structure.exported = true;
-        }
-        for field in &mut structure.fields {
-            namespace_type(&mut field.ty, &namespace, &types);
-            if let Some(default) = &mut field.default {
-                namespace_expr(default, &namespace, &values, &types);
-            }
-        }
-    }
-    for enumeration in &mut program.enums {
-        if !enumeration.exported {
-            enumeration.name = qualified_name(&namespace, &enumeration.name);
-            enumeration.exported = true;
-        }
-        for variant in &mut enumeration.variants {
-            for payload in &mut variant.payload {
-                namespace_type(payload, &namespace, &types);
-            }
-        }
-    }
-    for constant in &mut program.constants {
-        if !constant.exported {
-            constant.name = qualified_name(&namespace, &constant.name);
-            constant.exported = true;
-        }
-        namespace_type(&mut constant.ty, &namespace, &types);
-        namespace_expr(&mut constant.value, &namespace, &values, &types);
-        rename_constants_in_value(&mut constant.value, &namespace, &private_constants);
+        Ok(position)
     }
 }
 

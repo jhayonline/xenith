@@ -26,6 +26,8 @@ pub struct Program {
     pub enums: Vec<Enum>,
     pub functions: Vec<Function>,
     pub constants: Vec<Constant>,
+    /// Whether names stand for declarations already. See `names`.
+    pub linked: bool,
 }
 /// `const NAME: type = value` at the top level of a module.
 #[derive(Debug, Clone)]
@@ -195,6 +197,8 @@ pub enum Expr {
     },
     Call {
         name: String,
+        /// Whether it is written `value.name(...)`. The value is the first argument.
+        method: bool,
         /// The types written in `name<User>(...)`, or none.
         type_arguments: Vec<Type>,
         arguments: Vec<Expr>,
@@ -461,6 +465,9 @@ fn lex(source: &str) -> Vec<Token> {
     }
     merged
 }
+/// The file that declarations written by the compiler are in.
+pub const GENERATED: &str = "std::generated";
+
 pub fn parse(file: &Path, source: &str) -> Result<Program, Vec<Diagnostic>> {
     match parse_recovering(file, source) {
         (Some(program), errors) if errors.is_empty() => Ok(program),
@@ -472,6 +479,11 @@ pub fn parse(file: &Path, source: &str) -> Result<Program, Vec<Diagnostic>> {
 /// missing `;`, so that editor features keep working while someone is typing.
 pub fn parse_recovering(file: &Path, source: &str) -> (Option<Program>, Vec<Diagnostic>) {
     let tokens = lex(source);
+    // Those of the compiler tell declarations of the same name apart. See `names`.
+    let foreign = tokens.iter().find(|token| token.text.contains('$') && !token.text.starts_with('"'));
+    if let Some(token) = foreign.filter(|_| file != Path::new(GENERATED)) {
+        return (None, vec![Diagnostic::at("invalid identifier", token.span)]);
+    }
     let mut p = Parser {
         spans: tokens.iter().map(|token| token.span).collect(),
         tokens: tokens.into_iter().map(|token| token.text).collect(),
@@ -674,6 +686,12 @@ impl Parser {
                 Ok(Type::Function(parameters, Box::new(self.ty()?)))
             }
             Some(name) if is_identifier(name) => {
+                let mut name = name.to_owned();
+                // `db.Row`, a type of the module imported as `db`.
+                if self.peek() == Some(".") {
+                    self.take();
+                    name = format!("{name}__{}", self.identifier("type name")?);
+                }
                 if self.peek() == Some("<") {
                     self.take();
                     let mut arguments = vec![self.ty()?];
@@ -692,7 +710,7 @@ impl Parser {
                             .join("__")
                     )))
                 } else {
-                    Ok(Type::Named(name.to_owned()))
+                    Ok(Type::Named(name))
                 }
             }
             Some(name) => Err(vec![Diagnostic::at(
@@ -1055,6 +1073,7 @@ impl Parser {
                 enums,
                 functions,
                 constants,
+                linked: false,
             })
         } else {
             Err(errors)
@@ -1505,6 +1524,7 @@ impl Parser {
                     self.need(")")?;
                     left = Expr::Call {
                         name,
+                        method: true,
                         type_arguments,
                         arguments,
                         span: Span::new(0, 0),
@@ -2049,7 +2069,12 @@ impl Parser {
             } else {
                 Vec::new()
             };
-            self.call(format!("{s}__{member}"), type_arguments)
+            let mut call = self.call(member, type_arguments)?;
+            if let Expr::Call { method, arguments, .. } = &mut call {
+                *method = true;
+                arguments.insert(0, Expr::Located(Box::new(Expr::Name(s)), span));
+            }
+            Ok(call)
         } else if s == "bytes"
             && self.tokens.get(self.i).map(String::as_str) == Some("(")
             && self.tokens.get(self.i + 1).is_some_and(|value| value.starts_with('"'))
@@ -2097,6 +2122,7 @@ impl Parser {
         self.need(")")?;
         Ok(Expr::Call {
             name,
+            method: false,
             type_arguments,
             arguments,
             span,
@@ -2336,7 +2362,7 @@ fn non_decimal_integer_literal(text: &str, span: Span) -> Option<Result<Expr, Ve
 fn is_identifier(name: &str) -> bool {
     let mut characters = name.chars();
     matches!(characters.next(), Some(character) if character.is_ascii_alphabetic() || character == '_')
-        && characters.all(|character| character.is_ascii_alphanumeric() || character == '_')
+        && characters.all(|character| character.is_ascii_alphanumeric() || "_$~@".contains(character))
         && !matches!(
             name,
             "fn" | "struct"

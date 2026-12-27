@@ -3,6 +3,7 @@
 //! the zero-terminated text `xenith_interface`.
 
 use super::analyzer::display_type;
+use super::names;
 use super::check::TypedProgram;
 use super::syntax::{Function, Program, Type};
 use std::collections::HashMap;
@@ -34,7 +35,7 @@ pub fn externals(program: &Program) -> impl Iterator<Item = &Function> {
 }
 
 pub fn export_symbol(name: &str) -> String {
-    format!("xenith_export_{name}")
+    format!("xenith_export_{}", names::plain(name))
 }
 
 /// `layout` gives the size of a type, and the offset and size of each of its values.
@@ -47,8 +48,9 @@ pub fn describe(
     program: &TypedProgram,
     layout: impl Fn(&Type) -> (u32, Vec<(i32, u32)>),
 ) -> String {
-    let functions: Vec<_> = exports(&program.0).map(function).collect();
-    let externals: Vec<_> = externals(&program.0).map(function).collect();
+    let all: String = program.2.keys().map(|name| format!("{name}\n")).collect();
+    let functions: Vec<_> = exports(&program.0).map(|item| function(item, &all)).collect();
+    let externals: Vec<_> = externals(&program.0).map(|item| function(item, &all)).collect();
     let files: HashMap<_, _> = program
         .0
         .structs
@@ -75,13 +77,13 @@ pub fn describe(
                     let lanes: Vec<u32> = layout(ty).1.iter().map(|(_, size)| *size).collect();
                     first += lanes.len();
                     serde_json::json!({
-                        "name": field, "type": display_type(ty), "offset": offset,
+                        "name": field, "type": shown(ty, &all), "offset": offset,
                         "lanes": lanes,
                     })
                 })
                 .collect();
             serde_json::json!({
-                "name": name, "file": files.get(name), "size": size, "fields": fields,
+                "name": names::display_among(name, &all), "file": files.get(name), "size": size, "fields": fields,
             })
         })
         .collect();
@@ -91,20 +93,25 @@ pub fn describe(
     .to_string()
 }
 
-fn function(function: &Function) -> serde_json::Value {
-    let name = function.name.split("__generic__").next().unwrap_or_default();
+/// A type, by the names that the structs of the interface have.
+fn shown(ty: &Type, all: &str) -> String {
+    names::display_among(&display_type(ty), all)
+}
+
+fn function(function: &Function, all: &str) -> serde_json::Value {
+    let name = names::plain(&function.name).split("__generic__").next().unwrap_or_default();
     let parameters: Vec<_> = function
         .params
         .iter()
         .map(|parameter| {
             serde_json::json!({
                 "name": parameter.name,
-                "type": display_type(&parameter.ty),
+                "type": shown(&parameter.ty, all),
                 "mutable": parameter.mutable,
             })
         })
         .collect();
     serde_json::json!({
-        "name": name, "parameters": parameters, "result": display_type(&function.result),
+        "name": name, "parameters": parameters, "result": shown(&function.result, all),
     })
 }

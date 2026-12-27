@@ -311,11 +311,8 @@ fn collect_names(expression: &Expr, names: &mut HashSet<String>) {
         }
         Expr::Closure { body, .. } => collect_names(body, names),
         Expr::Call { name, arguments, .. } => {
-            // A closure in a variable, or the receiver in `receiver.function()`.
+            // A closure in a variable.
             names.insert(name.clone());
-            if let Some((receiver, _)) = name.split_once("__") {
-                names.insert(receiver.to_owned());
-            }
             for argument in arguments {
                 collect_names(argument, names);
             }
@@ -1054,7 +1051,8 @@ fn error_function(
             data
         }
     };
-    let name_data = text(m, "function", name)?;
+    let name = super::names::display(name);
+    let name_data = text(m, "function", &name)?;
     constant_data(m, "error_function", |m, data| {
         let mut bytes = [0; 48];
         for (index, length) in [source.len(), file.len(), name.len()].into_iter().enumerate() {
@@ -1455,11 +1453,7 @@ fn callees_first(functions: &[Function]) -> Vec<&Function> {
         let mut callees = Vec::new();
         visit_expressions(&function.body, &mut |expression| {
             if let Expr::Call { name, .. } = expression {
-                let method = name.split_once("__").map(|(_, method)| method);
-                let callee = positions
-                    .get(name.as_str())
-                    .or_else(|| positions.get(method?));
-                callees.extend(callee);
+                callees.extend(positions.get(name.as_str()));
             }
         });
         callees
@@ -2942,6 +2936,7 @@ fn lower_for_in(
             Expr::Call {
                 type_arguments: Vec::new(),
                 name: "__xenith_map_key".into(),
+                method: false,
                 arguments: vec![
                     Expr::Name(iter_name.clone()),
                     Expr::Name(index_name.clone()),
@@ -2970,6 +2965,7 @@ fn lower_for_in(
     let length = Expr::Call {
                 type_arguments: Vec::new(),
         name: "len".into(),
+        method: false,
         arguments: vec![Expr::Name(iter_name.clone())],
         span: Span::new(0, 0),
     };
@@ -7326,15 +7322,8 @@ fn lower_inner(
                 );
                 return (result, Type::Bool);
             }
-            let (callee_name, receiver) = if ids.contains_key(name) {
-                (name.as_str(), None)
-            } else if let Some((receiver, method)) = name.split_once("__") {
-                (method, Some(receiver))
-            } else {
-                (name.as_str(), None)
-            };
-            let receiver = receiver.map(|name| Expr::Name(name.into()));
-            let arguments: Vec<&Expr> = receiver.iter().chain(arguments).collect();
+            let callee_name = name.as_str();
+            let arguments: Vec<&Expr> = arguments.iter().collect();
             if let Some(function) = inlined_callee(callee_name) {
                 let result =
                     lower_inlined(b, callee_name, &function, &arguments, None, v, ids, m, l);
