@@ -1,4 +1,4 @@
-//! `std::task`: tasks that wait let others run.
+//! `std::task` and `std::tls`: tasks that wait let others run.
 
 use std::{
     ffi::c_void,
@@ -422,4 +422,144 @@ function main() -> i32 {
         assert!(start.elapsed() < Duration::from_secs(10));
         thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// A certificate for `localhost` that signs itself. `None` without the `openssl` program.
+fn certificate(directory: &Path) -> Option<()> {
+    let config = directory.join("openssl.cnf");
+    fs::write(
+        &config,
+        "[req]\ndistinguished_name=name\nx509_extensions=more\nprompt=no\n[name]\nCN=localhost\n\
+         [more]\nsubjectAltName=DNS:localhost,IP:127.0.0.1\nbasicConstraints=critical,CA:true\n",
+    )
+    .unwrap();
+    let made = Command::new("openssl")
+        .args(["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2"])
+        .args(["-keyout", "key.pem", "-out", "cert.pem", "-config"])
+        .arg(&config)
+        .current_dir(directory)
+        .output()
+        .ok()?;
+    assert!(
+        made.status.success(),
+        "{}",
+        String::from_utf8_lossy(&made.stderr)
+    );
+    Some(())
+}
+
+#[test]
+fn tls_encrypts_and_checks_who_is_there() {
+    let directory = tempfile::tempdir().unwrap();
+    if certificate(directory.path()).is_none() {
+        eprintln!("skipped: there is no `openssl` to make a certificate with");
+        return;
+    }
+    let program = build(
+        directory.path(),
+        r#"
+grab { spawn, wait_all } from "std::task";
+grab { bind, accept, connect as connect_plainly, read, write, close, local_address } from "std::net";
+grab { server, secure, connect, connect_trusting } from "std::tls";
+
+function say(text: string) -> null {
+    echo("{text}");
+}
+
+function answer(context: i64, connection: i64) -> null {
+    match secure(context, connection) {
+        Pass(done) => send_back(connection)
+        Fail(error) => say("refused")
+    }
+    close(connection);
+}
+
+function send_back(connection: i64) -> null {
+    let request = read(connection, 100i64);
+    let mut all = request;
+    for (i in range(0, 18)) all += all;
+    write(connection, all);
+}
+
+function talk(connection: i64) -> null {
+    write(connection, bytes("hello"));
+    let mut length = 0;
+    while (true) {
+        let part = read(connection, 65536i64);
+        if (len(part) == 0) stop;
+        length += len(part);
+    }
+    say("read {length}");
+    close(connection);
+}
+
+function visit(address: string, host: string) -> null {
+    match connect_trusting(address, host, "cert.pem") {
+        Pass(connection) => talk(connection)
+        Fail(error) => say("not {host}")
+    }
+}
+
+function main() -> i32 {
+    match server("cert.pem", "missing.pem") {
+        Pass(context) => say("?")
+        Fail(error) => say(error.code)
+    }
+
+    let context = match server("cert.pem", "key.pem") {
+        Pass(context) => context
+        Fail(error) => 0i64
+    };
+    let listener = bind("127.0.0.1:0", 64i64);
+    let address = local_address(listener);
+    let expected = 6;
+    spawn(fn() -> null {
+        for (i in range(0, expected)) {
+            let connection = accept(listener);
+            spawn(fn() -> null => answer(context, connection));
+        }
+    });
+
+    for (i in range(0, 2)) spawn(fn() -> null => visit(address, "localhost"));
+    let last = spawn(fn() -> null => visit(address, "127.0.0.1"));
+    visit(address, "example.com");
+    match connect(address, "localhost") {
+        Pass(connection) => say("trusted")
+        Fail(error) => say("not trusted")
+    }
+    let plain = connect_plainly(address);
+    write(plain, bytes("GET / HTTP/1.1\r\n\r\n"));
+    wait_all();
+    return 0;
+}
+"#,
+    );
+    let output = Command::new(program)
+        .current_dir(directory.path())
+        .output()
+        .unwrap();
+    let errors = String::from_utf8_lossy(&output.stderr);
+    if errors.contains("no TLS library was found") {
+        eprintln!("skipped: there is no TLS library");
+        return;
+    }
+    let text = String::from_utf8(output.stdout).unwrap();
+    let mut lines: Vec<_> = text.lines().collect();
+    lines.sort_unstable();
+    assert_eq!(
+        lines,
+        [
+            "XEN-TLS",
+            "not example.com",
+            "not trusted",
+            "read 1310720",
+            "read 1310720",
+            "read 1310720",
+            "refused",
+            "refused",
+            "refused",
+        ],
+        "{errors}"
+    );
+    assert!(output.status.success(), "{errors}");
 }
