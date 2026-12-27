@@ -241,6 +241,23 @@ function main() -> i32 {
 }
 ```
 
+A closure can have a body with several statements, as a function does:
+
+```xenith
+function main() -> i32 {
+    let limit = 10;
+    let describe = fn(n: i32) -> string {
+        if (n > limit) return "{n} is a lot";
+
+        return "{n} is fine";
+    };
+
+    echo(describe(3));
+    echo(describe(30));
+    return 0;
+}
+```
+
 `append(list, value)` gives a list with one more element. Assign it to the same variable
 to build a list step by step. That is fast: the list grows in place if no other variable
 has it, and is copied if one does, so appending never changes another variable's list.
@@ -345,8 +362,9 @@ next to the importing file, or a library package declared under
 `[dependencies]` in `xenith.toml`; see [the `xenith` command](../cli.md).
 
 The standard modules currently offer `std::fs`, `std::env`, `std::config`,
-`std::json`, `std::db`, `std::net`, `std::time`, `std::random`, and
-`std::text`. See
+`std::cli`, `std::io`, `std::process`, `std::json`, `std::db`, `std::net`,
+`std::tls`, `std::task`, `std::time`, `std::random`, `std::text` and
+`std::bytes`. See
 [standard modules](20-standard-library.md).
 
 ## Libraries

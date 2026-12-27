@@ -12,7 +12,10 @@ grab { open, execute, prepare, bind_i64, bind_string, step, column_i64, column_s
 grab { parse as parse_args, has_flag, option } from "std::cli";
 grab { read_stdin, write_stdout_line, write_stderr_line } from "std::io";
 grab { run as run_process } from "std::process";
-grab { join } from "std::text";
+grab { join, split, from_bytes } from "std::text";
+grab { from_list, slice } from "std::bytes";
+grab { spawn, wait_all } from "std::task";
+grab { server, secure } from "std::tls";
 ```
 
 Modules are checked and compiled as part of the project. Their exports are
@@ -114,7 +117,11 @@ match (parsed) {
   back those that can be read: a listener with a client to `accept`, or a
   connection with bytes to `read`, where a read of no bytes means the client
   has closed. A negative timeout waits without end, and a closed socket leaves
-  the poller by itself.
+  the poller by itself. Most servers are simpler with a task for each
+  connection.
+- **`std::tls`** makes connections of `std::net` secure, which is what HTTPS
+  is. See [Secure connections](#secure-connections).
+- **`std::task`** runs several things at a time. See [Tasks](#tasks).
 - **`std::time`** provides Unix seconds and milliseconds, monotonic elapsed
   milliseconds, and millisecond sleep. Use monotonic time for measuring
   durations; Unix time can change when the system clock is adjusted.
@@ -136,5 +143,110 @@ it returns, in order. Any built-in can be called as a method on a value, so
 
 ## Text
 
-**`std::text`** has `join(parts, separator)`, which puts `separator` between the
-strings in `parts`: `join(["SUPER", "SHIFT", "Q"], "+")` is `"SUPER+SHIFT+Q"`.
+**`std::text`** works with strings:
+
+| Function | Result |
+|---|---|
+| `join(parts, separator)` | the strings in `parts` with `separator` between them |
+| `split(text, separator)` | the parts of `text` between the separators |
+| `index_of(text, part)` | `Some(position)` of the first `part`, or `None` |
+| `index_of_from(text, part, start)` | the same, looking from `start` on |
+| `slice(text, start, end)` | the text from `start` up to, not including, `end` |
+| `trim(text)` | `text` without white space around it |
+| `starts_with(text, part)`, `ends_with(text, part)` | whether it does |
+| `lower(text)`, `upper(text)` | with the letters `A` to `Z` changed; others stay |
+| `replace(text, from, to)` | with every `from` replaced |
+| `parse_i64(text)`, `parse_float(text)` | `Some(number)`, or `None` if it isn't one |
+| `from_bytes(data)` | an `Outcome` with the text, if `data` is valid UTF-8 |
+
+Positions count bytes, as `len` does. `contains(text, part)` needs no import.
+
+## Bytes
+
+`bytes(text)` gives the bytes of a text. A literal in the parentheses is taken as it is:
+`bytes("{name}")` is those six characters, so make a text with values in it first.
+`+` joins two `bytes`.
+
+**`std::bytes`** has `from_list(numbers)`, `slice(data, start, end)`,
+`index_of(data, part)` and `index_of_from(data, part, start)`.
+
+```xenith
+grab { from_bytes } from "std::text";
+
+function main() -> i32 {
+    let name = "Ama";
+    let greeting = "Hello, {name}";
+    let data = bytes(greeting) + bytes("!");
+
+    match from_bytes(data) {
+        Pass(text) => echo("{len(data)} bytes: {text}")
+        Fail(error) => echo("{error.message}")
+    }
+    return 0;
+}
+```
+
+## Tasks
+
+A task is a function that runs beside the rest of the program. `spawn(work)` starts one and
+gives its number. When a task has to wait, for a connection, a timer, a database or another
+program, the others run in the meantime:
+
+```xenith
+grab { spawn, wait_all } from "std::task";
+grab { sleep_millis } from "std::time";
+
+function main() -> i32 {
+    for (name in ["slow", "quick"]) {
+        spawn(fn() -> null {
+            sleep_millis(name == "slow" ? 200i64 : 10i64);
+            echo("{name}");
+        });
+    }
+
+    wait_all();
+    return 0;
+}
+```
+
+This prints `quick` and then `slow`, after 200 milliseconds.
+
+- `wait(task)` waits until one task is over, and `wait_all()` until all are. The program
+  ends when `main` returns, also if tasks are left.
+- Only one task runs at any moment, and it changes only where one waits, so tasks need no
+  locks. A long calculation holds up the others; `pause()` in it lets them have a turn.
+- `try` and `catch` work in each task by itself. An error that a task doesn't catch ends
+  the program, as in `main`.
+- Each task has a stack of 1 MB, so very deep recursion belongs in `main`.
+- Tasks may share a database connection. Its queries then run one after another, and so do
+  transactions: give each task that needs `begin` a connection of its own.
+- Reading and writing files, and reading standard input, hold up the others.
+
+To use every processor, `workers(count)` turns the program into `count` processes and gives
+each its number, from 1. Call it after `bind`, so that all of them accept connections from
+the same listener, and before starting tasks or opening a database:
+
+```xenith
+let listener = bind("0.0.0.0:8080", 1024i64);
+let number = workers(processors());
+```
+
+Workers share nothing in memory. One that fails is started again, and stopping the first
+process stops them all.
+
+## Secure connections
+
+`std::tls` uses the system's TLS library: OpenSSL 3, or LibreSSL, which macOS has. Versions
+of TLS before 1.2 are refused. The functions give an `Outcome`.
+
+- `server(certificate, key)` reads a certificate chain and its private key from two PEM
+  files. Do this once, when the program starts.
+- `secure(server, connection)` makes an accepted connection secure. After that, `read`,
+  `write`, `timeout` and `close` of `std::net` work on it as before.
+- `connect(address, host)` connects to a server and checks that its certificate is for
+  `host` and trusted by the system. `connect_trusting(address, host, certificates)` trusts
+  the certificates in a file instead, as for one that you made yourself.
+
+Set a `timeout` on a connection before `secure`, so that a client that says nothing doesn't
+stay forever. Use tasks with TLS, not a poller: TLS may hold bytes already that a poller
+doesn't know about. [`examples/http_hello`](../../examples/http_hello) serves HTTP and HTTPS.

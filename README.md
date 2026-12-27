@@ -134,7 +134,8 @@ function main() -> i32 {
 Xenith has functions, structs, enums, pattern matching, closures, generic functions and
 structs, lists, maps, tuples and optional values. Conditions must be `bool`, and numeric
 types do not mix implicitly. The standard modules include filesystem, environment,
-configuration, JSON, SQLite and raw TCP support.
+configuration, text, JSON, SQLite, TCP and TLS. Tasks let a server handle many clients at
+once, without locks.
 
 See the [tutorial](docs/tutorial/README.md) to learn the language and the
 [compiler notes](docs/internals/README.md) for how it works inside: programs are checked,
