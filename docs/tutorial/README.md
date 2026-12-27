@@ -202,9 +202,7 @@ function main() -> i32 {
 }
 ```
 
-Generic functions and structs are specialized from concrete uses. Where the arguments
-don't show a type, write it in the call: `json_decode<User>(text)`, or
-`request.read_json<User>()` with one type after a method. Generic
+Generic functions and structs are specialized from concrete uses. Generic
 collection helpers can therefore work across element types:
 
 ```xenith
@@ -212,6 +210,9 @@ function first<T>(items: list<T>) -> T {
     return items[0];
 }
 ```
+
+Where the arguments don't show a type, write it in the call: `json_decode<User>(text)`,
+or `request.read_json<User>()`, which takes one type after a method.
 
 Closures can be passed to collection operations and can capture immutable
 locals. Capturing a mutable binding is currently rejected; update mutable state
