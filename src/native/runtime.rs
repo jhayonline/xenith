@@ -287,6 +287,8 @@ static void xenith_destroy(XenithRcHeader *header) {
 // Lists, maps and closures own the references in them, and text is shared like any other
 // object: what is kept is retained, and what isn't needed any more is released.
 void xenith_release(void *raw) { XenithRcHeader *header = xenith_rc_find(raw); if (header && header->references > 0 && --header->references == 0) xenith_destroy(header); }
+// For generated code, which counts in place: the count of this object just became zero.
+void xenith_free(void *raw) { xenith_destroy((XenithRcHeader *)raw - 1); }
 // Tells a list or map where the references in its elements are, if it doesn't know.
 void xenith_set_descriptor(void *raw, const XenithDescriptor *descriptor) { XenithRcHeader *header = xenith_rc_find(raw); if (header && !header->descriptor) header->descriptor = descriptor; }
 // For the values of a library's host, whose texts can be anywhere. They become texts of

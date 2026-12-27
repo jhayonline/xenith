@@ -6,7 +6,7 @@ use super::{
 };
 use cranelift_codegen::{
     ir::{
-        AbiParam, ArgumentPurpose, Block, InstBuilder, MemFlags, Signature, StackSlotData,
+        AbiParam, AliasRegion, ArgumentPurpose, Block, InstBuilder, MemFlags, Signature, StackSlotData,
         StackSlotKind, TrapCode, Type as ClifType, Value,
         condcodes::{FloatCC, IntCC},
         types,
@@ -720,15 +720,7 @@ fn emit(
                 let width = flat(ty, l).len();
                 let mut lanes = Vec::new();
                 for _ in 0..width {
-                    let slot = b.ins().iconst(types::I64, slot_index as i64);
-                    let raw = runtime_call(
-                        &mut b,
-                        m,
-                        "xenith_closure_get",
-                        vec![AbiParam::new(types::I64), AbiParam::new(types::I64)],
-                        vec![AbiParam::new(types::I64)],
-                        &[env, slot],
-                    )[0];
+                    let raw = b.ins().load(types::I64, MemFlags::trusted(), env, slot_index * 8);
                     lanes.push(raw);
                     slot_index += 1;
                 }
@@ -1024,7 +1016,7 @@ fn emit_error_site(b: &mut FunctionBuilder, m: &mut ObjectModule) {
     let site = m.declare_data_in_func(site, b.func);
     let site = b.ins().symbol_value(pointer, site);
     let current = runtime_data(b, m, "xenith_error_site");
-    b.ins().store(MemFlags::trusted(), site, current, 0);
+    b.ins().store(own_flags(), site, current, 0);
 }
 
 /// Whether `name = value` adds to the end of the same list.
@@ -1110,6 +1102,11 @@ thread_local! {
 thread_local! {
     /// Values that the statement being lowered owns, but that no variable has.
     static IN_FLIGHT: std::cell::RefCell<Vec<(Vec<Value>, Type)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+thread_local! {
+    /// Whether the code being lowered only runs after an error, and should be small.
+    static COLD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 #[derive(Clone)]
@@ -1335,18 +1332,7 @@ fn adjust_references(
             Reference::Text(_) if which == Which::Objects => {}
             Reference::Object(_) if which == Which::Texts => {}
             Reference::Text(lane) | Reference::Object(lane) => {
-                let _ = runtime_call(
-                    b,
-                    m,
-                    if retain {
-                        "xenith_retain"
-                    } else {
-                        "xenith_release"
-                    },
-                    vec![AbiParam::new(m.target_config().pointer_type())],
-                    vec![],
-                    &[lanes[*lane]],
-                );
+                adjust_reference(b, lanes[*lane], retain, m);
             }
             Reference::Tagged(lane, tag, held) => {
                 let holds = b.create_block();
@@ -1362,6 +1348,46 @@ fn adjust_references(
             }
         }
     }
+}
+
+/// What only the runtime and the code generator use: no value of the program is there.
+fn own_flags() -> MemFlags {
+    MemFlags::trusted().with_alias_region(Some(AliasRegion::Vmctx))
+}
+
+/// `xenith_retain` and `xenith_release` in place. Only freeing is a call.
+fn adjust_reference(b: &mut FunctionBuilder, object: Value, retain: bool, m: &mut ObjectModule) {
+    let call = |b: &mut FunctionBuilder, m: &mut ObjectModule, name| {
+        let _ = runtime_call(b, m, name, vec![AbiParam::new(types::I64)], vec![], &[object]);
+    };
+    if COLD.with(|cold| cold.get()) {
+        return call(b, m, if retain { "xenith_retain" } else { "xenith_release" });
+    }
+    let [present, counted, next] = std::array::from_fn(|_| b.create_block());
+    let enter = |b: &mut FunctionBuilder, block| {
+        b.switch_to_block(block);
+        b.seal_block(block);
+    };
+    b.ins().brif(object, present, &[], next, &[]);
+    enter(b, present);
+    let magic = b.ins().load(types::I32, own_flags(), object, -(TEXT_HEADER as i32));
+    let is_counted = b.ins().icmp_imm(IntCC::Equal, magic, RC_MAGIC);
+    b.ins().brif(is_counted, counted, &[], next, &[]);
+    enter(b, counted);
+    let place = 8 - TEXT_HEADER as i32;
+    let count = b.ins().load(types::I64, own_flags(), object, place);
+    let count = b.ins().iadd_imm(count, if retain { 1 } else { -1 });
+    b.ins().store(own_flags(), count, object, place);
+    if retain {
+        b.ins().jump(next, &[]);
+    } else {
+        let unused = b.create_block();
+        b.ins().brif(count, next, &[], unused, &[]);
+        enter(b, unused);
+        call(b, m, "xenith_free");
+        b.ins().jump(next, &[]);
+    }
+    enter(b, next);
 }
 
 /// Every value has an owner that releases it. A name, and a part of one, only borrows
@@ -1661,7 +1687,7 @@ fn emit_error_check(
 ) {
     // `pending` is the first field of the runtime's error.
     let error = runtime_data(b, m, "xenith_error");
-    let pending = b.ins().load(types::I8, MemFlags::trusted(), error, 0);
+    let pending = b.ins().uload8(types::I32, own_flags(), error, 0);
     let raised = b.create_block();
     let next = b.create_block();
     b.set_cold_block(raised);
@@ -1726,6 +1752,7 @@ fn emit_error_exit(
             .as_ref()
             .map(|exit| (exit.is_main, exit.return_area, exit.result.clone()))
     });
+    let cold = COLD.with(|cold| cold.replace(true));
     if let Some((lanes, ty)) = in_flight {
         emit_release_one(b, lanes, ty, m, layouts);
     }
@@ -1774,6 +1801,7 @@ fn emit_error_exit(
     } else {
         unreachable!("errors are only checked inside functions")
     }
+    COLD.with(|flag| flag.set(cold));
 }
 
 /// A `return`. An error raised while evaluating the returned expression goes
@@ -6882,6 +6910,7 @@ fn infer_lowered_type(
 const NEVER_RAISE: &[&str] = &[
     "xenith_retain",
     "xenith_release",
+    "xenith_free",
     "xenith_string_equal",
     "xenith_map_len",
     "xenith_echo",
@@ -7252,6 +7281,9 @@ const LIST_DATA: i64 = 32;
 
 // The size of `XenithRcHeader` in runtime.rs, which comes before every text.
 const TEXT_HEADER: i64 = 32;
+
+// `XENITH_RC_MAGIC` in runtime.rs.
+const RC_MAGIC: i64 = 0x5845_4e52;
 
 fn list_length(b: &mut FunctionBuilder, list: Value) -> Value {
     b.ins().load(types::I64, MemFlags::trusted(), list, 0)
