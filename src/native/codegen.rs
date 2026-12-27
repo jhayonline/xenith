@@ -83,8 +83,12 @@ fn emit_object_on_this_thread(program: &TypedProgram, output: &Path) -> Result<(
             flags.set("enable_verifier", verify)
         })
         .map_err(|e| NativeError::not_implemented(e.to_string()))?;
-    let isa = cranelift_native::builder()
-        .map_err(|e| NativeError::not_implemented(e.to_string()))?
+    let mut isa = cranelift_native::builder()
+        .map_err(|e| NativeError::not_implemented(e.to_string()))?;
+    // Cranelift signs return addresses on processors that can. C compilers don't unless
+    // they are told to, and it makes every call slower. Other processors have no such flag.
+    let _ = isa.set("sign_return_address", "false");
+    let isa = isa
         .finish(settings::Flags::new(flags))
         .map_err(|e| NativeError::not_implemented(e.to_string()))?;
     let mut module = ObjectModule::new(
@@ -7213,6 +7217,8 @@ fn runtime_call(
         .declare_function(name, Linkage::Import, &signature)
         .expect("runtime declaration");
     let callee = m.declare_func_in_func(function, b.func);
+    // It is linked into the same file, so the call can go straight to it.
+    b.func.dfg.ext_funcs[callee].colocated = true;
     let call = b.ins().call(callee, arguments);
     b.inst_results(call).to_vec()
 }
