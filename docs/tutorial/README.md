@@ -202,7 +202,9 @@ function main() -> i32 {
 }
 ```
 
-Generic functions and structs are specialized from concrete uses. Generic
+Generic functions and structs are specialized from concrete uses. Where the arguments
+don't show a type, write it in the call: `json_decode<User>(text)`, or
+`request.read_json<User>()` with one type after a method. Generic
 collection helpers can therefore work across element types:
 
 ```xenith
