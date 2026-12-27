@@ -302,13 +302,14 @@ void *xenith_rc_alloc(int64_t size) { XenithRcHeader *header = xenith_object_all
 void xenith_retain(void *raw) { XenithRcHeader *header = xenith_rc_find(raw); if (header && header->references > 0) header->references++; }
 static void *xenith_map_value_alloc(XenithMap *map) { return xenith_block_alloc((size_t)map->width, xenith_pool_of((size_t)map->width)); }
 static void xenith_map_value_free(XenithMap *map, void *value) { if (value) xenith_block_free(value, xenith_pool_of((size_t)map->width)); }
-static void xenith_promise_free(void *raw, const XenithDescriptor *descriptor);
+// Not inlined, and asked for last: this must not cost other objects anything.
+static __attribute__((noinline)) void xenith_promise_free(void *raw, const XenithDescriptor *descriptor);
 static void xenith_destroy(XenithRcHeader *header) {
     void *raw = header + 1;
-    if (header->kind == XENITH_PROMISE) xenith_promise_free(raw, header->descriptor);
     if (header->kind == XENITH_CLOSURE) xenith_release_value(header->descriptor, raw);
     if (header->kind == XENITH_LIST && header->descriptor) { XenithList *list = raw; for (int64_t i = 0; i < list->length; i++) xenith_release_value(header->descriptor, list->data + i * list->width); }
-    if (header->kind == XENITH_MAP) {
+    if (header->kind == XENITH_PROMISE) xenith_promise_free(raw, header->descriptor);
+    else if (header->kind == XENITH_MAP) {
         XenithMap *map = raw;
         for (int64_t i = 0; i < map->length; i++) { XenithMapEntry *entry = &map->entries[i]; if (entry->value) xenith_release_value(header->descriptor, entry->value); xenith_release((void *)entry->key); xenith_map_value_free(map, entry->value); }
         free(map->entries); free(map->index);
