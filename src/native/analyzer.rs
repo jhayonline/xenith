@@ -2954,6 +2954,16 @@ pub fn completion_words(analysis: &Analysis) -> Vec<(String, String, CompletionI
             CompletionItemKind::FUNCTION,
         ),
         (
+            "json_encode",
+            "json_encode(value) -> string: write a value as JSON",
+            CompletionItemKind::FUNCTION,
+        ),
+        (
+            "json_decode",
+            "json_decode<T>(text) -> T: make a value from JSON, or raise an error",
+            CompletionItemKind::FUNCTION,
+        ),
+        (
             "panic",
             "raise a runtime error",
             CompletionItemKind::FUNCTION,
