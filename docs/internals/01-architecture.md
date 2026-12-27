@@ -73,6 +73,9 @@ Work that succeeds shouldn't pay for errors:
   earlier one already made, bounds checks of a loop over `len(items)`, overflow checks of
   numbers that were compared before, and loads that nothing uses. It relies on lists only
   changing length in `append`, which gives the program a new pointer value.
+- `compile.rs` turns the functions into machine code on all processor cores, while
+  `codegen.rs` lowers the next ones on one thread. The object has them in the same order
+  however many threads there are.
 - `frames.rs` changes how a compiled function saves registers on AArch64. Cranelift moves
   the stack pointer once for each pair, and those moves wait for each other: `fib` spent
   almost half its time on that. When updating Cranelift, check that its saves still match.
@@ -80,6 +83,8 @@ Work that succeeds shouldn't pay for errors:
   to keep that code small.
 - A loop variable borrows its element from the list if nothing in the loop can replace
   elements (`keeps_elements`), and so do the parameters of an inlined function.
+- An assignment that may leave a variable as it is, as `best = longer(user, best)`,
+  counts references only on the paths that change it (`lower_replacement`).
 - The runtime reuses freed blocks of up to 512 bytes. Build it with `-DXENITH_NO_POOLS` to
   have each one come from `malloc`, as with AddressSanitizer.
 - Counts, pools and the current error have no locks. A host may call a library from
