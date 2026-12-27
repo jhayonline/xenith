@@ -121,7 +121,7 @@ return values. Before that, `shadow.rs` gives variables that hide others their o
 
 ## Tasks, the network and TLS
 
-`src/native/tasks.c` is part of the runtime; `runtime.rs` puts it between its own two halves.
+`src/native/tasks.c` and `src/native/crypto.c` are part of the runtime; `runtime.rs` puts them between its own two halves.
 
 - Each task has a stack of its own, and `xenith_switch_stacks`, in assembly for arm64 and
   x86-64, goes from one to another. Only one runs at a time, on the program's own thread.

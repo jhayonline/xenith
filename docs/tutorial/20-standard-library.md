@@ -8,6 +8,7 @@ grab { Value, JsonError, parse, get, at, kind, as_string, as_i64, stringify } fr
 grab { connect, read, write, close } from "std::net";
 grab { unix_millis, monotonic_millis, sleep_millis } from "std::time";
 grab { integer, byte_array } from "std::random";
+grab { hash_password, check_password, sha256 } from "std::crypto";
 grab { open, execute, prepare, bind_i64, bind_string, step, column_i64, column_string, finalize, close } from "std::db";
 grab { parse as parse_args, has_flag, option } from "std::cli";
 grab { read_stdin, write_stdout_line, write_stderr_line } from "std::io";
@@ -74,6 +75,43 @@ function main() -> i32 {
   `try` if the text comes from somewhere else.
 - A document can be nested 128 deep.
 
+## Fields into a struct
+
+In a form, a query or a line of settings, everything is text. `fields_decode<T>(fields)` makes
+a struct from that. It takes a `map<string, list<string>>`, since a form can have a name more
+than once, and needs no import:
+
+```xenith
+struct SignUp {
+    name: string,
+    age: i32,
+    email: Option<string>,
+    newsletter: bool = false,
+    topics: list<string> = []
+}
+
+function main() -> i32 {
+    let person = fields_decode<SignUp>({
+        "name": ["Ama"],
+        "age": ["30"],
+        "newsletter": ["on"],
+        "topics": ["music", "books"]
+    });
+
+    echo("{person.name} {person.age} {len(person.topics)}");
+    return 0;
+}
+```
+
+- As with JSON, a field with a default, or of type `Option`, may be missing, and what the
+  struct doesn't have is ignored.
+- A field is text, a number, a `bool`, an enum whose variants have no values, or an `Option` or
+  a list of those. A list gets every text with its name, and others get the first.
+- For a `bool`, `on`, `true` and `1` are true, and `off`, `false`, `0` and nothing are false.
+- An `Option` with an empty text is `None`. For a number that is an error.
+- What doesn't fit raises an error with the code `XEN-JSON`, such as
+  `age: expected a whole number, found "abc"`.
+
 ## Data and storage
 
 - **`std::json`** `encode(value)` turns any value into a JSON string: a struct
@@ -123,7 +161,8 @@ function main() -> i32 {
   operations return `Outcome<T, FsError>`; `exists`, `is_file`, and `is_dir`
   remain boolean checks. `FsError` carries a diagnostic code, message, and help
   text. Match `Outcome::Pass(value)` or `Outcome::Fail(error)` to handle a
-  result explicitly.
+  result explicitly. `read_bytes`, `write_bytes` and `append_bytes` are for files that aren't
+  text. `modified(path)` tells when a file last changed, in milliseconds since 1970.
 - **`std::env`** reads process arguments and environment variables. `get`
   returns `(value, found)` because an unset variable is a normal lookup result;
   `cwd` returns `Outcome<string, EnvError>` when the working directory cannot
@@ -200,7 +239,10 @@ Positions count bytes, as `len` does. `contains(text, part)` needs no import.
 `+` joins two `bytes`.
 
 **`std::bytes`** has `from_list(numbers)`, `slice(data, start, end)`,
-`index_of(data, part)` and `index_of_from(data, part, start)`.
+`index_of(data, part)` and `index_of_from(data, part, start)`. `to_base64(data)` writes bytes
+as text, and `from_base64(text)` gives `Some(data)`, or `None` if the text isn't base64.
+`to_base64url` and `from_base64url` do the same with the letters that fit in an address or a
+cookie, and without `=` at the end.
 
 ```xenith
 grab { from_bytes } from "std::text";
@@ -217,6 +259,35 @@ function main() -> i32 {
     return 0;
 }
 ```
+
+## Passwords and signatures
+
+**`std::crypto`** needs no library on the system.
+
+```xenith
+grab { hash_password, check_password } from "std::crypto";
+
+function main() -> i32 {
+    let stored = hash_password("correct horse battery staple");
+    let fits = check_password("correct horse battery staple", stored);
+
+    echo("{fits}");
+    return 0;
+}
+```
+
+- `hash_password(password)` gives a text to keep in place of the password. It uses scrypt with
+  a random salt, and takes about a tenth of a second and 32 MB on purpose, so that guessing is
+  slow. Other tasks run in the meantime.
+- `check_password(password, stored)` tells whether it is the right one. If `stored` isn't such
+  a text, that takes as long and gives `false`. So use `""` for an account that doesn't
+  exist, and the time doesn't tell anyone that it doesn't.
+- `sha256(data)` and `hmac_sha256(key, data)` give 32 bytes. HMAC signs data: only someone with
+  the key can make or check the signature.
+- `same(left, right)` compares bytes, and takes equally long wherever they differ. Use it for
+  signatures and tokens.
+
+Don't use `sha256` for passwords: it is fast, and so is guessing.
 
 ## Tasks
 
