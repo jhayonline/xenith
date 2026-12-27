@@ -2,6 +2,7 @@ use super::{
     check::{StructLayout, TypedProgram, children_mut},
     checks,
     error::NativeError,
+    frames,
     interface,
     syntax::{Expr, Function, InterpolationPart, MatchArm, Span, Stmt, Type, unlocated},
 };
@@ -492,8 +493,7 @@ fn emit_external(
     }
     FUNCTION_EXIT.with(|exit| exit.borrow_mut().take());
     b.finalize();
-    m.define_function(ids[&f.name].0, &mut c)
-        .map_err(|e| NativeError::not_implemented(e.to_string()))
+    frames::define(m, ids[&f.name].0, &mut c).map_err(NativeError::not_implemented)
 }
 
 fn holds_text(ty: &Type, layouts: &HashMap<String, StructLayout>) -> bool {
@@ -689,8 +689,7 @@ fn emit_export(
     b.ins().return_(&[count]);
     b.seal_all_blocks();
     b.finalize();
-    m.define_function(id, &mut c)
-        .map_err(|e| NativeError::not_implemented(e.to_string()))
+    frames::define(m, id, &mut c).map_err(NativeError::not_implemented)
 }
 
 fn emit(
@@ -929,7 +928,7 @@ fn emit(
         NEVER_FAIL.with(|functions| functions.borrow_mut().insert(f.name.clone()));
     }
     checks::remove_known(&mut c.func);
-    m.define_function(id, &mut c)
+    frames::define(m, id, &mut c)
         .map_err(|e| NativeError::not_implemented(format!("{e}\n{}", c.func.display())))?;
     m.clear_context(&mut c);
     Ok(())

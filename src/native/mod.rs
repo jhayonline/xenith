@@ -5,6 +5,7 @@ mod checks;
 pub mod codegen;
 pub mod doctor;
 pub mod error;
+mod frames;
 pub mod interface;
 mod mutation;
 pub mod project;
