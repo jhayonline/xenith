@@ -135,6 +135,21 @@ fn emit_object_on_this_thread(program: &TypedProgram, output: &Path) -> Result<(
         }
     }
     ERROR_FUNCTIONS.with(|functions| functions.replace(error_functions));
+    // A call to a name that is also a variable somewhere might call what the variable holds.
+    let variables = variable_names(all_functions);
+    let mut keeping: HashSet<String> =
+        ["len", "append", "contains", "range", "echo", "i32", "i64", "float"]
+            .into_iter()
+            .filter(|name| !variables.contains(*name))
+            .map(String::from)
+            .collect();
+    for f in callees_first(all_functions) {
+        let is_called = !f.external && !variables.contains(&f.name);
+        if is_called && keeps_elements(&f.body, &keeping) {
+            keeping.insert(f.name.clone());
+        }
+    }
+    KEEPING.with(|functions| functions.replace(keeping));
     INLINED.with(|functions| functions.replace(inlined));
     for f in callees_first(all_functions) {
         if let Some(number) = external_numbers.get(&f.name) {
@@ -1136,7 +1151,11 @@ thread_local! {
     /// The function being lowered with those inlined around the current place, and the
     /// weight of everything inlined into it so far.
     static INLINING: std::cell::RefCell<(Vec<String>, usize)> = const { std::cell::RefCell::new((Vec::new(), 0)) };
-    /// Parameters of the function being inlined whose value a variable of the caller keeps.
+    /// The functions, also built-in ones, that never replace an element of a list or map.
+    static KEEPING: std::cell::RefCell<HashSet<String>> = std::cell::RefCell::new(HashSet::new());
+    /// Variables whose value something else keeps for as long as they exist: parameters of
+    /// the function being inlined, by a variable of the caller, and loop variables, by the
+    /// list.
     static BORROWED: std::cell::RefCell<HashSet<String>> = std::cell::RefCell::new(HashSet::new());
     /// Whether the code being lowered only runs after an error, and should be small.
     static COLD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -1246,6 +1265,79 @@ fn weight(statements: &[Stmt]) -> usize {
         };
     });
     weight
+}
+
+/// The names of all variables and parameters that can hold a closure.
+fn variable_names(functions: &[Function]) -> HashSet<String> {
+    fn bound(statements: &[Stmt], names: &mut HashSet<String>) {
+        for statement in statements {
+            match statement {
+                Stmt::Let { name, .. } => {
+                    names.insert(name.clone());
+                }
+                Stmt::If { then_body, else_body, .. } => {
+                    bound(then_body, names);
+                    bound(else_body, names);
+                }
+                Stmt::While { body, .. } => bound(body, names),
+                Stmt::For { init, body, .. } => {
+                    bound(std::slice::from_ref(init), names);
+                    bound(body, names);
+                }
+                Stmt::ForIn { names: bindings, body, .. } => {
+                    names.extend(bindings.iter().cloned());
+                    bound(body, names);
+                }
+                Stmt::TryCatch { body, catch_body, .. } => {
+                    bound(body, names);
+                    bound(catch_body, names);
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut names = HashSet::new();
+    for function in functions {
+        names.extend(function.params.iter().map(|parameter| parameter.name.clone()));
+        bound(&function.body, &mut names);
+        visit_expressions(&function.body, &mut |expression| match expression {
+            Expr::Closure { params, .. } => {
+                names.extend(params.iter().map(|parameter| parameter.name.clone()));
+            }
+            Expr::Match { arms, .. } => {
+                names.extend(arms.iter().filter_map(|arm| arm.binding.clone()));
+            }
+            _ => {}
+        });
+    }
+    names
+}
+
+/// Whether running the statements leaves all elements of lists and maps in their place.
+/// `known` are the functions that do.
+fn keeps_elements(statements: &[Stmt], known: &HashSet<String>) -> bool {
+    fn assigns(statements: &[Stmt]) -> bool {
+        statements.iter().any(|statement| match statement {
+            Stmt::IndexAssign { .. } => true,
+            Stmt::FieldAssign { target, .. } => !is_variable(target),
+            Stmt::If { then_body, else_body, .. } => assigns(then_body) || assigns(else_body),
+            Stmt::While { body, .. } | Stmt::ForIn { body, .. } => assigns(body),
+            Stmt::For { init, step, body, .. } => {
+                assigns(std::slice::from_ref(init))
+                    || assigns(std::slice::from_ref(step))
+                    || assigns(body)
+            }
+            Stmt::TryCatch { body, catch_body, .. } => assigns(body) || assigns(catch_body),
+            _ => false,
+        })
+    }
+    let mut keeps = !assigns(statements);
+    visit_expressions(statements, &mut |expression| {
+        if let Expr::Call { name, .. } = expression {
+            keeps &= known.contains(name);
+        }
+    });
+    keeps
 }
 
 /// The functions in an order where, as far as possible, each comes after those it calls.
@@ -2358,7 +2450,9 @@ fn lower_branch(
                 name, ty, value, ..
             } => {
                 let lowered = lower_binding(b, value, ty.as_ref(), values, ids, m, layouts);
-                emit_retain_borrowed(b, value, &lowered.0, &lowered.1, m, layouts);
+                if !BORROWED.with(|names| names.borrow().contains(name)) {
+                    emit_retain_borrowed(b, value, &lowered.0, &lowered.1, m, layouts);
+                }
                 values.insert(name.clone(), lowered);
                 shadowed.insert(name.clone());
                 for target in &mut *loops {
@@ -2695,6 +2789,14 @@ fn lower_for_in(
             Span::new(0, 0),
         ),
     };
+    // The loop keeps the list, and the list keeps the element.
+    let is_borrowed = value_type.is_none()
+        && KEEPING.with(|functions| keeps_elements(body, &functions.borrow()))
+        && {
+            let element = (names[0].clone(), (Vec::new(), binding_type.clone()));
+            assigned_names(body, &HashMap::from([element])).is_empty()
+        }
+        && BORROWED.with(|borrowed| borrowed.borrow_mut().insert(names[0].clone()));
     let mut lowered_body = vec![Stmt::Let {
         name: names[0].clone(),
         mutable: false,
@@ -2727,6 +2829,9 @@ fn lower_for_in(
         shadowed,
         Some(&step),
     );
+    if is_borrowed {
+        BORROWED.with(|borrowed| borrowed.borrow_mut().remove(&names[0]));
+    }
     if flow != LowerFlow::Returns {
         if let Some((iter_values, iter_type)) = values.get(&iter_name) {
             emit_release_one(b, iter_values, iter_type, m, layouts);
