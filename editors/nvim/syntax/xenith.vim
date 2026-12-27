@@ -16,7 +16,7 @@ syn keyword xenithTodo contained TODO FIXME NOTE HACK XXX
 syn match xenithComment "#.*$" contains=xenithTodo,@Spell
 
 " --- Keywords -------------------------------------------------------------
-syn keyword xenithDeclaration let mut export const external
+syn keyword xenithDeclaration let mut export const external async
 syn keyword xenithDeclaration struct skipwhite nextgroup=xenithTypeDef
 syn keyword xenithDeclaration enum skipwhite nextgroup=xenithTypeDef
 syn keyword xenithDeclaration function fn skipwhite nextgroup=xenithFunction
@@ -25,7 +25,7 @@ syn match xenithFunction contained "\<\w\+\>"
 
 syn keyword xenithConditional if else match
 syn keyword xenithRepeat for while in
-syn keyword xenithStatement return panic
+syn keyword xenithStatement return panic await
 syn keyword xenithBranch skip stop
 syn keyword xenithException try catch
 syn keyword xenithInclude grab from export
