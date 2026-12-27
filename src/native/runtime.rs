@@ -1236,6 +1236,218 @@ void xenith_host_bytes_from_list(void *raw, int64_t *out) {
 }
 void xenith_host_bytes_index_of(void *raw, void *raw_part, int64_t start, int64_t *out) { XenithList *bytes = raw, *part = raw_part; out[0] = xenith_index_of(bytes->data, bytes->length, part->data, part->length, start); }
 void xenith_host_bytes_slice(void *raw, int64_t start, int64_t end, int64_t *out) { XenithList *bytes = raw; int fits = xenith_range_fits(start, end, bytes->length); out[0] = (int64_t)(intptr_t)(fits ? xenith_bytes_new(bytes->data + start, end - start) : (void *)&xenith_error_list); }
+// json_decode<T>: one strict pass over the text makes an index of its values, as bytes that
+// the program owns, and the decoders that check.rs writes read values through that. The
+// children of a value are after it, and `next` skips all of them. In an object, each key is
+// a string and its value is the node after it.
+typedef struct { uint32_t start, end, next, kind; } XenithJsonNode;
+#define XENITH_JSON_DEPTH 128
+static void xenith_json_raise(const char *message) { xenith_raise(message, "XEN-JSON", "JSON Error"); }
+static int xenith_json_digits(const unsigned char *text, int64_t length, int64_t *at) { int64_t start = *at; while (*at < length && text[*at] >= '0' && text[*at] <= '9') (*at)++; return *at > start; }
+static int xenith_json_number(const unsigned char *text, int64_t length, int64_t *at) {
+    if (*at < length && text[*at] == '-') (*at)++;
+    if (*at < length && text[*at] == '0') (*at)++;
+    else if (!xenith_json_digits(text, length, at)) return 0;
+    if (*at < length && text[*at] == '.') { (*at)++; if (!xenith_json_digits(text, length, at)) return 0; }
+    if (*at < length && (text[*at] == 'e' || text[*at] == 'E')) {
+        (*at)++;
+        if (*at < length && (text[*at] == '+' || text[*at] == '-')) (*at)++;
+        if (!xenith_json_digits(text, length, at)) return 0;
+    }
+    return 1;
+}
+static int xenith_json_word(const unsigned char *text, int64_t length, int64_t *at, const char *word) { int64_t size = (int64_t)strlen(word); if (length - *at < size || memcmp(text + *at, word, (size_t)size)) return 0; *at += size; return 1; }
+void xenith_host_json_index(const unsigned char *text, int64_t length, int64_t *out) {
+    out[0] = (int64_t)(intptr_t)&xenith_error_list;
+    if (length > UINT32_MAX - 1) { xenith_json_raise("the JSON is too long"); return; }
+    enum { VALUE, ITEM, FIELD, KEY, AFTER } state = VALUE;
+    uint32_t open[XENITH_JSON_DEPTH];
+    int depth = 0;
+    int64_t at = 0, count = 0, capacity = length / 8 + 8;
+    XenithJsonNode *nodes = malloc((size_t)capacity * sizeof(*nodes));
+    if (!nodes) { xenith_allocation_failure(); return; }
+    for (;;) {
+        xenith_json_ws(text, length, &at);
+        if (at >= length) { if (state == AFTER && !depth) break; goto invalid; }
+        unsigned char c = text[at];
+        int object = depth && nodes[open[depth - 1]].kind == '{';
+        if ((c == '}' && object && (state == FIELD || state == AFTER)) || (c == ']' && depth && !object && (state == ITEM || state == AFTER))) {
+            XenithJsonNode *node = nodes + open[--depth];
+            node->end = (uint32_t)++at; node->next = (uint32_t)count; state = AFTER;
+            continue;
+        }
+        if (state == AFTER) {
+            if (!depth || c != ',') goto invalid;
+            at++; state = object ? KEY : VALUE;
+            continue;
+        }
+        if (count == capacity) {
+            XenithJsonNode *more = realloc(nodes, (size_t)(capacity * 2) * sizeof(*nodes));
+            if (!more) { free(nodes); xenith_allocation_failure(); return; }
+            nodes = more; capacity *= 2;
+        }
+        XenithJsonNode *node = nodes + count++;
+        node->start = (uint32_t)at; node->next = (uint32_t)count; node->kind = c;
+        if (state == FIELD || state == KEY) {
+            if (c != '"' || !xenith_json_string_token(text, length, &at)) goto invalid;
+            node->end = (uint32_t)at;
+            xenith_json_ws(text, length, &at);
+            if (at >= length || text[at] != ':') goto invalid;
+            at++; state = VALUE;
+            continue;
+        }
+        if (c == '{' || c == '[') {
+            if (depth == XENITH_JSON_DEPTH) { free(nodes); xenith_json_raise("the JSON is nested more than 128 deep"); return; }
+            open[depth++] = (uint32_t)(count - 1);
+            at++; state = c == '{' ? FIELD : ITEM;
+            continue;
+        }
+        if (c == '"') { if (!xenith_json_string_token(text, length, &at)) goto invalid; }
+        else if (c == 't') { if (!xenith_json_word(text, length, &at, "true")) goto invalid; }
+        else if (c == 'f') { if (!xenith_json_word(text, length, &at, "false")) goto invalid; }
+        else if (c == 'n') { if (!xenith_json_word(text, length, &at, "null")) goto invalid; }
+        else { node->kind = '0'; if (!xenith_json_number(text, length, &at)) goto invalid; }
+        node->end = (uint32_t)at; state = AFTER;
+    }
+    out[0] = (int64_t)(intptr_t)xenith_bytes_new((const unsigned char *)nodes, count * (int64_t)sizeof(*nodes));
+    free(nodes);
+    return;
+invalid:
+    free(nodes);
+    if (at >= length) { xenith_json_raise("not valid JSON: it ends too early"); return; }
+    {
+        char message[96]; int64_t line = 1, column = 1;
+        for (int64_t i = 0; i < at; i++) { if (text[i] == '\n') { line++; column = 1; } else if ((text[i] & 0xc0) != 0x80) column++; }
+        snprintf(message, sizeof(message), "not valid JSON at line %lld, column %lld", (long long)line, (long long)column);
+        xenith_json_raise(message);
+    }
+}
+static const XenithJsonNode *xenith_json_node(void *raw, int64_t at) { return (const XenithJsonNode *)((XenithList *)raw)->data + at; }
+// Adds a part of a path if it fits, and reports whether it did.
+static int xenith_json_path_add(char *path, size_t size, size_t *used, const char *before, const char *part, size_t length, const char *after) {
+    size_t add = strlen(before) + length + strlen(after);
+    if (*used + add + 4 > size) { memcpy(path + *used, "...", 4); *used += 3; return 0; }
+    *used += (size_t)snprintf(path + *used, size - *used, "%s%.*s%s", before, (int)length, part, after);
+    return 1;
+}
+// Where a node is, as in `users[2].name`: down from the root, to the child that has it.
+static size_t xenith_json_path(const unsigned char *text, void *raw, int64_t target, char *path, size_t size) {
+    size_t used = 0; int64_t at = 0; path[0] = 0;
+    while (at != target) {
+        const XenithJsonNode *parent = xenith_json_node(raw, at);
+        int object = parent->kind == '{'; int64_t child = at + 1, position = 0;
+        while (child < parent->next) {
+            int64_t value = object ? child + 1 : child;
+            if (target < xenith_json_node(raw, value)->next) {
+                const XenithJsonNode *key = xenith_json_node(raw, child); char number[24]; int fits;
+                if (object) fits = xenith_json_path_add(path, size, &used, used ? "." : "", (const char *)text + key->start + 1, key->end - key->start - 2, "");
+                else { snprintf(number, sizeof(number), "%lld", (long long)position); fits = xenith_json_path_add(path, size, &used, "[", number, strlen(number), "]"); }
+                if (!fits || target == child) return used;
+                at = value;
+                break;
+            }
+            child = xenith_json_node(raw, value)->next; position++;
+        }
+        if (child >= parent->next) break;
+    }
+    return used;
+}
+static void xenith_json_problem(const unsigned char *text, void *raw, int64_t at, const char *problem) {
+    char path[200], message[720];
+    size_t used = xenith_json_path(text, raw, at, path, sizeof(path));
+    snprintf(message, sizeof(message), "%s%s%s", path, used ? ": " : "", problem);
+    xenith_json_raise(message);
+}
+static void xenith_json_expected(const unsigned char *text, void *raw, int64_t at, const char *expected) {
+    uint32_t kind = xenith_json_node(raw, at)->kind; char problem[160];
+    const char *found = kind == '{' ? "an object" : kind == '[' ? "a list" : kind == '"' ? "a string" : kind == '0' ? "a number" : kind == 'n' ? "null" : kind == 't' ? "true" : "false";
+    snprintf(problem, sizeof(problem), "expected %s, found %s", expected, found);
+    xenith_json_problem(text, raw, at, problem);
+}
+void xenith_host_json_text(const unsigned char *text, int64_t length, void *raw, int64_t at, int64_t *out) {
+    (void)length; out[0] = (int64_t)(intptr_t)xenith_empty_text; out[1] = 0;
+    const XenithJsonNode *node = xenith_json_node(raw, at);
+    if (node->kind != '"') { xenith_json_expected(text, raw, at, "a string"); return; }
+    unsigned char *value = xenith_empty_text, *error = xenith_empty_text; int64_t value_length = 0, error_length = 0;
+    int64_t size = (int64_t)node->end - node->start;
+    if (!memchr(text + node->start, '\\', (size_t)size)) xenith_text(text + node->start + 1, size - 2, &value, &value_length);
+    else xenith_json_string(text + node->start, size, &value, &value_length, &error, &error_length);
+    if (error_length) { char problem[160]; snprintf(problem, sizeof(problem), "%.*s", (int)error_length, (const char *)error); xenith_release(error); xenith_json_problem(text, raw, at, problem); return; }
+    out[0] = (int64_t)(intptr_t)value; out[1] = value_length;
+}
+static int64_t xenith_json_whole(const unsigned char *text, void *raw, int64_t at, int64_t least, int64_t most, const char *name) {
+    const XenithJsonNode *node = xenith_json_node(raw, at); char problem[64];
+    if (node->kind != '0') { xenith_json_expected(text, raw, at, "a whole number"); return 0; }
+    int64_t i = node->start, value = 0; int negative = text[i] == '-'; if (negative) i++;
+    for (; i < node->end; i++) {
+        if (text[i] < '0' || text[i] > '9') { xenith_json_problem(text, raw, at, "expected a whole number"); return 0; }
+        int digit = text[i] - '0';
+        if (__builtin_mul_overflow(value, 10, &value) || __builtin_sub_overflow(value, digit, &value)) goto outside;
+    }
+    if (!negative) { if (value == INT64_MIN) goto outside; value = -value; }
+    if (value >= least && value <= most) return value;
+outside:
+    snprintf(problem, sizeof(problem), "the number doesn't fit in an %s", name);
+    xenith_json_problem(text, raw, at, problem);
+    return 0;
+}
+void xenith_host_json_i32(const unsigned char *text, int64_t length, void *raw, int64_t at, int64_t *out) { (void)length; out[0] = xenith_json_whole(text, raw, at, INT32_MIN, INT32_MAX, "i32"); }
+void xenith_host_json_i64(const unsigned char *text, int64_t length, void *raw, int64_t at, int64_t *out) { (void)length; out[0] = xenith_json_whole(text, raw, at, INT64_MIN, INT64_MAX, "i64"); }
+void xenith_host_json_float(const unsigned char *text, int64_t length, void *raw, int64_t at, int64_t *out) {
+    (void)length; out[0] = 0;
+    const XenithJsonNode *node = xenith_json_node(raw, at);
+    if (node->kind != '0') { xenith_json_expected(text, raw, at, "a number"); return; }
+    size_t size = node->end - node->start; char small[64]; char *buffer = size < sizeof(small) ? small : malloc(size + 1);
+    if (!buffer) { xenith_allocation_failure(); return; }
+    memcpy(buffer, text + node->start, size); buffer[size] = 0;
+    double value = strtod(buffer, NULL);
+    if (buffer != small) free(buffer);
+    if (!isfinite(value)) { xenith_json_problem(text, raw, at, "the number doesn't fit in a float"); return; }
+    memcpy(out, &value, 8);
+}
+void xenith_host_json_bool(const unsigned char *text, int64_t length, void *raw, int64_t at, int64_t *out) { (void)length; uint32_t kind = xenith_json_node(raw, at)->kind; out[0] = kind == 't'; if (kind != 't' && kind != 'f') xenith_json_expected(text, raw, at, "true or false"); }
+void xenith_host_json_null(const unsigned char *text, int64_t length, void *raw, int64_t at) { (void)length; if (xenith_json_node(raw, at)->kind != 'n') xenith_json_expected(text, raw, at, "null"); }
+void xenith_host_json_is_null(void *raw, int64_t at, int64_t *out) { out[0] = xenith_json_node(raw, at)->kind == 'n'; }
+void xenith_host_json_next(void *raw, int64_t at, int64_t *out) { out[0] = xenith_json_node(raw, at)->next; }
+// Both give the place after the last child. `count` is how many values there have to be, or -1.
+void xenith_host_json_list(const unsigned char *text, int64_t length, void *raw, int64_t at, int64_t count, int64_t *out) {
+    (void)length; const XenithJsonNode *node = xenith_json_node(raw, at); out[0] = node->next;
+    if (node->kind != '[') { xenith_json_expected(text, raw, at, "a list"); return; }
+    if (count < 0) return;
+    int64_t found = 0; char problem[96];
+    for (int64_t item = at + 1; item < node->next; item = xenith_json_node(raw, item)->next) found++;
+    if (found != count) { snprintf(problem, sizeof(problem), "expected a list of %lld, found %lld", (long long)count, (long long)found); xenith_json_problem(text, raw, at, problem); }
+}
+void xenith_host_json_object(const unsigned char *text, int64_t length, void *raw, int64_t at, int64_t *out) { (void)length; const XenithJsonNode *node = xenith_json_node(raw, at); out[0] = node->next; if (node->kind != '{') xenith_json_expected(text, raw, at, "an object"); }
+// The value of a field, or -1. If the object has the name more than once, the last one counts.
+void xenith_host_json_field(const unsigned char *text, int64_t length, void *raw, int64_t at, const unsigned char *name, int64_t name_length, int64_t needed, int64_t *out) {
+    (void)length; out[0] = -1; int64_t end = xenith_json_node(raw, at)->next;
+    for (int64_t key = at + 1; key < end; key = xenith_json_node(raw, key + 1)->next) {
+        const XenithJsonNode *node = xenith_json_node(raw, key); const unsigned char *start = text + node->start;
+        int64_t size = (int64_t)node->end - node->start;
+        int same = size - 2 == name_length && !memcmp(start + 1, name, (size_t)name_length);
+        if (same || (size - 2 > name_length && memchr(start, '\\', (size_t)size) && xenith_json_key_matches(text, node->start, node->end, name, name_length))) out[0] = key + 1;
+    }
+    if (out[0] >= 0 || !needed) return;
+    char path[200], message[512]; size_t used = xenith_json_path(text, raw, at, path, sizeof(path));
+    snprintf(message, sizeof(message), "%s%s%.*s is missing", path, used ? "." : "", name_length > 200 ? 200 : (int)name_length, (const char *)name);
+    xenith_json_raise(message);
+}
+// The name of an enum's variant: the string itself, or the only key of an object.
+void xenith_host_json_variant(const unsigned char *text, int64_t length, void *raw, int64_t at, int64_t *out) {
+    out[0] = (int64_t)(intptr_t)xenith_empty_text; out[1] = 0;
+    const XenithJsonNode *node = xenith_json_node(raw, at);
+    if (node->kind == '"') { xenith_host_json_text(text, length, raw, at, out); return; }
+    if (node->kind != '{') { xenith_json_expected(text, raw, at, "a string or an object"); return; }
+    if (node->next == at + 1 || xenith_json_node(raw, at + 2)->next != node->next) { xenith_json_problem(text, raw, at, "expected an object with one field"); return; }
+    xenith_host_json_text(text, length, raw, at + 1, out);
+}
+void xenith_host_json_payload(void *raw, int64_t at, int64_t *out) { out[0] = xenith_json_node(raw, at)->kind == '{' ? at + 2 : -1; }
+void xenith_host_json_unknown(const unsigned char *text, int64_t length, void *raw, int64_t at, const unsigned char *names, int64_t names_length) {
+    (void)length; char problem[400]; int cut = names_length > 300;
+    snprintf(problem, sizeof(problem), "expected one of %.*s%s", cut ? 300 : (int)names_length, (const char *)names, cut ? "..." : "");
+    xenith_json_problem(text, raw, at, problem);
+}
 int8_t xenith_list_contains_i64(void *raw, int64_t needle) { XenithList *list = raw; for (int64_t i = 0; i < list->length; i++) { int64_t value = 0; memcpy(&value, list->data + i * list->width, 8); if (value == needle) return 1; } return 0; }
 "#
 );
