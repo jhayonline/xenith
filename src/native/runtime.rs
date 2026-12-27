@@ -709,6 +709,7 @@ typedef struct { unsigned char bytes[128]; } XenithIndirectResult;
 static void xenith_host_text(int64_t *out, const void *data, int64_t length) { unsigned char *text; xenith_text(data, length, &text, &out[1]); out[0] = (int64_t)(intptr_t)text; }
 "#,
     include_str!("tasks.c"),
+    include_str!("crypto.c"),
     r#"void xenith_tcp_timeout(int64_t connection, int64_t read_ms, int64_t write_ms, unsigned char **error, int64_t *error_len) { *error = xenith_empty_text; *error_len = 0; if (connection < 0 || read_ms < 0 || write_ms < 0) { xenith_fs_error("TCP timeouts must be non-negative", error, error_len); return; } struct timeval read_timeout = {read_ms / 1000, (read_ms % 1000) * 1000}; struct timeval write_timeout = {write_ms / 1000, (write_ms % 1000) * 1000}; if (setsockopt((int)connection, SOL_SOCKET, SO_RCVTIMEO, &read_timeout, sizeof(read_timeout)) < 0 || setsockopt((int)connection, SOL_SOCKET, SO_SNDTIMEO, &write_timeout, sizeof(write_timeout)) < 0) xenith_fs_error("unable to set TCP timeouts", error, error_len); }
 static void xenith_tcp_address_text(const struct sockaddr_in *endpoint, unsigned char **out, int64_t *out_len) { char host[INET_ADDRSTRLEN]; char buffer[INET_ADDRSTRLEN + 8]; if (!inet_ntop(AF_INET, &endpoint->sin_addr, host, sizeof(host))) { xenith_raise("unable to format TCP address", "XEN300", "TCP Error"); return; } int written = snprintf(buffer, sizeof(buffer), "%s:%d", host, (int)ntohs(endpoint->sin_port)); if (written <= 0 || written >= (int)sizeof(buffer)) { xenith_raise("unable to format TCP address", "XEN300", "TCP Error"); return; } xenith_text(buffer, written, out, out_len); }
 static void xenith_tcp_storage_text(const struct sockaddr_storage *endpoint, unsigned char **out, int64_t *out_len) { char host[INET6_ADDRSTRLEN]; char buffer[INET6_ADDRSTRLEN + 16]; uint16_t port = 0; const void *address = NULL; if (endpoint->ss_family == AF_INET) { const struct sockaddr_in *ipv4 = (const struct sockaddr_in *)endpoint; address = &ipv4->sin_addr; port = ntohs(ipv4->sin_port); } else if (endpoint->ss_family == AF_INET6) { const struct sockaddr_in6 *ipv6 = (const struct sockaddr_in6 *)endpoint; address = &ipv6->sin6_addr; port = ntohs(ipv6->sin6_port); } else { xenith_raise("unable to format TCP address", "XEN300", "TCP Error"); return; } if (!inet_ntop(endpoint->ss_family, address, host, sizeof(host))) { xenith_raise("unable to format TCP address", "XEN300", "TCP Error"); return; } int written = endpoint->ss_family == AF_INET6 ? snprintf(buffer, sizeof(buffer), "[%s]:%u", host, (unsigned)port) : snprintf(buffer, sizeof(buffer), "%s:%u", host, (unsigned)port); if (written <= 0 || written >= (int)sizeof(buffer)) { xenith_raise("unable to format TCP address", "XEN300", "TCP Error"); return; } xenith_text(buffer, written, out, out_len); }
@@ -1240,6 +1241,19 @@ void xenith_host_bytes_from_list(void *raw, int64_t *out) {
 }
 void xenith_host_bytes_index_of(void *raw, void *raw_part, int64_t start, int64_t *out) { XenithList *bytes = raw, *part = raw_part; out[0] = xenith_index_of(bytes->data, bytes->length, part->data, part->length, start); }
 void xenith_host_bytes_slice(void *raw, int64_t start, int64_t end, int64_t *out) { XenithList *bytes = raw; int fits = xenith_range_fits(start, end, bytes->length); out[0] = (int64_t)(intptr_t)(fits ? xenith_bytes_new(bytes->data + start, end - start) : (void *)&xenith_error_list); }
+// When a file last changed, in milliseconds since 1970.
+void xenith_host_fs_modified(const unsigned char *path, int64_t length, int64_t *out) {
+    out[0] = 0; out[1] = (int64_t)(intptr_t)xenith_empty_text; out[2] = 0;
+    char *name = xenith_fs_path(path, length); if (!name) return;
+    struct stat info; int failed = stat(name, &info); free(name);
+    if (failed) { xenith_host_text(out + 1, "unable to stat path", 19); return; }
+#if defined(__APPLE__)
+    struct timespec changed = info.st_mtimespec;
+#else
+    struct timespec changed = info.st_mtim;
+#endif
+    out[0] = (int64_t)changed.tv_sec * 1000 + changed.tv_nsec / 1000000;
+}
 // json_decode<T>: one strict pass over the text makes an index of its values, as bytes that
 // the program owns, and the decoders that check.rs writes read values through that. The
 // children of a value are after it, and `next` skips all of them. In an object, each key is

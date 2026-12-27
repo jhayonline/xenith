@@ -2259,6 +2259,18 @@ fn host_functions() -> Vec<(&'static str, Vec<Type>, Type)> {
             Type::Tuple(vec![Type::I64, Type::String]),
         ),
         ("host_bytes_slice", vec![Type::Bytes, Type::I32, Type::I32], Type::Bytes),
+        ("host_bytes_to_base64", vec![Type::Bytes, Type::Bool], Type::String),
+        (
+            "host_bytes_from_base64",
+            vec![Type::String, Type::Bool],
+            Type::Tuple(vec![Type::Bytes, Type::Bool]),
+        ),
+        ("host_crypto_sha256", vec![Type::Bytes], Type::Bytes),
+        ("host_crypto_hmac_sha256", vec![Type::Bytes, Type::Bytes], Type::Bytes),
+        ("host_crypto_same", vec![Type::Bytes, Type::Bytes], Type::Bool),
+        ("host_crypto_hash_password", vec![Type::String], Type::String),
+        ("host_crypto_check_password", vec![Type::String, Type::String], Type::Bool),
+        ("host_fs_modified", vec![Type::String], Type::Tuple(vec![Type::I64, Type::String])),
     ]
 }
 

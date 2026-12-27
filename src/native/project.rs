@@ -290,6 +290,7 @@ pub(super) const STANDARD_MODULES: &[(&str, &str)] = &[
     ("bytes", "building, searching and cutting bytes"),
     ("cli", "command line options"),
     ("config", "KEY=VALUE configuration files"),
+    ("crypto", "hashes, signatures and passwords"),
     ("db", "SQLite database access"),
     ("env", "process arguments and environment"),
     ("fs", "filesystem operations"),
@@ -367,6 +368,7 @@ fn standard_native_source(name: &str) -> Option<&'static str> {
              export function is_file(path: string) -> bool { return fs_is_file(path); }\n\
              export function is_dir(path: string) -> bool { return fs_is_dir(path); }\n\
              export function size(path: string) -> Outcome<i64, FsError> { let result: tuple<i64, string> = fs_size(path); if (len(result[1]) != 0) { return Outcome<i64, FsError>::Fail(FsError { code: \"XEN-FS\", message: result[1], help: \"check that the path exists and its size can be read\" }); } return Outcome<i64, FsError>::Pass(result[0]); }\n\
+             export function modified(path: string) -> Outcome<i64, FsError> { let result: tuple<i64, string> = host_fs_modified(path); if (len(result[1]) != 0) { return Outcome<i64, FsError>::Fail(FsError { code: \"XEN-FS\", message: result[1], help: \"check that the path exists\" }); } return Outcome<i64, FsError>::Pass(result[0]); }\n\
              export function list_dir(path: string) -> Outcome<list<string>, FsError> { let result: tuple<list<string>, string> = fs_list(path); if (len(result[1]) != 0) { return Outcome<list<string>, FsError>::Fail(FsError { code: \"XEN-FS\", message: result[1], help: \"check that the path is a readable directory\" }); } return Outcome<list<string>, FsError>::Pass(result[0]); }\n\
              export function create_dir(path: string) -> Outcome<null, FsError> { let error: string = fs_create_dir(path); if (len(error) != 0) { return Outcome<null, FsError>::Fail(FsError { code: \"XEN-FS\", message: error, help: \"check that the parent directory exists and is writable\" }); } return Outcome<null, FsError>::Pass(null); }\n\
              export function remove_dir(path: string) -> Outcome<null, FsError> { let error: string = fs_remove_dir(path); if (len(error) != 0) { return Outcome<null, FsError>::Fail(FsError { code: \"XEN-FS\", message: error, help: \"check that the directory exists and is empty\" }); } return Outcome<null, FsError>::Pass(null); }",
@@ -484,6 +486,13 @@ fn standard_native_source(name: &str) -> Option<&'static str> {
             "export function integer(minimum: i64, maximum: i64) -> i64 { return random_integer(minimum, maximum); }\n\
              export function byte_array(length: i64) -> bytes { return random_bytes(length); }",
         ),
+        "crypto" => Some(
+            "export function sha256(data: bytes) -> bytes { return host_crypto_sha256(data); }\n\
+             export function hmac_sha256(key: bytes, data: bytes) -> bytes { return host_crypto_hmac_sha256(key, data); }\n\
+             export function same(left: bytes, right: bytes) -> bool { return host_crypto_same(left, right); }\n\
+             export function hash_password(password: string) -> string { return host_crypto_hash_password(password); }\n\
+             export function check_password(password: string, stored: string) -> bool { return host_crypto_check_password(password, stored); }",
+        ),
         "outcome" => Some("export enum Outcome<T, E> { Pass(T), Fail(E) }"),
         "text" => Some(
             "export struct TextError { code: string, message: string, help: string }\n\
@@ -507,7 +516,11 @@ fn standard_native_source(name: &str) -> Option<&'static str> {
             "export function from_list(values: list<i32>) -> bytes { return host_bytes_from_list(values); }\n\
              export function slice(data: bytes, start: i32, end: i32) -> bytes { return host_bytes_slice(data, start, end); }\n\
              export function index_of(data: bytes, part: bytes) -> Option<i32> { let index = host_bytes_index_of(data, part, 0); if (index < 0) return None; return Some(index); }\n\
-             export function index_of_from(data: bytes, part: bytes, start: i32) -> Option<i32> { let index = host_bytes_index_of(data, part, start); if (index < 0) return None; return Some(index); }",
+             export function index_of_from(data: bytes, part: bytes, start: i32) -> Option<i32> { let index = host_bytes_index_of(data, part, start); if (index < 0) return None; return Some(index); }\n\
+             export function to_base64(data: bytes) -> string { return host_bytes_to_base64(data, false); }\n\
+             export function from_base64(text: string) -> Option<bytes> { let result: tuple<bytes, bool> = host_bytes_from_base64(text, false); if (!result[1]) return None; return Some(result[0]); }\n\
+             export function to_base64url(data: bytes) -> string { return host_bytes_to_base64(data, true); }\n\
+             export function from_base64url(text: string) -> Option<bytes> { let result: tuple<bytes, bool> = host_bytes_from_base64(text, true); if (!result[1]) return None; return Some(result[0]); }",
         ),
         "task" => Some(
             "export function spawn(work: fn() -> null) -> i64 { return host_task_spawn(work); }\n\
