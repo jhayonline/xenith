@@ -494,7 +494,7 @@ impl WorkspaceIndex {
             }) {
                 if let Some(target_path) = resolve_import_path(&module.path, &import.path) {
                     if let Some(target) = self.modules.get(&target_path) {
-                        return exported_items(target);
+                        return target.program.as_ref().map(exported_items).unwrap_or_default();
                     }
                 }
                 return standard_items(&import.path);
@@ -554,7 +554,7 @@ impl WorkspaceIndex {
                 if let Some(target_path) = resolve_import_path(&module.path, &import.path) {
                     if let Some(target) = self.modules.get(&target_path) {
                         for binding in &import.names {
-                            if let Some((_, detail, kind)) = exported_items(target)
+                            if let Some((_, detail, kind)) = target.program.as_ref().map(exported_items).unwrap_or_default()
                                 .into_iter()
                                 .find(|(name, _, _)| *name == binding.original)
                             {
@@ -1481,7 +1481,8 @@ fn builtin_methods(ty: &Type) -> Vec<(String, String, CompletionItemKind)> {
             ("contains", "contains(key) -> bool"),
             ("remove", "remove(key) -> i32"),
         ],
-        Type::String | Type::Bytes => &[("len", "len() -> i32")],
+        Type::String => &[("len", "len() -> i32"), ("contains", "contains(part) -> bool")],
+        Type::Bytes => &[("len", "len() -> i32"), ("contains", "contains(byte) -> bool")],
         _ => &[],
     };
     methods
@@ -1490,10 +1491,7 @@ fn builtin_methods(ty: &Type) -> Vec<(String, String, CompletionItemKind)> {
         .collect()
 }
 
-fn exported_items(module: &IndexedModule) -> Vec<(String, String, CompletionItemKind)> {
-    let Some(program) = &module.program else {
-        return Vec::new();
-    };
+fn exported_items(program: &Program) -> Vec<(String, String, CompletionItemKind)> {
     let mut items = Vec::new();
     for function in program.functions.iter().filter(|item| item.exported) {
         items.push((
@@ -1530,96 +1528,12 @@ pub fn constant_detail(constant: &syntax::Constant) -> String {
     format!("const {}: {}", constant.name, display_type(&constant.ty))
 }
 
+/// What a standard module exports, read from its own source.
 fn standard_items(path: &str) -> Vec<(String, String, CompletionItemKind)> {
-    let names: &[(&str, CompletionItemKind)] = match path {
-        "std::env" => &[
-            ("get", CompletionItemKind::FUNCTION),
-            ("set", CompletionItemKind::FUNCTION),
-            ("unset", CompletionItemKind::FUNCTION),
-            ("all", CompletionItemKind::FUNCTION),
-            ("args", CompletionItemKind::FUNCTION),
-            ("cwd", CompletionItemKind::FUNCTION),
-            ("exit", CompletionItemKind::FUNCTION),
-        ],
-        "std::fs" => &[
-            ("FsError", CompletionItemKind::STRUCT),
-            ("read", CompletionItemKind::FUNCTION),
-            ("write", CompletionItemKind::FUNCTION),
-            ("append", CompletionItemKind::FUNCTION),
-            ("read_bytes", CompletionItemKind::FUNCTION),
-            ("write_bytes", CompletionItemKind::FUNCTION),
-            ("remove", CompletionItemKind::FUNCTION),
-            ("exists", CompletionItemKind::FUNCTION),
-            ("list", CompletionItemKind::FUNCTION),
-        ],
-        "std::json" => &[
-            ("encode", CompletionItemKind::FUNCTION),
-            ("Value", CompletionItemKind::STRUCT),
-            ("JsonError", CompletionItemKind::STRUCT),
-            ("parse", CompletionItemKind::FUNCTION),
-            ("get", CompletionItemKind::FUNCTION),
-            ("at", CompletionItemKind::FUNCTION),
-            ("set", CompletionItemKind::FUNCTION),
-            ("append", CompletionItemKind::FUNCTION),
-            ("kind", CompletionItemKind::FUNCTION),
-            ("as_string", CompletionItemKind::FUNCTION),
-            ("as_i64", CompletionItemKind::FUNCTION),
-            ("stringify", CompletionItemKind::FUNCTION),
-            ("format", CompletionItemKind::FUNCTION),
-        ],
-        "std::db" => &[
-            ("open", CompletionItemKind::FUNCTION),
-            ("execute", CompletionItemKind::FUNCTION),
-            ("prepare", CompletionItemKind::FUNCTION),
-            ("bind_i64", CompletionItemKind::FUNCTION),
-            ("bind_string", CompletionItemKind::FUNCTION),
-            ("step", CompletionItemKind::FUNCTION),
-            ("close", CompletionItemKind::FUNCTION),
-        ],
-        "std::io" => &[
-            ("IoError", CompletionItemKind::STRUCT),
-            ("read_stdin", CompletionItemKind::FUNCTION),
-            ("write_stdout", CompletionItemKind::FUNCTION),
-            ("write_stderr", CompletionItemKind::FUNCTION),
-        ],
-        "std::process" => &[
-            ("ProcessError", CompletionItemKind::STRUCT),
-            ("ProcessOutput", CompletionItemKind::STRUCT),
-            ("run", CompletionItemKind::FUNCTION),
-        ],
-        "std::time" => &[
-            ("unix_seconds", CompletionItemKind::FUNCTION),
-            ("unix_millis", CompletionItemKind::FUNCTION),
-            ("monotonic_millis", CompletionItemKind::FUNCTION),
-            ("sleep_millis", CompletionItemKind::FUNCTION),
-        ],
-        "std::random" => &[
-            ("integer", CompletionItemKind::FUNCTION),
-            ("byte_array", CompletionItemKind::FUNCTION),
-        ],
-        "std::net" => &[
-            ("bind", CompletionItemKind::FUNCTION),
-            ("accept", CompletionItemKind::FUNCTION),
-            ("read", CompletionItemKind::FUNCTION),
-            ("write", CompletionItemKind::FUNCTION),
-            ("connect", CompletionItemKind::FUNCTION),
-            ("close", CompletionItemKind::FUNCTION),
-            ("timeout", CompletionItemKind::FUNCTION),
-            ("local_address", CompletionItemKind::FUNCTION),
-            ("peer_address", CompletionItemKind::FUNCTION),
-            ("poller", CompletionItemKind::FUNCTION),
-            ("watch", CompletionItemKind::FUNCTION),
-            ("unwatch", CompletionItemKind::FUNCTION),
-            ("ready", CompletionItemKind::FUNCTION),
-        ],
-        "std::outcome" => &[("Outcome", CompletionItemKind::ENUM)],
-        "std::text" => &[("join", CompletionItemKind::FUNCTION)],
-        _ => &[],
-    };
-    names
-        .iter()
-        .map(|(name, kind)| ((*name).to_owned(), format!("{} from {path}", name), *kind))
-        .collect()
+    path.strip_prefix("std::")
+        .and_then(super::project::standard_module)
+        .map(|program| exported_items(&program))
+        .unwrap_or_default()
 }
 
 fn analyzer_type(ty: &Type) -> String {
@@ -3073,40 +2987,13 @@ pub fn completion_words(analysis: &Analysis) -> Vec<(String, String, CompletionI
         ("export", "export a declaration", CompletionItemKind::KEYWORD),
         ("try", "handle errors", CompletionItemKind::KEYWORD),
         ("catch", "error handler", CompletionItemKind::KEYWORD),
-        (
-            "std::env",
-            "process arguments and environment",
-            CompletionItemKind::MODULE,
-        ),
-        (
-            "std::fs",
-            "filesystem operations",
-            CompletionItemKind::MODULE,
-        ),
-        (
-            "std::json",
-            "JSON parsing and serialization",
-            CompletionItemKind::MODULE,
-        ),
-        (
-            "std::db",
-            "SQLite database access",
-            CompletionItemKind::MODULE,
-        ),
-        (
-            "std::io",
-            "standard input and output",
-            CompletionItemKind::MODULE,
-        ),
-        (
-            "std::process",
-            "subprocess execution",
-            CompletionItemKind::MODULE,
-        ),
     ]
     .into_iter()
     .map(|(label, detail, kind)| (label.to_owned(), detail.to_owned(), kind))
     .collect::<Vec<_>>();
+    words.extend(super::project::STANDARD_MODULES.iter().map(|(name, detail)| {
+        (format!("std::{name}"), (*detail).to_owned(), CompletionItemKind::MODULE)
+    }));
     words.extend(analysis.symbols.iter().map(|symbol| {
         (
             symbol.name.clone(),
@@ -3278,6 +3165,19 @@ mod tests {
             index.member_type(&path, "second", second_use),
             Some(Type::Named("User".into()))
         );
+    }
+
+    /// Each standard module parses, is offered by name, and offers what it exports.
+    #[test]
+    fn standard_modules_are_known_to_editors() {
+        for (name, _) in crate::native::project::STANDARD_MODULES {
+            let items = standard_items(&format!("std::{name}"));
+            assert!(!items.is_empty(), "std::{name}");
+        }
+        let text = standard_items("std::text");
+        let split = text.iter().find(|item| item.0 == "split").unwrap();
+        assert_eq!(split.1, "function split(text: string, separator: string) -> list<string>");
+        assert!(standard_items("std::nothing").is_empty());
     }
 
     /// A config module in the shape OsXLand uses: anonymous struct literals,

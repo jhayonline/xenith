@@ -7180,9 +7180,23 @@ fn lower_inner(
                 );
                 return (result, Type::I32);
             }
+            if let Some(result) = super::check::host_result(name)
+                && !ids.contains_key(name)
+            {
+                let arguments: Vec<_> = arguments
+                    .iter()
+                    .map(|argument| lower_operand(b, argument, v, ids, m, l).0)
+                    .collect();
+                return (host_call(b, m, name, &arguments.concat(), &result, l), result);
+            }
             if name == "contains" && !ids.contains_key(name) {
                 let (collection, collection_type) = lower_operand(b, &arguments[0], v, ids, m, l);
                 let key = lower_operand(b, &arguments[1], v, ids, m, l).0;
+                if collection_type == Type::String {
+                    let lanes = [collection, key].concat();
+                    let found = host_call(b, m, "host_text_contains", &lanes, &Type::Bool, l);
+                    return (found, Type::Bool);
+                }
                 if matches!(collection_type, Type::List(_)) {
                     let Type::List(element) = collection_type else {
                         unreachable!()
@@ -7516,7 +7530,10 @@ fn infer_lowered_type(
         }
         Expr::Call { name, .. } => match super::check::conversion(name) {
             Some(target) if !ids.contains_key(name) => target,
-            _ => ids[name].1.clone(),
+            _ => match ids.get(name) {
+                Some((_, result)) => result.clone(),
+                None => super::check::host_result(name).expect("checked function"),
+            },
         },
         Expr::StructLiteral { name, .. } => Type::Named(name.clone()),
         Expr::Field { base, name } => {
@@ -7578,6 +7595,45 @@ fn runtime_call(
     b.func.dfg.ext_funcs[callee].colocated = true;
     let call = b.ins().call(callee, arguments);
     b.inst_results(call).to_vec()
+}
+
+/// Calls one of `check::host_functions`. Each lane of the result has 8 bytes, whatever its
+/// type.
+fn host_call(
+    b: &mut FunctionBuilder,
+    m: &mut ObjectModule,
+    name: &str,
+    arguments: &[Value],
+    result: &Type,
+    layouts: &HashMap<String, StructLayout>,
+) -> Vec<Value> {
+    let mut lanes: Vec<Value> = arguments
+        .iter()
+        .map(|value| match b.func.dfg.value_type(*value) {
+            types::I8 => b.ins().uextend(types::I64, *value),
+            types::I32 => b.ins().sextend(types::I64, *value),
+            _ => *value,
+        })
+        .collect();
+    let results = if *result == Type::Null { Vec::new() } else { flat(result, layouts) };
+    let slot = b.create_sized_stack_slot(StackSlotData::new(
+        StackSlotKind::ExplicitSlot,
+        8 * results.len() as u32,
+        3,
+    ));
+    if !results.is_empty() {
+        lanes.push(b.ins().stack_addr(types::I64, slot, 0));
+    }
+    let parameters = lanes.iter().map(|lane| AbiParam::new(b.func.dfg.value_type(*lane))).collect();
+    let _ = runtime_call(b, m, &format!("xenith_{name}"), parameters, vec![], &lanes);
+    if results.is_empty() {
+        return vec![b.ins().iconst(types::I8, 0)];
+    }
+    results
+        .into_iter()
+        .enumerate()
+        .map(|(index, lane)| b.ins().stack_load(lane, slot, 8 * index as i32))
+        .collect()
 }
 
 fn lane_metadata(

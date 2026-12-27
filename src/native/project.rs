@@ -1014,6 +1014,30 @@ fn keep_private_declarations(program: &mut Program, path: &Path) {
     }
 }
 
+/// The standard modules, for editors.
+pub(super) const STANDARD_MODULES: &[(&str, &str)] = &[
+    ("bytes", "building, searching and cutting bytes"),
+    ("cli", "command line options"),
+    ("config", "KEY=VALUE configuration files"),
+    ("db", "SQLite database access"),
+    ("env", "process arguments and environment"),
+    ("fs", "filesystem operations"),
+    ("io", "standard input and output"),
+    ("json", "JSON parsing and serialization"),
+    ("net", "TCP connections and servers"),
+    ("outcome", "results that can be a failure"),
+    ("process", "subprocess execution"),
+    ("random", "random numbers and bytes"),
+    ("text", "splitting, searching and changing text"),
+    ("time", "clocks and sleeping"),
+];
+
+/// The declarations of a standard module.
+pub(super) fn standard_module(name: &str) -> Option<Program> {
+    let source = standard_native_source(name)?;
+    syntax::parse(&PathBuf::from(format!("std::{name}")), source).ok()
+}
+
 fn standard_native_source(name: &str) -> Option<&'static str> {
     match name {
         "env" => Some(
@@ -1189,7 +1213,28 @@ fn standard_native_source(name: &str) -> Option<&'static str> {
         ),
         "outcome" => Some("export enum Outcome<T, E> { Pass(T), Fail(E) }"),
         "text" => Some(
-            "export function join(parts: list<string>, separator: string) -> string { let mut out: string = \"\"; let mut first: bool = true; for (part in parts) { if (first) { first = false; } else { out = out + separator; } out = out + part; } return out; }",
+            "export struct TextError { code: string, message: string, help: string }\n\
+             grab { Outcome } from \"std::outcome\";\n\
+             export function join(parts: list<string>, separator: string) -> string { return host_text_join(parts, separator); }\n\
+             export function split(text: string, separator: string) -> list<string> { return host_text_split(text, separator); }\n\
+             export function index_of(text: string, part: string) -> Option<i32> { let index = host_text_index_of(text, part, 0); if (index < 0) return None; return Some(index); }\n\
+             export function index_of_from(text: string, part: string, start: i32) -> Option<i32> { let index = host_text_index_of(text, part, start); if (index < 0) return None; return Some(index); }\n\
+             export function slice(text: string, start: i32, end: i32) -> string { return host_text_slice(text, start, end); }\n\
+             export function trim(text: string) -> string { return host_text_trim(text); }\n\
+             export function starts_with(text: string, part: string) -> bool { return host_text_starts_with(text, part); }\n\
+             export function ends_with(text: string, part: string) -> bool { return host_text_ends_with(text, part); }\n\
+             export function lower(text: string) -> string { return host_text_lower(text); }\n\
+             export function upper(text: string) -> string { return host_text_upper(text); }\n\
+             export function replace(text: string, part: string, replacement: string) -> string { return host_text_replace(text, part, replacement); }\n\
+             export function parse_i64(text: string) -> Option<i64> { let result = host_text_parse_i64(text); if (result[1]) return Some(result[0]); return None; }\n\
+             export function parse_float(text: string) -> Option<float> { let result = host_text_parse_float(text); if (result[1]) return Some(result[0]); return None; }\n\
+             export function from_bytes(data: bytes) -> Outcome<string, TextError> { let result = host_text_from_bytes(data); if (result[1]) return Outcome<string, TextError>::Pass(result[0]); return Outcome<string, TextError>::Fail(TextError { code: \"XEN-TEXT\", message: \"the bytes are not UTF-8 text\", help: \"check that the data is text, and that no character was cut off\" }); }",
+        ),
+        "bytes" => Some(
+            "export function from_list(values: list<i32>) -> bytes { return host_bytes_from_list(values); }\n\
+             export function slice(data: bytes, start: i32, end: i32) -> bytes { return host_bytes_slice(data, start, end); }\n\
+             export function index_of(data: bytes, part: bytes) -> Option<i32> { let index = host_bytes_index_of(data, part, 0); if (index < 0) return None; return Some(index); }\n\
+             export function index_of_from(data: bytes, part: bytes, start: i32) -> Option<i32> { let index = host_bytes_index_of(data, part, start); if (index < 0) return None; return Some(index); }",
         ),
         "net" => Some(
             "export function bind(address: string, backlog: i64) -> i64 { return tcp_bind(address, backlog); }\n\

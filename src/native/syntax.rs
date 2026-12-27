@@ -2012,17 +2012,14 @@ impl Parser {
             self.take();
             let member = self.identifier("module member")?;
             self.call(format!("{s}__{member}"))
-        } else if s == "bytes" && self.tokens.get(self.i).map(String::as_str) == Some("(") {
+        } else if s == "bytes"
+            && self.tokens.get(self.i).map(String::as_str) == Some("(")
+            && self.tokens.get(self.i + 1).is_some_and(|value| value.starts_with('"'))
+            && self.tokens.get(self.i + 2).map(String::as_str) == Some(")")
+        {
+            // A literal of bytes. Any other value is converted when the program runs.
             self.need("(")?;
-            let value = self
-                .take()
-                .ok_or_else(|| vec![Diagnostic::at("expected bytes string", self.location())])?;
-            if !(value.starts_with('"') && value.ends_with('"')) {
-                return Err(vec![Diagnostic::at(
-                    "bytes expects a string literal",
-                    self.previous_location(),
-                )]);
-            }
+            let value = self.take().expect("peeked");
             let literal = self.previous_location();
             let mut data = String::new();
             let mut characters = value[1..value.len() - 1].chars();

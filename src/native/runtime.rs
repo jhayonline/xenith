@@ -1058,6 +1058,143 @@ int32_t xenith_map_remove(void *raw, const unsigned char *key, int64_t key_len) 
     return 1;
 }
 int8_t xenith_map_contains(void *raw, const unsigned char *key, int64_t key_len) { return xenith_map_find(raw, key, key_len) >= 0; }
+// The functions of `check::host_functions`. Each lane of a result is 8 bytes. All of them are
+// written, also when there is an error.
+static void xenith_host_text(int64_t *out, const void *data, int64_t length) { unsigned char *text; xenith_text(data, length, &text, &out[1]); out[0] = (int64_t)(intptr_t)text; }
+static const unsigned char *xenith_find(const unsigned char *data, int64_t length, const unsigned char *part, int64_t part_length) {
+    if (part_length == 0) return data;
+    const unsigned char *end = data + length;
+    while (end - data >= part_length) {
+        data = memchr(data, part[0], (size_t)(end - data - part_length + 1));
+        if (!data) return NULL;
+        if (!memcmp(data, part, (size_t)part_length)) return data;
+        data++;
+    }
+    return NULL;
+}
+// Whether the bytes are UTF-8: no character is cut off, written longer than it has to be, a
+// surrogate or above U+10FFFF.
+static int xenith_is_utf8(const unsigned char *data, int64_t length) {
+    int64_t i = 0;
+    while (i < length) {
+        uint64_t eight;
+        if (length - i >= 8 && (memcpy(&eight, data + i, 8), !(eight & 0x8080808080808080ull))) { i += 8; continue; }
+        unsigned char first = data[i];
+        if (first < 0x80) { i++; continue; }
+        int more = first >= 0xC2 && first <= 0xDF ? 1 : (first & 0xF0) == 0xE0 ? 2 : first >= 0xF0 && first <= 0xF4 ? 3 : 0;
+        if (!more || length - i <= more) return 0;
+        for (int j = 1; j <= more; j++) if ((data[i + j] & 0xC0) != 0x80) return 0;
+        unsigned char second = data[i + 1];
+        if ((first == 0xE0 && second < 0xA0) || (first == 0xED && second > 0x9F) || (first == 0xF0 && second < 0x90) || (first == 0xF4 && second > 0x8F)) return 0;
+        i += more + 1;
+    }
+    return 1;
+}
+static int xenith_is_space(unsigned char c) { return c == ' ' || (c >= '\t' && c <= '\r'); }
+static int xenith_range_fits(int64_t start, int64_t end, int64_t length) { if (start >= 0 && start <= end && end <= length) return 1; xenith_raise("the range is outside the value", "XEN004", "Index Out of Bounds"); return 0; }
+void xenith_bytes(const unsigned char *text, int64_t length, int64_t *out) { out[0] = (int64_t)(intptr_t)xenith_bytes_new(text, length); }
+void xenith_host_text_from_bytes(void *raw, int64_t *out) { XenithList *bytes = raw; int valid = xenith_is_utf8(bytes->data, bytes->length); xenith_host_text(out, bytes->data, valid ? bytes->length : 0); out[2] = valid; }
+void xenith_host_text_contains(const unsigned char *text, int64_t length, const unsigned char *part, int64_t part_length, int64_t *out) { out[0] = xenith_find(text, length, part, part_length) != NULL; }
+static int64_t xenith_index_of(const unsigned char *data, int64_t length, const unsigned char *part, int64_t part_length, int64_t start) {
+    if (!xenith_range_fits(start, length, length)) return -1;
+    const unsigned char *found = xenith_find(data + start, length - start, part, part_length);
+    return found ? found - data : -1;
+}
+void xenith_host_text_index_of(const unsigned char *text, int64_t length, const unsigned char *part, int64_t part_length, int64_t start, int64_t *out) { out[0] = xenith_index_of(text, length, part, part_length, start); }
+void xenith_host_text_split(const unsigned char *text, int64_t length, const unsigned char *separator, int64_t separator_length, int64_t *out) {
+    out[0] = (int64_t)(intptr_t)&xenith_error_list;
+    if (!separator_length) { xenith_raise("the separator to split at is empty", "XEN300", "Text Error"); return; }
+    int64_t count = 1; const unsigned char *end = text + length, *found;
+    for (const unsigned char *at = text; (found = xenith_find(at, end - at, separator, separator_length)); at = found + separator_length) count++;
+    XenithList *list = xenith_list_new(count, 16);
+    if (xenith_error_pending()) return;
+    // Should there be no room for a part, the ones that aren't there yet are released, too.
+    for (int64_t i = 0; i < count; i++) xenith_put_text(list->data + i * 16, NULL, 0);
+    xenith_set_descriptor(list, &xenith_text_elements);
+    out[0] = (int64_t)(intptr_t)list;
+    for (int64_t i = 0; i < count; i++) {
+        found = xenith_find(text, end - text, separator, separator_length);
+        if (!found || i == count - 1) found = end;
+        xenith_put_text(list->data + i * 16, text, found - text);
+        text = found + separator_length;
+    }
+}
+void xenith_host_text_join(void *raw, const unsigned char *separator, int64_t separator_length, int64_t *out) {
+    out[0] = (int64_t)(intptr_t)xenith_empty_text; out[1] = 0;
+    XenithList *parts = raw; int64_t length = 0;
+    for (int64_t i = 0; i < parts->length; i++) { int64_t part[2]; memcpy(part, parts->data + i * 16, 16); if (__builtin_add_overflow(length, part[1] + (i ? separator_length : 0), &length)) { xenith_allocation_failure(); return; } }
+    if (!length) return;
+    unsigned char *text = xenith_text_alloc(length);
+    if (!text) return;
+    out[0] = (int64_t)(intptr_t)text; out[1] = length;
+    for (int64_t i = 0; i < parts->length; i++) {
+        int64_t part[2]; memcpy(part, parts->data + i * 16, 16);
+        if (i) { memcpy(text, separator, (size_t)separator_length); text += separator_length; }
+        memcpy(text, (const void *)(intptr_t)part[0], (size_t)part[1]); text += part[1];
+    }
+}
+void xenith_host_text_slice(const unsigned char *text, int64_t length, int64_t start, int64_t end, int64_t *out) {
+    xenith_host_text(out, NULL, 0);
+    if (!xenith_range_fits(start, end, length)) return;
+    if ((start < length && (text[start] & 0xC0) == 0x80) || (end < length && (text[end] & 0xC0) == 0x80)) { xenith_raise("the range cuts a character in two", "XEN004", "Index Out of Bounds"); return; }
+    xenith_host_text(out, text + start, end - start);
+}
+void xenith_host_text_trim(const unsigned char *text, int64_t length, int64_t *out) { while (length && xenith_is_space(text[0])) { text++; length--; } while (length && xenith_is_space(text[length - 1])) length--; xenith_host_text(out, text, length); }
+void xenith_host_text_starts_with(const unsigned char *text, int64_t length, const unsigned char *part, int64_t part_length, int64_t *out) { out[0] = length >= part_length && !memcmp(text, part, (size_t)part_length); }
+void xenith_host_text_ends_with(const unsigned char *text, int64_t length, const unsigned char *part, int64_t part_length, int64_t *out) { out[0] = length >= part_length && !memcmp(text + length - part_length, part, (size_t)part_length); }
+static void xenith_text_case(const unsigned char *text, int64_t length, unsigned char first, int64_t *out) { xenith_host_text(out, text, length); if (xenith_error_pending()) return; unsigned char *own = (unsigned char *)(intptr_t)out[0]; for (int64_t i = 0; i < out[1]; i++) own[i] ^= (unsigned char)(own[i] - first) < 26 ? 32 : 0; }
+void xenith_host_text_lower(const unsigned char *text, int64_t length, int64_t *out) { xenith_text_case(text, length, 'A', out); }
+void xenith_host_text_upper(const unsigned char *text, int64_t length, int64_t *out) { xenith_text_case(text, length, 'a', out); }
+void xenith_host_text_replace(const unsigned char *text, int64_t length, const unsigned char *from, int64_t from_length, const unsigned char *to, int64_t to_length, int64_t *out) {
+    xenith_host_text(out, NULL, 0);
+    if (!from_length) { xenith_raise("the text to replace is empty", "XEN300", "Text Error"); return; }
+    int64_t count = 0, size; const unsigned char *end = text + length, *found;
+    for (const unsigned char *at = text; (found = xenith_find(at, end - at, from, from_length)); at = found + from_length) count++;
+    if (__builtin_mul_overflow(count, to_length - from_length, &size) || __builtin_add_overflow(size, length, &size)) { xenith_allocation_failure(); return; }
+    if (!size) return;
+    unsigned char *result = xenith_text_alloc(size);
+    if (!result) return;
+    out[0] = (int64_t)(intptr_t)result; out[1] = size;
+    while ((found = xenith_find(text, end - text, from, from_length))) {
+        memcpy(result, text, (size_t)(found - text)); result += found - text;
+        memcpy(result, to, (size_t)to_length); result += to_length;
+        text = found + from_length;
+    }
+    memcpy(result, text, (size_t)(end - text));
+}
+void xenith_host_text_parse_i64(const unsigned char *text, int64_t length, int64_t *out) {
+    out[0] = out[1] = 0;
+    int64_t value = 0, i = length && (text[0] == '-' || text[0] == '+');
+    if (i == length) return;
+    for (int negative = text[0] == '-'; i < length; i++) if (text[i] < '0' || text[i] > '9' || __builtin_mul_overflow(value, 10, &value) || __builtin_add_overflow(value, negative ? '0' - text[i] : text[i] - '0', &value)) return;
+    out[0] = value; out[1] = 1;
+}
+void xenith_host_text_parse_float(const unsigned char *text, int64_t length, int64_t *out) {
+    out[0] = out[1] = 0;
+    // strtod also takes spaces, hexadecimal numbers, "inf" and "nan".
+    char buffer[512]; int digits = 0;
+    if (length <= 0 || length >= (int64_t)sizeof(buffer)) return;
+    for (int64_t i = 0; i < length; i++) { unsigned char c = text[i]; if (c >= '0' && c <= '9') digits = 1; else if (c != '+' && c != '-' && c != '.' && c != 'e' && c != 'E') return; }
+    if (!digits) return;
+    memcpy(buffer, text, (size_t)length); buffer[length] = 0;
+    char *end; double value = strtod(buffer, &end);
+    if (*end || isinf(value)) return;
+    memcpy(out, &value, 8); out[1] = 1;
+}
+void xenith_host_bytes_add(void *left, void *right, int64_t *out) {
+    XenithList *a = left, *b = right, *bytes = xenith_list_new(a->length + b->length, 1);
+    out[0] = (int64_t)(intptr_t)bytes;
+    if (xenith_error_pending()) return;
+    memcpy(bytes->data, a->data, (size_t)a->length); memcpy(bytes->data + a->length, b->data, (size_t)b->length);
+}
+void xenith_host_bytes_from_list(void *raw, int64_t *out) {
+    XenithList *values = raw, *bytes = xenith_list_new(values->length, 1);
+    out[0] = (int64_t)(intptr_t)bytes;
+    if (xenith_error_pending()) return;
+    for (int64_t i = 0; i < values->length; i++) { int32_t value; memcpy(&value, values->data + i * 4, 4); if (value < 0 || value > 255) { memset(bytes->data + i, 0, (size_t)(values->length - i)); xenith_raise("a byte must be from 0 to 255", "XEN300", "Bytes Error"); return; } bytes->data[i] = (unsigned char)value; }
+}
+void xenith_host_bytes_index_of(void *raw, void *raw_part, int64_t start, int64_t *out) { XenithList *bytes = raw, *part = raw_part; out[0] = xenith_index_of(bytes->data, bytes->length, part->data, part->length, start); }
+void xenith_host_bytes_slice(void *raw, int64_t start, int64_t end, int64_t *out) { XenithList *bytes = raw; int fits = xenith_range_fits(start, end, bytes->length); out[0] = (int64_t)(intptr_t)(fits ? xenith_bytes_new(bytes->data + start, end - start) : (void *)&xenith_error_list); }
 int8_t xenith_list_contains_i64(void *raw, int64_t needle) { XenithList *list = raw; for (int64_t i = 0; i < list->length; i++) { int64_t value = 0; memcpy(&value, list->data + i * list->width, 8); if (value == needle) return 1; } return 0; }
 "#;
 

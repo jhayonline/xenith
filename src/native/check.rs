@@ -334,7 +334,7 @@ fn check_with_stats(
         let mut source: String = types.iter().map(|ty| encoder_source(ty, &layouts)).collect();
         let mut elements: Vec<&Type> = Vec::new();
         for element in concats.values() {
-            if !elements.contains(&element) {
+            if *element != Type::Bytes && !elements.contains(&element) {
                 elements.push(element);
                 source.push_str(&concat_source(element));
             }
@@ -806,7 +806,8 @@ fn infer_generic_expr(
         Expr::Call { name, .. } => signatures
             .get(name)
             .map(|s| s.result.clone())
-            .or_else(|| conversion(name)),
+            .or_else(|| conversion(name))
+            .or_else(|| host_result(name)),
         Expr::StructLiteral { name, .. }
         | Expr::EnumVariant {
             enum_name: name, ..
@@ -1952,6 +1953,43 @@ fn validate_layout(
     states.insert(name.into(), 2);
 }
 
+/// The functions of the runtime that all work the same way: `host_wait` is
+/// `xenith_host_wait` in C. That gets the lanes of its arguments, and a place for those of
+/// its result. The standard modules wrap them.
+fn host_functions() -> Vec<(&'static str, Vec<Type>, Type)> {
+    let list = |element: Type| Type::List(Box::new(element));
+    vec![
+        ("bytes", vec![Type::String], Type::Bytes),
+        ("host_text_from_bytes", vec![Type::Bytes], Type::Tuple(vec![Type::String, Type::Bool])),
+        ("host_text_contains", vec![Type::String, Type::String], Type::Bool),
+        ("host_text_index_of", vec![Type::String, Type::String, Type::I32], Type::I32),
+        ("host_text_split", vec![Type::String, Type::String], list(Type::String)),
+        ("host_text_join", vec![list(Type::String), Type::String], Type::String),
+        ("host_text_slice", vec![Type::String, Type::I32, Type::I32], Type::String),
+        ("host_text_trim", vec![Type::String], Type::String),
+        ("host_text_starts_with", vec![Type::String, Type::String], Type::Bool),
+        ("host_text_ends_with", vec![Type::String, Type::String], Type::Bool),
+        ("host_text_lower", vec![Type::String], Type::String),
+        ("host_text_upper", vec![Type::String], Type::String),
+        ("host_text_replace", vec![Type::String, Type::String, Type::String], Type::String),
+        ("host_text_parse_i64", vec![Type::String], Type::Tuple(vec![Type::I64, Type::Bool])),
+        ("host_text_parse_float", vec![Type::String], Type::Tuple(vec![Type::Float, Type::Bool])),
+        ("host_bytes_add", vec![Type::Bytes, Type::Bytes], Type::Bytes),
+        ("host_bytes_from_list", vec![list(Type::I32)], Type::Bytes),
+        ("host_bytes_index_of", vec![Type::Bytes, Type::Bytes, Type::I32], Type::I32),
+        ("host_bytes_slice", vec![Type::Bytes, Type::I32, Type::I32], Type::Bytes),
+    ]
+}
+
+/// The result of a function in `host_functions`.
+pub(super) fn host_result(name: &str) -> Option<Type> {
+    static RESULTS: std::sync::OnceLock<HashMap<&'static str, Type>> = std::sync::OnceLock::new();
+    RESULTS
+        .get_or_init(|| host_functions().into_iter().map(|(name, _, result)| (name, result)).collect())
+        .get(name)
+        .cloned()
+}
+
 fn signatures(
     program: &Program,
     errors: &mut Vec<Diagnostic>,
@@ -2381,6 +2419,9 @@ fn signatures(
             Type::Tuple(vec![Type::Bool, Type::String]),
         ),
     ] {
+        signatures.insert(name.into(), FunctionSignature { parameters, result });
+    }
+    for (name, parameters, result) in host_functions() {
         signatures.insert(name.into(), FunctionSignature { parameters, result });
     }
     for function in &program.functions {
@@ -3949,7 +3990,7 @@ fn expr(
                         }
                         return Some(Type::Bool);
                     }
-                    if !matches!(map_type, Some(Type::Map(_, _))) {
+                    if !matches!(map_type, Some(Type::Map(_, _) | Type::String)) {
                         errors.push(Diagnostic {
                             message: "contains expects a map".into(),
                             span: None,
@@ -4233,14 +4274,20 @@ fn expr(
             if *operator == '+' && left_type == Some(Type::String) && right_type == Some(Type::String) {
                 return Some(Type::String);
             }
+            // `Type::Bytes` stands for bytes, not for a list of them.
+            let concatenated = match &left_type {
+                Some(Type::List(element)) if **element != Type::Bytes => Some((**element).clone()),
+                Some(Type::Bytes) => Some(Type::Bytes),
+                _ => None,
+            };
             if *operator == '+'
-                && let Some(Type::List(element)) = &left_type
+                && let Some(element) = concatenated
                 && left_type == right_type
             {
                 LIST_CONCATS.with(|concats| {
                     concats
                         .borrow_mut()
-                        .insert(expression as *const Expr as usize, (**element).clone())
+                        .insert(expression as *const Expr as usize, element)
                 });
                 return left_type;
             }
@@ -5278,6 +5325,9 @@ fn flat_map_source(element: &Type, result: &Type) -> String {
 }
 
 fn concat_name(element: &Type) -> String {
+    if *element == Type::Bytes {
+        return "host_bytes_add".into();
+    }
     format!("__list_concat_{}", type_key(element))
 }
 
