@@ -73,6 +73,9 @@ Work that succeeds shouldn't pay for errors:
   earlier one already made, bounds checks of a loop over `len(items)`, overflow checks of
   numbers that were compared before, and loads that nothing uses. It relies on lists only
   changing length in `append`, which gives the program a new pointer value.
+- `frames.rs` changes how a compiled function saves registers on AArch64. Cranelift moves
+  the stack pointer once for each pair, and those moves wait for each other: `fib` spent
+  almost half its time on that. When updating Cranelift, check that its saves still match.
 - Counting a reference is done in place (`adjust_reference`). After an error it is a call,
   to keep that code small.
 - A loop variable borrows its element from the list if nothing in the loop can replace
