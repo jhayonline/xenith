@@ -1,5 +1,5 @@
 use super::{
-    check::{StructLayout, TypedProgram},
+    check::{StructLayout, TypedProgram, children_mut},
     checks,
     error::NativeError,
     interface,
@@ -123,11 +123,18 @@ fn emit_object_on_this_thread(program: &TypedProgram, output: &Path) -> Result<(
             .collect();
     });
     let mut error_functions = HashMap::new();
+    let mut inlined = HashMap::new();
     for f in all_functions {
         let function = error_function(&mut module, &f.source, &f.file, &f.name)?;
         error_functions.insert(f.name.clone(), function);
+        // The runtime calls closures, and a library's host its external functions.
+        let called = f.name != "main" && !f.name.starts_with("__closure_") && !f.external;
+        if let Some(function) = called.then(|| Inlined::new(f)).flatten() {
+            inlined.insert(f.name.clone(), std::rc::Rc::new(function));
+        }
     }
     ERROR_FUNCTIONS.with(|functions| functions.replace(error_functions));
+    INLINED.with(|functions| functions.replace(inlined));
     for f in all_functions {
         if let Some(number) = external_numbers.get(&f.name) {
             let result = &original_results[&f.name];
@@ -394,6 +401,7 @@ fn emit_external(
             is_main: false,
             return_area,
             result: f.result.clone(),
+            inlined: None,
         })
     });
     let slot = |b: &mut FunctionBuilder, size: u32| {
@@ -700,9 +708,11 @@ fn emit(
                 is_main: f.name == "main",
                 return_area,
                 result: f.result.clone(),
+                inlined: None,
             })
         });
         UNCHECKED_RAISES.with(|raises| raises.set(0));
+        INLINING.with(|inlining| inlining.replace((vec![f.name.clone()], 0)));
         let mut at = usize::from(return_area.is_some());
         let mut vals = HashMap::new();
         let env = if f.name != "main" {
@@ -1108,8 +1118,233 @@ thread_local! {
 }
 
 thread_local! {
+    /// The functions that calls can be replaced by.
+    static INLINED: std::cell::RefCell<HashMap<String, std::rc::Rc<Inlined>>> =
+        std::cell::RefCell::new(HashMap::new());
+    /// The function being lowered with those inlined around the current place, and the
+    /// weight of everything inlined into it so far.
+    static INLINING: std::cell::RefCell<(Vec<String>, usize)> = const { std::cell::RefCell::new((Vec::new(), 0)) };
+    /// Parameters of the function being inlined whose value a variable of the caller keeps.
+    static BORROWED: std::cell::RefCell<HashSet<String>> = std::cell::RefCell::new(HashSet::new());
     /// Whether the code being lowered only runs after an error, and should be small.
     static COLD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// A function that is small enough to put in the place of a call.
+struct Inlined {
+    params: Vec<(String, Type)>,
+    /// The parameters that the body assigns.
+    assigned: Vec<String>,
+    result: Type,
+    body: Vec<Stmt>,
+    span: Span,
+    weight: usize,
+}
+
+/// The most that a function can weigh to be inlined, in expressions and statements. Higher
+/// limits made no benchmark faster, and builds of large programs several times slower.
+const INLINE_WEIGHT: usize = 30;
+/// The most that is inlined into one function.
+const INLINE_TOTAL: usize = 1500;
+const INLINE_DEPTH: usize = 3;
+
+impl Inlined {
+    fn new(f: &Function) -> Option<Self> {
+        let weight = weight(&f.body);
+        if weight > INLINE_WEIGHT {
+            return None;
+        }
+        let parameters: Values = f
+            .params
+            .iter()
+            .map(|parameter| (parameter.name.clone(), (Vec::new(), parameter.ty.clone())))
+            .collect();
+        Some(Self {
+            params: f.params.iter().map(|p| (p.name.clone(), p.ty.clone())).collect(),
+            assigned: assigned_names(&f.body, &parameters),
+            result: f.result.clone(),
+            body: f.body.clone(),
+            span: f.span,
+            weight,
+        })
+    }
+}
+
+/// Calls `visit` with every expression in the statements, from the outside in.
+fn visit_expressions(statements: &[Stmt], visit: &mut dyn FnMut(&Expr)) {
+    fn expression(value: &Expr, visit: &mut dyn FnMut(&Expr)) {
+        visit(value);
+        for child in children_mut(&mut value.clone()) {
+            expression(child, visit);
+        }
+    }
+    for statement in statements {
+        match statement {
+            Stmt::Stop | Stmt::Skip => {}
+            Stmt::Let { value, .. }
+            | Stmt::Assign { value, .. }
+            | Stmt::Return(value)
+            | Stmt::Panic { value, .. }
+            | Stmt::Expr(value) => expression(value, visit),
+            Stmt::IndexAssign { base, index, value } => {
+                for part in [base, index, value] {
+                    expression(part, visit);
+                }
+            }
+            Stmt::FieldAssign { target, value } => {
+                expression(target, visit);
+                expression(value, visit);
+            }
+            Stmt::If { condition, then_body, else_body } => {
+                expression(condition, visit);
+                visit_expressions(then_body, visit);
+                visit_expressions(else_body, visit);
+            }
+            Stmt::While { condition, body } => {
+                expression(condition, visit);
+                visit_expressions(body, visit);
+            }
+            Stmt::For { init, condition, step, body } => {
+                visit_expressions(std::slice::from_ref(init), visit);
+                expression(condition, visit);
+                visit_expressions(std::slice::from_ref(step), visit);
+                visit_expressions(body, visit);
+            }
+            Stmt::ForIn { iterable, body, .. } => {
+                expression(iterable, visit);
+                visit_expressions(body, visit);
+            }
+            Stmt::TryCatch { body, catch_body, .. } => {
+                visit_expressions(body, visit);
+                visit_expressions(catch_body, visit);
+            }
+        }
+    }
+}
+
+/// About how much code the statements are.
+fn weight(statements: &[Stmt]) -> usize {
+    let mut weight = statements.len();
+    visit_expressions(statements, &mut |expression| {
+        weight += match expression {
+            Expr::Located(..) => 0,
+            Expr::Call { .. } => 3,
+            Expr::Interpolated(..) | Expr::List(..) | Expr::Map(..) | Expr::Closure { .. } => 10,
+            _ => 1,
+        };
+    });
+    weight
+}
+
+/// The function to put in the place of a call, if there is one.
+fn inlined_callee(name: &str) -> Option<std::rc::Rc<Inlined>> {
+    let function = INLINED.with(|functions| functions.borrow().get(name).cloned())?;
+    let fits = INLINING.with(|inlining| {
+        let (names, total) = &*inlining.borrow();
+        let around = names.iter().filter(|around| *around == name).count();
+        // A function that calls itself is inlined into itself once.
+        around <= 1
+            && names.len() <= INLINE_DEPTH
+            && total + function.weight <= INLINE_TOTAL
+    });
+    // An error is no reason to make the code that handles it larger.
+    (fits && !COLD.with(|cold| cold.get())).then_some(function)
+}
+
+/// Lowers the body of a function in the place of a call to it. The body has variables of
+/// its own, and nothing it does can reach those of the caller.
+fn lower_inlined(
+    b: &mut FunctionBuilder,
+    name: &str,
+    function: &Inlined,
+    arguments: &[&Expr],
+    values: &Values,
+    ids: &HashMap<String, (FuncId, Type)>,
+    m: &mut ObjectModule,
+    layouts: &HashMap<String, StructLayout>,
+) -> Vec<Value> {
+    let operands = held();
+    let mut parameters = Values::new();
+    let mut borrowed = HashSet::new();
+    for (argument, (parameter, ty)) in arguments.iter().zip(&function.params) {
+        // The variable keeps its value during the call. An element of a list might not.
+        let lanes = if is_variable(argument) && !function.assigned.contains(parameter) {
+            borrowed.insert(parameter.clone());
+            lower(b, argument, values, ids, m, layouts).0
+        } else {
+            lower_part(b, argument, values, ids, m, layouts).0
+        };
+        parameters.insert(parameter.clone(), (lanes, ty.clone()));
+    }
+    take_held(operands);
+
+    let returned = b.create_block();
+    for lane in flat(&function.result, layouts) {
+        b.append_block_param(returned, lane);
+    }
+    let raised = b.create_block();
+    b.set_cold_block(raised);
+    let exit = FunctionExit {
+        is_main: false,
+        return_area: None,
+        result: function.result.clone(),
+        inlined: Some(InlinedExit { returned, raised, raises: false }),
+    };
+    let outer_exit = FUNCTION_EXIT.with(|current| current.replace(Some(exit)));
+    let outer_targets = TRY_TARGETS.with(|targets| targets.take());
+    let outer_held = IN_FLIGHT.with(|values| values.take());
+    let outer_borrowed = BORROWED.with(|names| names.replace(borrowed));
+    let outer_function = ERROR_FUNCTION.with(|current| {
+        let function = ERROR_FUNCTIONS.with(|functions| functions.borrow()[name]);
+        current.replace(Some(function))
+    });
+    let outer_offset = ERROR_OFFSET.with(|offset| offset.get());
+    let outer_raises = UNCHECKED_RAISES.with(|raises| raises.replace(0));
+    INLINING.with(|inlining| {
+        let (names, total) = &mut *inlining.borrow_mut();
+        names.push(name.into());
+        *total += function.weight;
+    });
+
+    locate_errors(function.span);
+    let flow = lower_branch(
+        b,
+        &function.body,
+        &mut parameters,
+        ids,
+        m,
+        layouts,
+        None,
+        &mut Vec::new(),
+        &mut HashSet::new(),
+    );
+    debug_assert!(flow == LowerFlow::Returns, "a function returns or panics");
+
+    INLINING.with(|inlining| inlining.borrow_mut().0.pop());
+    UNCHECKED_RAISES.with(|raises| raises.set(outer_raises));
+    ERROR_OFFSET.with(|offset| offset.set(outer_offset));
+    ERROR_FUNCTION.with(|current| current.set(outer_function));
+    BORROWED.with(|names| names.replace(outer_borrowed));
+    IN_FLIGHT.with(|values| values.replace(outer_held));
+    TRY_TARGETS.with(|targets| targets.replace(outer_targets));
+    let exit = FUNCTION_EXIT.with(|current| current.replace(outer_exit));
+    if exit.is_some_and(|exit| exit.inlined.is_some_and(|inlined| inlined.raises)) {
+        b.switch_to_block(raised);
+        b.seal_block(raised);
+        emit_error_exit(b, values, None, m, layouts);
+    }
+    b.switch_to_block(returned);
+    b.seal_block(returned);
+    b.block_params(returned).to_vec()
+}
+
+/// Whether an expression is a variable, or a field of one.
+fn is_variable(expression: &Expr) -> bool {
+    match unlocated(expression) {
+        Expr::Name(_) => true,
+        Expr::Field { base, .. } => is_variable(base),
+        _ => false,
+    }
 }
 
 #[derive(Clone)]
@@ -1298,8 +1533,11 @@ fn emit_release_values(
     m: &mut ObjectModule,
     layouts: &HashMap<String, StructLayout>,
 ) {
-    for (lanes, ty) in values.values() {
-        adjust_managed_value(b, lanes, ty, false, m, layouts);
+    let borrowed = BORROWED.with(|names| names.borrow().clone());
+    for (name, (lanes, ty)) in values {
+        if !borrowed.contains(name) {
+            adjust_managed_value(b, lanes, ty, false, m, layouts);
+        }
     }
 }
 
@@ -1434,8 +1672,9 @@ fn emit_release_extras(
     m: &mut ObjectModule,
     layouts: &HashMap<String, StructLayout>,
 ) {
+    let borrowed = BORROWED.with(|names| names.borrow().clone());
     for (name, (lanes, ty)) in values {
-        if !keep.contains(name) {
+        if !keep.contains(name) && !borrowed.contains(name) {
             emit_release_one(b, lanes, ty, m, layouts);
         }
     }
@@ -1658,6 +1897,17 @@ struct FunctionExit {
     is_main: bool,
     return_area: Option<Value>,
     result: Type,
+    /// Set while a call is replaced by the body of the function.
+    inlined: Option<InlinedExit>,
+}
+
+/// Where the body of an inlined function goes instead of returning.
+#[derive(Clone, Copy)]
+struct InlinedExit {
+    returned: Block,
+    raised: Block,
+    /// Whether anything goes to `raised`.
+    raises: bool,
 }
 
 thread_local! {
@@ -1755,6 +2005,12 @@ fn emit_error_exit(
             .as_ref()
             .map(|exit| (exit.is_main, exit.return_area, exit.result.clone()))
     });
+    let inlined = FUNCTION_EXIT.with(|exit| {
+        let mut exit = exit.borrow_mut();
+        let inlined = exit.as_mut()?.inlined.as_mut()?;
+        inlined.raises |= target.is_none();
+        Some(inlined.raised)
+    });
     let cold = COLD.with(|cold| cold.replace(true));
     if let Some((lanes, ty)) = in_flight {
         emit_release_one(b, lanes, ty, m, layouts);
@@ -1770,6 +2026,9 @@ fn emit_error_exit(
             .flat_map(|name| values[name].0.iter().copied())
             .collect();
         b.ins().jump(catch, &args);
+    } else if let Some(raised) = inlined {
+        emit_release_values(b, values, m, layouts);
+        b.ins().jump(raised, &[]);
     } else if let Some((is_main, return_area, result)) = exit {
         emit_release_values(b, values, m, layouts);
         if is_main {
@@ -1826,7 +2085,10 @@ fn emit_return_checked(
         UNCHECKED_RAISES.with(|raises| raises.set(0));
     }
     emit_release_values(b, values, m, layouts);
-    if let Some(area) = return_area {
+    let inlined = FUNCTION_EXIT.with(|exit| exit.borrow().as_ref()?.inlined);
+    if let Some(exit) = inlined {
+        b.ins().jump(exit.returned, &returned);
+    } else if let Some(area) = return_area {
         for (value, (_, offset)) in returned
             .into_iter()
             .zip(return_layout(&ty, layouts).1.into_iter())
@@ -6676,11 +6938,15 @@ fn lower_inner(
             } else {
                 (name.as_str(), None)
             };
+            let receiver = receiver.map(|name| Expr::Name(name.into()));
+            let arguments: Vec<&Expr> = receiver.iter().chain(arguments).collect();
+            if let Some(function) = inlined_callee(callee_name) {
+                let result =
+                    lower_inlined(b, callee_name, &function, &arguments, v, ids, m, l);
+                return (result, function.result.clone());
+            }
             let operands = held();
             let mut a = vec![];
-            if let Some(receiver) = receiver {
-                a.extend(lower_part(b, &Expr::Name(receiver.into()), v, ids, m, l).0);
-            }
             for argument in arguments {
                 a.extend(lower_part(b, argument, v, ids, m, l).0);
             }
