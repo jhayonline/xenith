@@ -136,7 +136,30 @@ return values. Before that, `shadow.rs` gives variables that hide others their o
 - The runtime opens the TLS library with `dlopen` when a program first uses it, so programs
   don't depend on it. `xenith_secure` has the TLS state of a connection by its number.
 
-`tests/native_tasks.rs` covers this. AddressSanitizer is told about every switch.
+### async and await
+
+The checker turns each `async function load(id: i64) -> User` into two ordinary ones
+(`with_starters`). One has the body. The other has the name, gives a `Task<User>`, and does
+this, where the calls with a space in their names are lowered by `lower_task_call`:
+
+```
+let task = async new<User>();
+async run(task, fn() -> null { async finish(task, body(id)); });
+return task;
+```
+
+- The parser makes the same of an `async fn`, and a call of `await` of an `await`.
+- A task is an `XenithPromise`: a counted block with the state, the error and the result.
+  The closure that the task runs holds it too, so it lasts until the task is over.
+- `await load(1)` calls the body directly, without a task (`DIRECT_AWAITS`).
+- Where an ordinary function is expected, the body takes the place of an `async` function
+  (`ORDINARY`). So does it in the interface of a library, whose host waits.
+- `await` of a list calls a generated function, as `flat_map` does.
+- An error that ends such a task is kept in the promise. Freeing one that nobody waited for
+  reports it.
+
+`tests/native_tasks.rs` and `tests/native_async.rs` cover this. AddressSanitizer is told about
+every switch.
 
 Most host functions are in the table `check::host_functions`. The C function for `name` is
 `xenith_name`; integers are passed as `int64_t`, and it writes the parts of its result to

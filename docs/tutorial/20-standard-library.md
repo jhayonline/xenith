@@ -220,7 +220,9 @@ function main() -> i32 {
 
 ## Tasks
 
-A task is a function that runs beside the rest of the program. `spawn(work)` starts one and
+A task is a function that runs beside the rest of the program. An
+[`async function`](README.md#doing-things-at-the-same-time) is the usual way to have one, and
+`await` gives its result. `std::task` has what is below that. `spawn(work)` starts a task and
 gives its number. When a task has to wait, for a connection, a timer, a database or another
 program, the others run in the meantime:
 
@@ -243,12 +245,13 @@ function main() -> i32 {
 
 This prints `quick` and then `slow`, after 200 milliseconds.
 
-- `wait(task)` waits until one task is over, and `wait_all()` until all are. The program
+- `wait(task)` waits until one task is over, and `wait_all()` until all are, also those of
+  `async` functions. The program
   ends when `main` returns, also if tasks are left.
 - Only one task runs at any moment, and it changes only where one waits, so tasks need no
   locks. A long calculation holds up the others; `pause()` in it lets them have a turn.
-- `try` and `catch` work in each task by itself. An error that a task doesn't catch ends
-  the program, as in `main`.
+- `try` and `catch` work in each task by itself. An error that a task from `spawn` doesn't
+  catch ends the program, as in `main`.
 - Each task has a stack of 1 MB, so very deep recursion belongs in `main`.
 - Tasks may share a database connection. Its queries then run one after another, and so do
   transactions: give each task that needs `begin` a connection of its own.

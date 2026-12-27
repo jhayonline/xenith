@@ -356,6 +356,53 @@ function main() -> i32 {
 }
 ```
 
+## Doing things at the same time
+
+An `async function` is one that others can run beside. `await` waits for its result:
+
+```xenith
+grab { sleep_millis } from "std::time";
+
+async function load_name(id: i32) -> string {
+    sleep_millis(100i64);
+
+    return "user {id}";
+}
+
+async function main() -> i32 {
+    let name = await load_name(1);
+    echo(name);
+
+    return 0;
+}
+```
+
+Without `await`, the call starts the function and goes on at once. It gives a
+`Task<string>`, and `await` makes that a `string` where it is needed. These two take 100
+milliseconds together, not 200:
+
+```xenith
+let first = load_name(1);
+let second = load_name(2);
+echo("{await first} and {await second}");
+```
+
+- `await` on a list of tasks gives a list of their results, in the same order:
+  `let names = await [1, 2, 3].map(load_name);`
+- An error in the function is raised by `await`, so put that in the `try`. An error that
+  nobody waits for is printed, and the program goes on.
+- `await` can only be used in an `async function`, an `async fn(...) -> T` or a closure
+  inside one of them. An ordinary function can call an `async` one without `await`, for
+  work that nobody has to wait for: `send_mail(user);`.
+- An `async` function can be given to whoever expects an ordinary one, such as an
+  `fn(Request) -> Response`. Its caller then waits for the result.
+- An `async` function can't have `mut` parameters.
+- To use a part of a result, put the `await` in parentheses: `(await user).name`.
+
+This helps with what has to be waited for: a timer, a connection, a database or another
+program. Calculations still take turns, and so do two queries on one database connection.
+[Tasks](20-standard-library.md#tasks) says more about how they take turns.
+
 ## Projects and modules
 
 `xenith new name` creates a project with `src/main.xen`. `grab` imports
