@@ -234,7 +234,7 @@ fn closure_function(
     captures: Vec<(String, Type)>,
     layouts: &HashMap<String, StructLayout>,
 ) -> FuncId {
-    let Expr::Closure { params, result, body, .. } = expression else {
+    let Expr::Closure { params, result, body, span } = expression else {
         unreachable!()
     };
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -242,22 +242,28 @@ fn closure_function(
     let name = format!("__closure_{:x}", hasher.finish());
     let known = CLOSURES.with(|closures| closures.borrow().known.get(&name).copied());
     known.unwrap_or_else(|| {
+        // Errors in the closure are in the file of the function around it.
+        let (file, source) = CURRENT_SOURCE.with(|current| current.borrow().clone());
         let function = Function {
             name: name.clone(),
-            file: "generated".into(),
-            source: "".into(),
-            span: Span::new(0, 0),
+            file,
+            source,
+            span: *span,
             exported: false,
             external: false,
             type_params: Vec::new(),
             params: params.clone(),
             result: result.clone(),
-            body: vec![Stmt::Return((**body).clone())],
+            body: match &**body {
+                Expr::Block(statements) => statements.clone(),
+                value => vec![Stmt::Return(value.clone())],
+            },
         };
         let id = m
             .declare_function(&name, Linkage::Local, &signature(m, &function, layouts))
             .expect("closure declaration");
-        let error = error_function(m, "", "generated", &name).expect("closure name");
+        let error =
+            error_function(m, &function.source, &function.file, "closure").expect("closure name");
         ERROR_FUNCTIONS.with(|functions| functions.borrow_mut().insert(name.clone(), error));
         CLOSURES.with(|closures| {
             let mut closures = closures.borrow_mut();
@@ -288,6 +294,11 @@ fn restore_capture_lanes(
 
 fn collect_names(expression: &Expr, names: &mut HashSet<String>) {
     match unlocated(expression) {
+        Expr::Block(statements) => visit_expressions(statements, &mut |expression| {
+            if let Expr::Name(_) | Expr::Call { .. } = expression {
+                collect_names(expression, names);
+            }
+        }),
         Expr::Name(name) => {
             names.insert(name.clone());
         }
@@ -299,7 +310,17 @@ fn collect_names(expression: &Expr, names: &mut HashSet<String>) {
             }
         }
         Expr::Closure { body, .. } => collect_names(body, names),
-        Expr::Call { arguments, .. } | Expr::Tuple(arguments) | Expr::List(arguments, _) => {
+        Expr::Call { name, arguments, .. } => {
+            // A closure in a variable, or the receiver in `receiver.function()`.
+            names.insert(name.clone());
+            if let Some((receiver, _)) = name.split_once("__") {
+                names.insert(receiver.to_owned());
+            }
+            for argument in arguments {
+                collect_names(argument, names);
+            }
+        }
+        Expr::Tuple(arguments) | Expr::List(arguments, _) => {
             for argument in arguments {
                 collect_names(argument, names);
             }
@@ -735,6 +756,7 @@ fn emit(
         b.seal_block(block);
         let function = ERROR_FUNCTIONS.with(|functions| functions.borrow()[&f.name]);
         ERROR_FUNCTION.with(|current| current.set(Some(function)));
+        CURRENT_SOURCE.with(|current| current.replace((f.file.clone(), f.source.clone())));
         locate_errors(f.span);
         let incoming = b.block_params(block).to_vec();
         let return_area = indirect_return(&f.result, l).then(|| incoming[0]);
@@ -959,6 +981,9 @@ thread_local! {
         std::cell::RefCell::new(HashMap::new());
     /// The `XenithErrorFunction` of the function being lowered.
     static ERROR_FUNCTION: std::cell::Cell<Option<DataId>> = const { std::cell::Cell::new(None) };
+    /// The file and source of the function being lowered.
+    static CURRENT_SOURCE: std::cell::RefCell<(String, std::sync::Arc<str>)> =
+        std::cell::RefCell::new((String::new(), "".into()));
     /// The `XenithErrorSite`s in the object, by function and offset.
     static ERROR_SITES: std::cell::RefCell<HashMap<(DataId, usize), DataId>> =
         std::cell::RefCell::new(HashMap::new());
@@ -1222,6 +1247,8 @@ struct Inlined {
     result: Type,
     body: Vec<Stmt>,
     span: Span,
+    /// The file it is in, and what is written there.
+    source: (String, std::sync::Arc<str>),
     weight: usize,
 }
 
@@ -1249,6 +1276,7 @@ impl Inlined {
             result: f.result.clone(),
             body: f.body.clone(),
             span: f.span,
+            source: (f.file.clone(), f.source.clone()),
             weight,
         })
     }
@@ -1512,6 +1540,7 @@ fn lower_inlined(
         let function = ERROR_FUNCTIONS.with(|functions| functions.borrow()[name]);
         current.replace(Some(function))
     });
+    let outer_source = CURRENT_SOURCE.with(|current| current.replace(function.source.clone()));
     let outer_offset = ERROR_OFFSET.with(|offset| offset.get());
     let outer_raises = UNCHECKED_RAISES.with(|raises| raises.replace(0));
     INLINING.with(|inlining| {
@@ -1538,6 +1567,7 @@ fn lower_inlined(
     UNCHECKED_RAISES.with(|raises| raises.set(outer_raises));
     ERROR_OFFSET.with(|offset| offset.set(outer_offset));
     ERROR_FUNCTION.with(|current| current.set(outer_function));
+    CURRENT_SOURCE.with(|current| current.replace(outer_source));
     BORROWED.with(|names| names.replace(outer_borrowed));
     IN_FLIGHT.with(|values| values.replace(outer_held));
     TRY_TARGETS.with(|targets| targets.replace(outer_targets));
@@ -3885,6 +3915,7 @@ fn lower_inner(
                 Type::Function(parameters, Box::new(ids[n].1.clone())),
             )
         }
+        Expr::Block(_) => unreachable!("only closures have blocks"),
         Expr::Closure {
             params,
             result,
@@ -7456,6 +7487,7 @@ fn infer_lowered_type(
         Expr::String(_) => Type::String,
         Expr::Interpolated(_, _) => Type::String,
         Expr::Bytes(_, _) => Type::Bytes,
+        Expr::Block(_) => unreachable!("only closures have blocks"),
         Expr::Closure { params, result, .. } => Type::Function(
             params
                 .iter()

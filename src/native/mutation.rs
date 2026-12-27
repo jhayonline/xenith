@@ -9,7 +9,7 @@
 //! never sees any of this: `write_back` turns the call above into
 //! `player = move(player, 0.5)`, with a tuple when there is more than one value to return.
 
-use super::check::{FunctionSignature, TypedProgram, children_mut};
+use super::check::{FunctionSignature, TypedProgram, children_mut, visit_exprs_post_mut};
 use super::syntax::{
     Diagnostic, Expr, Function, Program, Span, Stmt, Type, expression_span, place_root,
     same_every_time, unlocated,
@@ -262,6 +262,13 @@ impl Checker<'_> {
                 return;
             }
         }
+        if let Expr::Closure { params, body, .. } = expression
+            && let Expr::Block(statements) = &mut **body
+        {
+            let mut inside = names.clone();
+            inside.extend(params.iter().map(|parameter| (parameter.name.clone(), false)));
+            return self.block(statements, inside);
+        }
         for child in children_mut(expression) {
             self.nested(child, names);
         }
@@ -341,12 +348,20 @@ pub fn write_back(program: &mut TypedProgram) {
             .filter(|parameter| parameter.mutable)
             .map(|parameter| (parameter.name.clone(), parameter.ty.clone()))
             .collect();
+        // What a closure returns isn't what the function around it does.
         let mut writer = Writer {
             functions: &functions,
-            returned: changed.iter().map(|(name, _)| name.clone()).collect(),
-            returns_value: function.result != Type::Null,
+            returned: Vec::new(),
+            returns_value: true,
             temporaries: 0,
         };
+        visit_exprs_post_mut(&mut function.body, &mut |expression| {
+            if let Expr::Block(statements) = expression {
+                *statements = writer.block(std::mem::take(statements));
+            }
+        });
+        writer.returned = changed.iter().map(|(name, _)| name.clone()).collect();
+        writer.returns_value = function.result != Type::Null;
         function.body = writer.block(std::mem::take(&mut function.body));
         if changed.is_empty() {
             continue;

@@ -820,6 +820,7 @@ fn infer_generic_expr(
             params.iter().map(|p| p.ty.clone()).collect(),
             Box::new(result.clone()),
         )),
+        Expr::Block(_) => None,
         Expr::Match { arms, .. } => infer_generic_expr(&arms.first()?.body, env, signatures),
     }
 }
@@ -1009,6 +1010,7 @@ fn substitute_expr(expr: &mut Expr, substitutions: &HashMap<String, Type>) {
             *result = substitute_type(result, substitutions);
             substitute_expr(body, substitutions);
         }
+        Expr::Block(statements) => substitute_statements(statements, substitutions),
         Expr::Call { arguments, .. } | Expr::Tuple(arguments) | Expr::List(arguments, _) => {
             for e in arguments {
                 substitute_expr(e, substitutions);
@@ -1559,14 +1561,27 @@ fn specialize_expr(
             result,
             body,
             span,
-        } => Expr::Closure {
-            params: params.clone(),
-            result: result.clone(),
-            body: Box::new(specialize_expr(
-                body, env, generic, signatures, cache, generated, errors,
-            )),
-            span: *span,
-        },
+        } => {
+            let mut inside = env.clone();
+            inside.extend(params.iter().map(|p| (p.name.clone(), p.ty.clone())));
+            Expr::Closure {
+                params: params.clone(),
+                result: result.clone(),
+                body: Box::new(specialize_expr(
+                    body, &inside, generic, signatures, cache, generated, errors,
+                )),
+                span: *span,
+            }
+        }
+        Expr::Block(statements) => Expr::Block(specialize_statements(
+            statements,
+            &mut env.clone(),
+            generic,
+            signatures,
+            cache,
+            generated,
+            errors,
+        )),
         Expr::EnumVariant {
             enum_name,
             variant,
@@ -2407,7 +2422,6 @@ fn check_function(
     errors: &mut Vec<Diagnostic>,
 ) {
     let mut names = HashMap::new();
-    let mut declared = HashSet::new();
     for parameter in &function.params {
         if names
             .insert(
@@ -2421,13 +2435,26 @@ fn check_function(
                 span: None,
             });
         }
-        declared.insert(parameter.name.clone());
     }
-    if function.external {
-        return;
+    if !function.external {
+        check_body(function, &function.body, names, signatures, layouts, errors);
     }
+}
+
+/// Checks the body of a function or closure. `names` are the parameters, and what a
+/// closure can see around it.
+fn check_body(
+    function: &Function,
+    body: &[Stmt],
+    mut names: HashMap<String, (Type, bool)>,
+    signatures: &HashMap<String, FunctionSignature>,
+    layouts: &HashMap<String, StructLayout>,
+    errors: &mut Vec<Diagnostic>,
+) {
+    let mut declared: HashSet<String> =
+        function.params.iter().map(|parameter| parameter.name.clone()).collect();
     let mut returned = false;
-    for statement in &function.body {
+    for statement in body {
         match statement {
             Stmt::ForIn {
                 names: bindings,
@@ -3145,10 +3172,7 @@ fn expr(
                 validate_type(&parameter.ty, layouts, errors);
             }
             let mut captured = HashSet::new();
-            collect_expr_names(body, &mut captured);
-            for parameter in params {
-                captured.remove(&parameter.name);
-            }
+            collect_expr_names(expression, &mut captured);
             for name in captured {
                 if names.get(&name).is_some_and(|(_, mutable)| *mutable) {
                     errors.push(Diagnostic {
@@ -3158,6 +3182,17 @@ fn expr(
                 }
             }
             validate_type(result, layouts, errors);
+            let function_type = Some(Type::Function(
+                params
+                    .iter()
+                    .map(|parameter| parameter.ty.clone())
+                    .collect(),
+                Box::new(result.clone()),
+            ));
+            if let Expr::Block(_) = &**body {
+                check_closure_body(expression, closure_names, signatures, layouts, errors);
+                return function_type;
+            }
             // The body is typed against the declared result, so a bare
             // `{ field: value }`, variant or `[]` takes its type from it.
             let body_type = field_value_type(body, Some(result), &closure_names, signatures, layouts, errors);
@@ -3167,14 +3202,9 @@ fn expr(
                     span: None,
                 });
             }
-            Some(Type::Function(
-                params
-                    .iter()
-                    .map(|parameter| parameter.ty.clone())
-                    .collect(),
-                Box::new(result.clone()),
-            ))
+            function_type
         }
+        Expr::Block(_) => unreachable!("only closures have blocks"),
         Expr::List(elements, _) => {
             let inferred: Vec<_> = elements
                 .iter()
@@ -4736,11 +4766,19 @@ fn operand_types(
 /// Call `visit` on each statement's own expressions, such as a condition or
 /// an assigned value, but not on the expressions inside them.
 pub(crate) fn visit_statement_roots_mut(statements: &mut [Stmt], visit: &mut dyn FnMut(&mut Expr)) {
+    let mut roots = Vec::new();
+    statement_roots_mut(statements, &mut roots);
+    for root in roots {
+        visit(root);
+    }
+}
+
+fn statement_roots_mut<'a>(statements: &'a mut [Stmt], roots: &mut Vec<&'a mut Expr>) {
     for statement in statements {
         match statement {
             Stmt::While { condition, body } => {
-                visit(condition);
-                visit_statement_roots_mut(body, visit);
+                roots.push(condition);
+                statement_roots_mut(body, roots);
             }
             Stmt::For {
                 init,
@@ -4748,43 +4786,43 @@ pub(crate) fn visit_statement_roots_mut(statements: &mut [Stmt], visit: &mut dyn
                 step,
                 body,
             } => {
-                visit_statement_roots_mut(std::slice::from_mut(&mut **init), visit);
-                visit(condition);
-                visit_statement_roots_mut(std::slice::from_mut(&mut **step), visit);
-                visit_statement_roots_mut(body, visit);
+                statement_roots_mut(std::slice::from_mut(&mut **init), roots);
+                roots.push(condition);
+                statement_roots_mut(std::slice::from_mut(&mut **step), roots);
+                statement_roots_mut(body, roots);
             }
             Stmt::ForIn { iterable, body, .. } => {
-                visit(iterable);
-                visit_statement_roots_mut(body, visit);
+                roots.push(iterable);
+                statement_roots_mut(body, roots);
             }
             Stmt::If {
                 condition,
                 then_body,
                 else_body,
             } => {
-                visit(condition);
-                visit_statement_roots_mut(then_body, visit);
-                visit_statement_roots_mut(else_body, visit);
+                roots.push(condition);
+                statement_roots_mut(then_body, roots);
+                statement_roots_mut(else_body, roots);
             }
             Stmt::Let { value, .. }
             | Stmt::Assign { value, .. }
             | Stmt::Return(value)
             | Stmt::Expr(value)
-            | Stmt::Panic { value, .. } => visit(value),
+            | Stmt::Panic { value, .. } => roots.push(value),
             Stmt::IndexAssign { base, index, value } => {
-                visit(base);
-                visit(index);
-                visit(value);
+                roots.push(base);
+                roots.push(index);
+                roots.push(value);
             }
             Stmt::FieldAssign { target, value } => {
-                visit(target);
-                visit(value);
+                roots.push(target);
+                roots.push(value);
             }
             Stmt::TryCatch {
                 body, catch_body, ..
             } => {
-                visit_statement_roots_mut(body, visit);
-                visit_statement_roots_mut(catch_body, visit);
+                statement_roots_mut(body, roots);
+                statement_roots_mut(catch_body, roots);
             }
             Stmt::Stop | Stmt::Skip => {}
         }
@@ -4795,7 +4833,7 @@ pub(crate) fn visit_statement_roots_mut(statements: &mut [Stmt], visit: &mut dyn
 /// children. Rewrites that move a node out of its place, such as turning `+`
 /// into a call, must run this way, so every node they move has already been
 /// rewritten at its own address.
-fn visit_exprs_post_mut(statements: &mut [Stmt], visit: &mut dyn FnMut(&mut Expr)) {
+pub(crate) fn visit_exprs_post_mut(statements: &mut [Stmt], visit: &mut dyn FnMut(&mut Expr)) {
     visit_statement_roots_mut(statements, &mut |root| visit_expr_post_mut(root, visit));
 }
 
@@ -4813,6 +4851,11 @@ pub(super) fn children_mut(expression: &mut Expr) -> Vec<&mut Expr> {
         Expr::Conditional { condition, then, otherwise } => vec![&mut **condition, &mut **then, &mut **otherwise],
         Expr::Field { base, .. } => vec![&mut **base],
         Expr::Closure { body, .. } => vec![&mut **body],
+        Expr::Block(statements) => {
+            let mut roots = Vec::new();
+            statement_roots_mut(statements, &mut roots);
+            roots
+        }
         Expr::Interpolated(parts, _) => parts
             .iter_mut()
             .filter_map(|part| match part {
@@ -5331,8 +5374,28 @@ fn collect_expr_names(expression: &Expr, names: &mut HashSet<String>) {
         Expr::Name(name) => {
             names.insert(name.clone());
         }
-        Expr::Closure { body, .. } => collect_expr_names(body, names),
-        Expr::Call { arguments, .. } | Expr::Tuple(arguments) | Expr::List(arguments, _) => {
+        Expr::Closure { params, body, .. } => {
+            let mut inside = HashSet::new();
+            match &**body {
+                Expr::Block(statements) => collect_statement_names(statements, &mut inside),
+                body => collect_expr_names(body, &mut inside),
+            }
+            for parameter in params {
+                inside.remove(&parameter.name);
+            }
+            names.extend(inside);
+        }
+        Expr::Call { name, arguments, .. } => {
+            // A closure in a variable, or the receiver in `receiver.function()`.
+            names.insert(name.clone());
+            if let Some((receiver, _)) = name.split_once("__") {
+                names.insert(receiver.to_owned());
+            }
+            for argument in arguments {
+                collect_expr_names(argument, names);
+            }
+        }
+        Expr::Tuple(arguments) | Expr::List(arguments, _) => {
             for argument in arguments {
                 collect_expr_names(argument, names);
             }
@@ -5385,6 +5448,104 @@ fn collect_expr_names(expression: &Expr, names: &mut HashSet<String>) {
         }
         _ => {}
     }
+}
+
+/// The names that statements use from outside: not those they declare before the use.
+fn collect_statement_names(statements: &[Stmt], names: &mut HashSet<String>) {
+    let mut declared: HashSet<&String> = HashSet::new();
+    for statement in statements {
+        let mut used = HashSet::new();
+        let nested = |body: &[Stmt], bound: &[&String]| {
+            let mut inside = HashSet::new();
+            collect_statement_names(body, &mut inside);
+            for name in bound {
+                inside.remove(*name);
+            }
+            inside
+        };
+        match statement {
+            Stmt::Stop | Stmt::Skip => {}
+            Stmt::Let { value, .. }
+            | Stmt::Return(value)
+            | Stmt::Expr(value)
+            | Stmt::Panic { value, .. } => collect_expr_names(value, &mut used),
+            Stmt::Assign { name, value, .. } => {
+                used.insert(name.clone());
+                collect_expr_names(value, &mut used);
+            }
+            Stmt::IndexAssign { base, index, value } => {
+                for part in [base, index, value] {
+                    collect_expr_names(part, &mut used);
+                }
+            }
+            Stmt::FieldAssign { target, value } => {
+                collect_expr_names(target, &mut used);
+                collect_expr_names(value, &mut used);
+            }
+            Stmt::While { condition, body } => {
+                collect_expr_names(condition, &mut used);
+                used.extend(nested(body, &[]));
+            }
+            Stmt::If { condition, then_body, else_body } => {
+                collect_expr_names(condition, &mut used);
+                used.extend(nested(then_body, &[]));
+                used.extend(nested(else_body, &[]));
+            }
+            Stmt::For { init, condition, step, body } => {
+                let mut inside = nested(body, &[]);
+                collect_expr_names(condition, &mut inside);
+                collect_statement_names(std::slice::from_ref(step), &mut inside);
+                if let Stmt::Let { name, .. } = &**init {
+                    inside.remove(name);
+                }
+                collect_statement_names(std::slice::from_ref(init), &mut used);
+                used.extend(inside);
+            }
+            Stmt::ForIn { names: bindings, iterable, body } => {
+                collect_expr_names(iterable, &mut used);
+                used.extend(nested(body, &bindings.iter().collect::<Vec<_>>()));
+            }
+            Stmt::TryCatch { body, binding, catch_body } => {
+                used.extend(nested(body, &[]));
+                used.extend(nested(catch_body, &[binding]));
+            }
+        }
+        names.extend(used.into_iter().filter(|name| !declared.contains(name)));
+        if let Stmt::Let { name, .. } = statement {
+            declared.insert(name);
+        }
+    }
+}
+
+/// Checks a closure whose body is a block, like the function it is.
+fn check_closure_body(
+    closure: &Expr,
+    names: HashMap<String, (Type, bool)>,
+    signatures: &HashMap<String, FunctionSignature>,
+    layouts: &HashMap<String, StructLayout>,
+    errors: &mut Vec<Diagnostic>,
+) {
+    let Expr::Closure { params, result, body, span } = closure else {
+        unreachable!("called with a closure")
+    };
+    let Expr::Block(statements) = &**body else {
+        unreachable!("called with a block")
+    };
+    let function = Function {
+        name: "closure".into(),
+        file: String::new(),
+        source: "".into(),
+        span: *span,
+        exported: false,
+        external: false,
+        type_params: Vec::new(),
+        params: params.clone(),
+        result: result.clone(),
+        body: Vec::new(),
+    };
+    // What the checker decides about an expression is kept by its address, so these are
+    // the closure's own statements, not a copy in the function.
+    check_body(&function, statements, names, signatures, layouts, errors);
 }
 
 fn constant_arithmetic_overflows(

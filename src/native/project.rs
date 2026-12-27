@@ -789,6 +789,9 @@ fn namespace_expr(
             namespace_type(result, namespace, exported_types);
             namespace_expr(body, namespace, exported_functions, exported_types);
         }
+        Expr::Block(statements) => {
+            namespace_statements(statements, namespace, exported_functions, exported_types);
+        }
         Expr::EnumVariant {
             enum_name,
             arguments,
@@ -927,6 +930,7 @@ pub(crate) fn bound_names(statements: &mut [Stmt], names: &mut HashSet<String>) 
     super::check::visit_statement_roots_mut(statements, &mut |root| {
         super::check::visit_expr_post_mut(root, &mut |expression| match expression {
             Expr::Closure { params, .. } => names.extend(params.iter().map(|param| param.name.clone())),
+            Expr::Block(statements) => bound_names(statements, names),
             Expr::Match { arms, .. } => names.extend(arms.iter().filter_map(|arm| arm.binding.clone())),
             _ => {}
         });

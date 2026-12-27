@@ -177,9 +177,13 @@ pub enum Expr {
     Closure {
         params: Vec<Parameter>,
         result: Type,
+        /// What it returns, or an `Expr::Block`.
         body: Box<Expr>,
         span: Span,
     },
+    /// The statements of a closure such as `fn(n: i32) -> i32 { return n; }`. Never found
+    /// anywhere else.
+    Block(Vec<Stmt>),
     EnumVariant {
         enum_name: String,
         variant: String,
@@ -1531,8 +1535,25 @@ impl Parser {
             self.need(")")?;
             self.need("->")?;
             let result = self.ty()?;
-            self.need("=>")?;
-            let body = self.expr()?;
+            let body = match self.peek() {
+                Some("{") => {
+                    let mut body = self.block()?;
+                    if result == Type::Null {
+                        body.push(Stmt::Return(Expr::Null));
+                    }
+                    Expr::Block(body)
+                }
+                Some("=>") => {
+                    self.take();
+                    self.expr()?
+                }
+                _ => {
+                    return Err(vec![Diagnostic::at(
+                        "expected `=>` and a value, or a body in braces",
+                        self.location(),
+                    )]);
+                }
+            };
             return Ok(Expr::Closure {
                 params,
                 result,
@@ -2176,6 +2197,7 @@ fn genericize_expr(expression: &mut Expr, names: &std::collections::HashSet<Stri
             genericize_type(result, names);
             genericize_expr(body, names);
         }
+        Expr::Block(statements) => genericize_statements(statements, names),
         Expr::Call { arguments, .. } | Expr::Tuple(arguments) | Expr::List(arguments, _) => {
             for argument in arguments {
                 genericize_expr(argument, names);

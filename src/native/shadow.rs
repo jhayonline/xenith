@@ -79,27 +79,27 @@ impl Scope<'_> {
             Stmt::Stop | Stmt::Skip => {}
             Stmt::Let { name, value, .. } => {
                 // The value still sees the variable that is about to be hidden.
-                self.expression(value);
+                self.expression(value, count);
                 self.declare(name, count);
             }
             Stmt::Assign { name, value, .. } => {
                 self.rename(name);
-                self.expression(value);
+                self.expression(value, count);
             }
             Stmt::IndexAssign { base, index, value } => {
-                self.expression(base);
-                self.expression(index);
-                self.expression(value);
+                self.expression(base, count);
+                self.expression(index, count);
+                self.expression(value, count);
             }
             Stmt::FieldAssign { target, value } => {
-                self.expression(target);
-                self.expression(value);
+                self.expression(target, count);
+                self.expression(value, count);
             }
             Stmt::Return(value) | Stmt::Expr(value) | Stmt::Panic { value, .. } => {
-                self.expression(value);
+                self.expression(value, count);
             }
             Stmt::While { condition, body } => {
-                self.expression(condition);
+                self.expression(condition, count);
                 self.nested(body, count);
             }
             Stmt::If {
@@ -107,7 +107,7 @@ impl Scope<'_> {
                 then_body,
                 else_body,
             } => {
-                self.expression(condition);
+                self.expression(condition, count);
                 self.nested(then_body, count);
                 self.nested(else_body, count);
             }
@@ -119,7 +119,7 @@ impl Scope<'_> {
             } => {
                 let mut inside = self.clone();
                 inside.statement(init, count);
-                inside.expression(condition);
+                inside.expression(condition, count);
                 inside.statement(step, count);
                 inside.nested(body, count);
             }
@@ -128,7 +128,7 @@ impl Scope<'_> {
                 iterable,
                 body,
             } => {
-                self.expression(iterable);
+                self.expression(iterable, count);
                 let mut inside = self.clone();
                 for name in names {
                     inside.declare(name, count);
@@ -148,7 +148,7 @@ impl Scope<'_> {
         }
     }
 
-    fn expression(&self, expression: &mut Expr) {
+    fn expression(&self, expression: &mut Expr, count: &mut usize) {
         match expression {
             Expr::Name(name) => self.rename(name),
             // Parameters of closures and what match arms bind are only visible there,
@@ -156,26 +156,27 @@ impl Scope<'_> {
             Expr::Closure { params, body, .. } => {
                 let mut inside = self.clone();
                 for parameter in params {
-                    inside.names.remove(&parameter.name);
+                    inside.names.insert(parameter.name.clone(), parameter.name.clone());
                 }
-                inside.expression(body);
+                inside.expression(body, count);
             }
             Expr::Match { subject, arms } => {
-                self.expression(subject);
+                self.expression(subject, count);
                 for arm in arms {
                     let mut inside = self.clone();
                     if let Some(binding) = &arm.binding {
                         inside.names.remove(binding);
                     }
-                    inside.expression(&mut arm.body);
+                    inside.expression(&mut arm.body, count);
                 }
             }
+            Expr::Block(statements) => self.nested(statements, count),
             _ => {
                 if let Expr::Call { name, .. } = expression {
                     self.call(name);
                 }
                 for child in children_mut(expression) {
-                    self.expression(child);
+                    self.expression(child, count);
                 }
             }
         }
