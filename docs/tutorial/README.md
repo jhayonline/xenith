@@ -240,6 +240,33 @@ function main() -> i32 {
 }
 ```
 
+A map keeps values under `string` keys. `counts[word] = 1` replaces the value of
+a key, or adds the key if the map doesn't have it, and `remove(counts, word)`
+takes one out. Reading a key that isn't there is a runtime error, so look with
+`contains` first. Finding a key takes about as long in a large map as in a small
+one.
+
+```xenith
+function main() -> i32 {
+    let mut counts: map<string, i32> = {};
+
+    for (word in ["pear", "fig", "pear"]) {
+        if (contains(counts, word)) {
+            counts[word] = counts[word] + 1;
+        } else {
+            counts[word] = 1;
+        }
+    }
+
+    for (word, count in counts) echo("{word}: {count}");
+    return 0;
+}
+```
+
+A loop goes over the keys a map was written with in alphabetical order, then
+over the added ones in the order they were added. It doesn't visit keys that its
+own body adds.
+
 The [`data_summary` example](../../examples/data_summary/README.md) combines a
 generic function, captured threshold, `filter`/`map`, and explicit SQLite
 resource cleanup in one compiled data program.
