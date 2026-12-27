@@ -146,10 +146,25 @@ fn emit_object_on_this_thread(program: &TypedProgram, output: &Path) -> Result<(
             .filter(|name| !variables.contains(*name))
             .map(String::from)
             .collect();
-    for f in callees_first(all_functions) {
-        let is_called = !f.external && !variables.contains(&f.name);
-        if is_called && keeps_elements(&f.body, &keeping) {
-            keeping.insert(f.name.clone());
+    // Functions can call each other in circles. So all that replace no element themselves
+    // are in, until one turns out to call a function that isn't.
+    let mut candidates: Vec<(&str, HashSet<String>)> = callees_first(all_functions)
+        .into_iter()
+        .filter(|f| !f.external && !variables.contains(&f.name))
+        .filter_map(|f| Some((f.name.as_str(), calls_if_keeping(&f.body)?)))
+        .collect();
+    keeping.extend(candidates.iter().map(|(name, _)| name.to_string()));
+    loop {
+        let before = candidates.len();
+        candidates.retain(|(name, calls)| {
+            let keeps = calls.is_subset(&keeping);
+            if !keeps {
+                keeping.remove(*name);
+            }
+            keeps
+        });
+        if candidates.len() == before {
+            break;
         }
     }
     KEEPING.with(|functions| functions.replace(keeping));
@@ -1316,6 +1331,11 @@ fn variable_names(functions: &[Function]) -> HashSet<String> {
 /// Whether running the statements leaves all elements of lists and maps in their place.
 /// `known` are the functions that do.
 fn keeps_elements(statements: &[Stmt], known: &HashSet<String>) -> bool {
+    calls_if_keeping(statements).is_some_and(|calls| calls.is_subset(known))
+}
+
+/// The functions that the statements call, unless they replace an element themselves.
+fn calls_if_keeping(statements: &[Stmt]) -> Option<HashSet<String>> {
     fn assigns(statements: &[Stmt]) -> bool {
         statements.iter().any(|statement| match statement {
             Stmt::IndexAssign { .. } => true,
@@ -1331,13 +1351,16 @@ fn keeps_elements(statements: &[Stmt], known: &HashSet<String>) -> bool {
             _ => false,
         })
     }
-    let mut keeps = !assigns(statements);
+    if assigns(statements) {
+        return None;
+    }
+    let mut calls = HashSet::new();
     visit_expressions(statements, &mut |expression| {
         if let Expr::Call { name, .. } = expression {
-            keeps &= known.contains(name);
+            calls.insert(name.clone());
         }
     });
-    keeps
+    Some(calls)
 }
 
 /// The functions in an order where, as far as possible, each comes after those it calls.
