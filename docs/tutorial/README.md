@@ -370,6 +370,30 @@ The standard modules currently offer `std::fs`, `std::env`, `std::config`,
 `std::bytes`. See
 [standard modules](20-standard-library.md).
 
+A name means what the file that uses it says it means: a variable, a declaration of the
+file, something it imports, or something built in. Two modules can export the same name,
+and a file has to import each name it writes, types included. `as` renames an import, and
+`* as` puts a whole module behind one name:
+
+```xenith
+grab { open as open_shop } from "shop";
+grab * as door from "door";
+
+function visit(front: door.Door) -> null {
+    open_shop();
+    door.open(front);
+}
+```
+
+Others can import from a file what it imports by name, so a package can offer all of its
+parts through `lib.xen`.
+
+A method is the exception: `value.name()` also finds the functions that the module of the
+value's type exports, or the module of what a list, map or tuple holds. So
+`request.query("page")` and `rows.query("name")` can be two functions in one file, and
+neither has to be imported. A function that the file declares or imports itself comes
+first, if it takes such a value.
+
 ## Libraries
 
 A project whose `main.xen` has no `main` but exports functions is a library. `xenith build`

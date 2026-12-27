@@ -181,6 +181,17 @@ and prepares the complete program before checking. Standard modules are source
 strings in `standard_native_source`; their public functions wrap compiler
 runtime primitives.
 
+`names.rs` then resolves each file by itself and puts the files together as one program.
+Every declaration of a module gets a name that no other has, such as `size$one~5f3a$`, so
+the checker and code generation can go by name alone. Declarations of the main file keep
+their plain names, unless something else goes by it. Only declarations of standard modules
+that the program uses are kept. `names::display` turns the names in messages back into
+those of the source, and adds the module where two would look the same.
+
+Which function `value.name()` calls depends on the type of the value, so the checker
+decides that, in `method_of`. The analyzer has its own index and follows the same rule in
+`WorkspaceIndex::method`.
+
 ## Important constraints
 
 - The compiler's source parser and checker define the language. Do not add a
