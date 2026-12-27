@@ -382,3 +382,39 @@ function main() -> i32 {
 "#);
     assert_eq!(output, "0 40 40 624\n");
 }
+
+#[test]
+fn values_are_kept_during_calls() {
+    let output = run(r#"
+function mix(n: i32, a: float, b: float, c: float, d: i32, e: i32, f: i32) -> float {
+    if (n == 0) return a + b * 10.0 + c * 100.0 + float(d + e * 10 + f * 100);
+
+    let x = a + 1.0;
+    let y = b + 2.0;
+    let z = c + 3.0;
+    let i = d + 1;
+    let j = e + 2;
+    let k = f + 3;
+    let first = mix(n - 1, x, y, z, i, j, k);
+    let second = mix(n - 1, z, x, y, k, i, j);
+
+    return first - second + x + y * 2.0 + z * 3.0 + float(i + j * 2 + k * 3 + n);
+}
+function depth(n: i32, text: string) -> i32 {
+    if (n == 0) return len(text);
+
+    let longer = text + "x";
+    let below = depth(n - 1, longer);
+    let again = depth(n - 1, text);
+
+    return below + again + len(longer) - n;
+}
+
+function main() -> i32 {
+    let text = "a" + "b";
+    echo("{mix(3, 1.0, 2.0, 3.0, 4, 5, 6)} {depth(8, text)}");
+    return 0;
+}
+"#);
+    assert_eq!(output, "-871.0 2568\n");
+}
