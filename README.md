@@ -1,13 +1,102 @@
 # Xenith
 
-Xenith is a strictly typed, compiled language. Programs are checked, compiled
-to native code through Cranelift, and linked against a small generated C
-runtime.
+**A blazingly fast, memory-safe, strictly typed programming language.**
 
-It is the gameplay language of **Khadi**, a 3D game engine, and the config
-language of **[OsXLand](https://github.com/jhayonline/OsXLand)**, a tiling
-window manager for macOS. It also builds command line tools and programs that
-work with data.
+Xenith is a general-purpose language that compiles to native code. Its speed
+rivals C, C++, Rust and Go, and you never manage memory by hand.
+
+- **Blazingly fast.** In [our benchmarks](#performance) it averages within 4% of C++ and
+  Rust, ahead of Go, and 17 times as fast as Python. Programs start in about 1.5 ms.
+- **Memory safe.** There are no pointers and nothing to free. Memory is released as
+  soon as nothing uses it, without garbage collection pauses.
+- **Strictly typed.** Mistakes are found before the program runs. Number types never mix
+  silently, and a value that may be missing says so in its type.
+- **Small.** A "hello" program is a 169 KB executable that uses 1.4 MB of memory.
+
+```xenith
+struct Player {
+    name: string,
+    score: i32
+}
+
+function best(players: list<Player>) -> Player {
+    let mut leader = players[0];
+    for (player in players) {
+        if (player.score > leader.score) leader = player;
+    }
+
+    return leader;
+}
+
+function main() -> i32 {
+    let players = [
+        Player { name: "Ama", score: 31 },
+        Player { name: "Kofi", score: 47 }
+    ];
+    let leader = best(players);
+
+    echo("{leader.name} leads with {leader.score}");
+    return 0;
+}
+```
+
+Xenith is the game scripting language of the **Khadi** game engine and the config
+language of **[OsXLand](https://github.com/jhayonline/OsXLand)**, a tiling window
+manager for macOS.
+
+## Performance
+
+Milliseconds to run the same program in each language. Lower is better.
+
+| | Xenith | C | C++ | Rust | Go | Python |
+|---|---:|---:|---:|---:|---:|---:|
+| Recursion (`fib(38)`) | 70 | 58 | 61 | 58 | 85 | 2122 |
+| Float maths (Mandelbrot) | 101 | 79 | 78 | 91 | 90 | 2464 |
+| Lists (prime sieve) | 29 | 23 | 28 | 23 | 24 | 696 |
+| Structs in a list | 12 | 8 | 8 | 7 | 33 | 1157 |
+| Counting words in a map | 66 | 91 | 44 | 54 | 58 | 186 |
+| Many small objects (trees) | **22** | 29 | 37 | 33 | 25 | 322 |
+| Building texts | **61** | 197 | 97 | 97 | 98 | 313 |
+| **Average, Xenith = 1** | **1.00** | 1.10 | 0.97 | 0.96 | 1.23 | 16.9 |
+
+Bold times are the fastest in their row. On the same average, Swift takes 1.5 times as
+long as Xenith, Dart 2.3, LuaJIT 3.1, PHP with its JIT 4.9, PHP 9.0 and Lua 11.9.
+
+Compiling is fast too: a generated program of 4,000 functions builds in about 0.27
+seconds.
+
+<details>
+<summary>How this was measured</summary>
+
+- Xenith 0.8.1 on an Apple M5, in December 2026. Times are for the whole process, the
+  best of up to nine runs. The average is the geometric mean of the seven programs.
+- Apple clang 21 with `-O2` for C and C++, Rust 1.100 with `opt-level=3`, Go 1.27,
+  Python 3.15, Swift 6.4 with `-O`, Dart 3.14 compiled ahead of time, LuaJIT 2.1,
+  PHP 8.5 and Lua 5.5.
+- Each program uses the same algorithm, written the usual way for its language. C formats
+  its texts with `snprintf`, which makes it slow at words and texts; C tuned by hand
+  would be faster.
+- Xenith checks list indexes and integer overflow in all of these. C and C++ check
+  neither, and Rust release builds and Go don't check overflow.
+- These are small programs. Yours will differ, so measure what matters to you.
+
+</details>
+
+## Safety
+
+These are errors with a file and line, never undefined behavior:
+
+| Mistake | When it is caught |
+|---|---|
+| Wrong type, or mixing `i32` and `float` | Before the program runs |
+| `null` where a value is expected | Before the program runs |
+| Changing a variable that isn't `mut` | Before the program runs |
+| Index outside a list | While it runs |
+| Integer overflow, division by zero | While it runs |
+
+Errors while a program runs can be handled with `try` and `catch`. Memory is
+reference-counted, so there is no use after free and no double free to make. Code in other languages
+that a program calls through `external` functions is outside these guarantees.
 
 ## Install
 
@@ -39,6 +128,17 @@ function main() -> i32 {
     return 0;
 }
 ```
+
+## Language and libraries
+
+Xenith has functions, structs, enums, pattern matching, closures, generic functions and
+structs, lists, maps, tuples and optional values. Conditions must be `bool`, and numeric
+types do not mix implicitly. The standard modules include filesystem, environment,
+configuration, JSON, SQLite and raw TCP support.
+
+See the [tutorial](docs/tutorial/README.md) to learn the language and the
+[compiler notes](docs/internals/README.md) for how it works inside: programs are checked,
+compiled to native code through Cranelift, and linked with a small C runtime.
 
 ## Games in Khadi
 
@@ -91,17 +191,6 @@ function main() -> i32 {
 ```
 
 See [OsXLand's config guide](https://github.com/jhayonline/OsXLand/blob/main/docs/config.md).
-
-## Language and libraries
-
-The compiler supports typed functions, structs, enums, pattern matching,
-closures, generic functions and structs, lists, maps, and tuples. Conditions
-must be `bool`; numeric types do not mix implicitly. The standard modules
-include filesystem, environment, configuration, JSON, SQLite, and raw TCP
-support.
-
-See the [tutorial](docs/tutorial/README.md) for the current language subset and
-the [compiler notes](docs/internals/README.md) for implementation details.
 
 ## Command line
 
