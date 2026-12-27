@@ -1561,6 +1561,15 @@ fn is_variable(expression: &Expr) -> bool {
     }
 }
 
+/// The variable that an expression is, or is a field of.
+fn variable_of(expression: &Expr) -> Option<&str> {
+    match unlocated(expression) {
+        Expr::Name(name) => Some(name),
+        Expr::Field { base, .. } => variable_of(base),
+        _ => None,
+    }
+}
+
 #[derive(Clone)]
 struct LoopTarget {
     continue_to: Block,
@@ -2859,7 +2868,16 @@ fn lower_for_in(
         }
     }
     let (iter_values, iterable_type) = lower(b, iterable, values, ids, m, layouts);
-    emit_retain_borrowed(b, iterable, &iter_values, &iterable_type, m, layouts);
+    // A variable that the body doesn't change keeps its list, and the list its elements.
+    let keeps_list = matches!(iterable_type, Type::List(_))
+        && KEEPING.with(|functions| keeps_elements(body, &functions.borrow()))
+        && {
+            let assigned = assigned_names(body, values);
+            variable_of(iterable).is_some_and(|name| !assigned.iter().any(|other| other == name))
+        };
+    if !keeps_list {
+        emit_retain_borrowed(b, iterable, &iter_values, &iterable_type, m, layouts);
+    }
     // Each loop's hidden iterator and index are named by nesting depth, so an
     // inner loop neither overwrites nor removes its enclosing loop's.
     let depth = values.keys().filter(|name| name.starts_with("__xenith_iter")).count();
@@ -2892,6 +2910,9 @@ fn lower_for_in(
         _ => None,
     };
     let original_names: Vec<String> = values.keys().cloned().collect();
+    if keeps_list {
+        BORROWED.with(|borrowed| borrowed.borrow_mut().insert(iter_name.clone()));
+    }
     values.insert(iter_name.clone(), (iter_values, iterable_type));
     values.insert(
         index_name.clone(),
@@ -2972,7 +2993,9 @@ fn lower_for_in(
     if is_borrowed {
         BORROWED.with(|borrowed| borrowed.borrow_mut().remove(&names[0]));
     }
-    if flow != LowerFlow::Returns {
+    if keeps_list {
+        BORROWED.with(|borrowed| borrowed.borrow_mut().remove(&iter_name));
+    } else if flow != LowerFlow::Returns {
         if let Some((iter_values, iter_type)) = values.get(&iter_name) {
             emit_release_one(b, iter_values, iter_type, m, layouts);
         }
