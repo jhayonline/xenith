@@ -2561,15 +2561,28 @@ fn lower_for_in(
         index_name.clone(),
         (vec![b.ins().iconst(types::I32, 0)], Type::I32),
     );
-    let condition = Expr::Compare(
-        Box::new(Expr::Name(index_name.clone())),
-        "<".into(),
-        Box::new(Expr::Call {
-            name: "len".into(),
-            arguments: vec![Expr::Name(iter_name.clone())],
-            span: Span::new(0, 0),
-        }),
-    );
+    let below = |end: Expr| {
+        Expr::Compare(Box::new(Expr::Name(index_name.clone())), "<".into(), Box::new(end))
+    };
+    let length = Expr::Call {
+        name: "len".into(),
+        arguments: vec![Expr::Name(iter_name.clone())],
+        span: Span::new(0, 0),
+    };
+    // The body can add keys to the map, at its end. The loop stops before those, or it
+    // could go on forever.
+    let limit_name = format!("__xenith_limit{depth}");
+    let condition = if value_type.is_some() {
+        let limit = lower(b, &length, values, ids, m, layouts);
+        values.insert(limit_name.clone(), limit);
+        Expr::Logical(
+            Box::new(below(length)),
+            "&&".into(),
+            Box::new(below(Expr::Name(limit_name.clone()))),
+        )
+    } else {
+        below(length)
+    };
     let step = Stmt::Assign {
         span: Span::new(0, 0),
         name: index_name.clone(),
@@ -2619,6 +2632,7 @@ fn lower_for_in(
     }
     values.remove(&iter_name);
     values.remove(&index_name);
+    values.remove(&limit_name);
     for name in original_names {
         if let Some(value) = values.get(&name).cloned() {
             values.insert(name, value);
@@ -7511,38 +7525,9 @@ fn lower_index_assignment(
     }
     let (raw, collection_type) = lower(b, base, values, ids, m, layouts);
     let index = lower(b, index, values, ids, m, layouts).0;
-    let (element_type, pointer) = match collection_type.clone() {
-        Type::List(element) => {
-            let width = return_layout(&element, layouts).0;
-            (
-                *element,
-                list_element(b, m, values, layouts, raw[0], index[0], width),
-            )
-        }
-        Type::Bytes => (
-            Type::Bytes,
-            list_element(b, m, values, layouts, raw[0], index[0], 1),
-        ),
-        Type::Map(_, value_type) => (
-            *value_type,
-            runtime_call(
-                b,
-                m,
-                "xenith_map_at",
-                vec![
-                    AbiParam::new(types::I64),
-                    AbiParam::new(types::I64),
-                    AbiParam::new(types::I64),
-                ],
-                vec![AbiParam::new(types::I64)],
-                &[raw[0], index[0], index[1]],
-            )[0],
-        ),
-        _ => unreachable!(),
-    };
-    let lowered_value = lower(b, value, values, ids, m, layouts);
-    if matches!(collection_type, Type::Map(_, _)) {
-        let (width, lanes) = return_layout(&element_type, layouts);
+    if let Type::Map(_, element_type) = &collection_type {
+        let lowered_value = lower_binding(b, value, Some(element_type), values, ids, m, layouts);
+        let (width, lanes) = return_layout(element_type, layouts);
         let buffer =
             b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, width, 3));
         let pointer = b
@@ -7560,16 +7545,32 @@ fn lower_index_assignment(
             &[raw[0], index[0], index[1], pointer],
         );
         release_owned_temporary_with_layouts(b, base, &raw, &collection_type, m, layouts);
-        release_owned_temporary_with_layouts(
-            b,
-            value,
-            &lowered_value.0,
-            &lowered_value.1,
-            m,
-            layouts,
-        );
+        let (lowered, ty) = &lowered_value;
+        if managed_descriptor_supported(element_type, layouts)
+            && !holds_untracked(element_type, layouts)
+        {
+            release_owned_temporary_with_layouts(b, value, lowered, ty, m, layouts);
+        } else {
+            // The map doesn't track all that this value holds, so that has to stay alive.
+            emit_retain_borrowed_with_layouts(b, value, lowered, ty, m, layouts);
+        }
         return;
     }
+    let (element_type, pointer) = match collection_type.clone() {
+        Type::List(element) => {
+            let width = return_layout(&element, layouts).0;
+            (
+                *element,
+                list_element(b, m, values, layouts, raw[0], index[0], width),
+            )
+        }
+        Type::Bytes => (
+            Type::Bytes,
+            list_element(b, m, values, layouts, raw[0], index[0], 1),
+        ),
+        _ => unreachable!(),
+    };
+    let lowered_value = lower(b, value, values, ids, m, layouts);
     if collection_type == Type::Bytes {
         let byte = lowered_value.0[0];
         let narrowed = b.ins().ireduce(types::I8, byte);
@@ -7807,17 +7808,28 @@ fn lower_binding(
             let width = b
                 .ins()
                 .iconst(types::I64, return_layout(value_type, layouts).0 as i64);
-            (
-                runtime_call(
+            let raw = runtime_call(
+                b,
+                m,
+                "xenith_map_new",
+                vec![AbiParam::new(types::I64), AbiParam::new(types::I64)],
+                vec![AbiParam::new(types::I64)],
+                &[zero, width],
+            );
+            // Its values are tracked from the first one that is added.
+            if managed_descriptor_supported(value_type, layouts) {
+                let (offsets, kinds, count) = managed_lane_metadata(b, value_type, layouts);
+                let count_value = b.ins().iconst(types::I64, count);
+                let _ = runtime_call(
                     b,
                     m,
-                    "xenith_map_new",
-                    vec![AbiParam::new(types::I64), AbiParam::new(types::I64)],
-                    vec![AbiParam::new(types::I64)],
-                    &[zero, width],
-                ),
-                Type::Map(key.clone(), value_type.clone()),
-            )
+                    "xenith_map_set_managed_descriptor",
+                    vec![AbiParam::new(types::I64); 4],
+                    vec![],
+                    &[raw[0], count_value, offsets, kinds],
+                );
+            }
+            (raw, Type::Map(key.clone(), value_type.clone()))
         }
         _ => lower(b, value, values, ids, m, layouts),
     }
