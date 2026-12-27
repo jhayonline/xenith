@@ -55,12 +55,9 @@ fn accepts_explicitly_typed_empty_collections() {
 
 #[test]
 fn rejects_invalid_collection_operations_statically() {
-    assert!(
-        parse(
-            Path::new("main.xen"),
-            "fn main() -> i32 { let raw: bytes = bytes(123); return 0; }"
-        )
-        .is_err()
+    assert_error(
+        "fn main() -> i32 { let raw: bytes = bytes(123); return 0; }",
+        "argument 1 to `bytes` has type `i32`",
     );
     assert_error(
         "fn main() -> i32 { let outer = [[1]]; outer[0][0] = 2; return 0; }",

@@ -235,7 +235,12 @@ function main() -> i32 {
     emit_object(&check(&program).unwrap(), &object).unwrap();
     link_host(&object, &executable).unwrap();
     // 200,000 rounds make about 200 MB of text.
-    let limited = format!("ulimit -v 200000 2>/dev/null; /usr/bin/time -l {0} 2>&1 || {0}", executable.display());
+    // Linux can limit what a program gets, and macOS can say what it used.
+    let limited = if cfg!(target_os = "macos") {
+        format!("/usr/bin/time -l {} 2>&1", executable.display())
+    } else {
+        format!("ulimit -v 100000; {}", executable.display())
+    };
     let output = Command::new("sh").args(["-c", &limited]).output().unwrap();
     let output = String::from_utf8(output.stdout).unwrap();
     assert!(output.starts_with("true"), "{output}");
