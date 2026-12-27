@@ -159,6 +159,13 @@ fn find_manifest(directory: &Path) -> Option<PathBuf> {
     None
 }
 
+/// The packages that the file at `path` can import from, by name.
+pub(super) fn dependencies_of(path: &Path) -> HashMap<String, PathBuf> {
+    find_manifest(path.parent().unwrap_or(Path::new(".")))
+        .and_then(|manifest| manifest_dependencies(&manifest).ok())
+        .unwrap_or_default()
+}
+
 /// The `[dependencies]` of a manifest, each resolved to its package directory.
 /// Only path dependencies exist: `name = { path = "..." }`.
 fn manifest_dependencies(manifest: &Path) -> Result<HashMap<String, PathBuf>, String> {

@@ -269,6 +269,18 @@ pub fn typo_suggestion(source: &str, message: &str) -> Option<(String, String)> 
     (best.0 <= threshold).then_some((unknown.to_owned(), best.1))
 }
 
+/// The name that a file uses without having it, if that is what `message` is about.
+pub fn missing_name(message: &str) -> Option<&str> {
+    if let Some(rest) = message.strip_prefix("no function `") {
+        return rest.split_once("` for `").map(|(name, _)| name);
+    }
+    let kinds = ["name", "type", "struct", "enum", "function"];
+    kinds.iter().find_map(|kind| {
+        let rest = message.strip_prefix("unknown ")?.strip_prefix(kind)?;
+        rest.strip_prefix(" `")?.split('`').next()
+    })
+}
+
 /// The candidate closest to a misspelled `name`: one that differs only in
 /// case, or else one within a few edits.
 pub fn closest<'a>(name: &str, candidates: impl Iterator<Item = &'a str> + Clone) -> Option<&'a str> {
@@ -327,6 +339,11 @@ pub fn diagnostic_help(message: &str) -> Option<(&'static str, Option<&'static s
             Some(
                 "check the function name and import it with `grab { name } from \"module\"` if it lives in another file",
             ),
+        ))
+    } else if message.starts_with("no function `") {
+        Some((
+            "a method is a function whose first parameter has the type of the value before the dot; this file has to declare or import it, unless it comes from the module of that type",
+            Some("check the name, or import the function with `grab { name } from \"module\"`"),
         ))
     } else if message.starts_with("unknown type `") {
         Some((

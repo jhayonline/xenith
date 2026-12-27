@@ -560,6 +560,30 @@ fn punctuation_fix(uri: &Url, diagnostic: &Diagnostic) -> Option<CodeActionOrCom
     }))
 }
 
+/// Imports a name that the file uses without having it.
+fn import_fix(
+    uri: &Url,
+    source: &str,
+    diagnostic: &Diagnostic,
+    name: &str,
+    import: analyzer::MissingImport,
+) -> CodeActionOrCommand {
+    let edit = TextEdit {
+        range: analyzer::range(source, import.span),
+        new_text: import.text,
+    };
+    CodeActionOrCommand::CodeAction(CodeAction {
+        title: format!("Import `{name}` from `{}`", import.module),
+        kind: Some(CodeActionKind::QUICKFIX),
+        diagnostics: Some(vec![diagnostic.clone()]),
+        edit: Some(WorkspaceEdit {
+            changes: Some(HashMap::from([(uri.clone(), vec![edit])])),
+            ..Default::default()
+        }),
+        ..Default::default()
+    })
+}
+
 fn normalize_path(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
@@ -1206,14 +1230,25 @@ impl LanguageServer for Backend {
             return Ok(None);
         };
         let tokens = analyzer::lex(&source);
+        let path = uri.to_file_path().unwrap_or_default();
+        self.ensure_workspace().await;
         let mut actions = Vec::new();
         for diagnostic in params.context.diagnostics {
             if let Some(action) = punctuation_fix(&uri, &diagnostic) {
                 actions.push(action);
                 continue;
             }
+            let first_line = diagnostic.message.lines().next().unwrap_or_default();
+            let missing = xenith::native::error::missing_name(first_line)
+                .map(|name| name.rsplit("__").next().unwrap_or(name));
+            if let Some(name) = missing {
+                let imports = self.workspace.read().await.missing_imports(&path, name);
+                for import in imports {
+                    actions.push(import_fix(&uri, &source, &diagnostic, name, import));
+                }
+            }
             let Some((misspelled, replacement)) =
-                xenith::native::error::typo_suggestion(&source, &diagnostic.message)
+                xenith::native::error::typo_suggestion(&source, first_line)
             else {
                 continue;
             };

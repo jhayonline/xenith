@@ -437,43 +437,177 @@ impl WorkspaceIndex {
                 .imports
                 .iter()
                 .find(|import| import.namespace.as_deref() == Some(namespace))?;
-            let target = self
-                .modules
-                .get(&resolve_import_path(&module.path, &import.path)?)?;
-            return target
-                .program
-                .as_ref()?
-                .functions
-                .iter()
-                .find(|function| function.name == name && function.exported)
-                .cloned();
+            let (target, name) = self.offered(module, &import.path, name, 0)?;
+            return function_in(target, &name).cloned();
         }
-        if let Some(function) = program
-            .functions
-            .iter()
-            .find(|function| function.name == name)
-        {
-            return Some(function.clone());
-        }
-        for import in &program.imports {
-            let Some(binding) = import.names.iter().find(|binding| binding.local == name) else {
-                continue;
-            };
-            if let Some(path) = resolve_import_path(&module.path, &import.path) {
-                if let Some(function) = self
-                    .modules
-                    .get(&path)?
-                    .program
-                    .as_ref()?
-                    .functions
-                    .iter()
-                    .find(|function| function.name == binding.original && function.exported)
+        self.function_named(module, name).map(|(_, function)| function.clone())
+    }
+
+    /// What `import` offers, as a list for completion.
+    fn offered_items(
+        &self,
+        from: &IndexedModule,
+        import_path: &str,
+    ) -> Vec<(String, String, CompletionItemKind)> {
+        let target = resolve_import_path(&from.path, import_path)
+            .and_then(|path| self.modules.get(&path));
+        let Some(target) = target else {
+            return standard_items(import_path);
+        };
+        let mut items = target.program.as_ref().map(exported_items).unwrap_or_default();
+        for import in &target.imports {
+            for binding in &import.names {
+                let declared = match self.offered(target, &import.path, &binding.original, 0) {
+                    Some((owner, name)) => {
+                        owner.program.as_ref().map(exported_items).unwrap_or_default()
+                            .into_iter()
+                            .find(|(item, _, _)| *item == name)
+                    }
+                    None => standard_items(&import.path)
+                        .into_iter()
+                        .find(|(item, _, _)| *item == binding.original),
+                };
+                if let Some((_, detail, kind)) = declared
+                    && !items.iter().any(|(item, _, _)| *item == binding.local)
                 {
-                    return Some(function.clone());
+                    items.push((binding.local.clone(), detail, kind));
                 }
             }
         }
-        None
+        items
+    }
+
+    /// The function that `value.name(...)` calls in `module`, for a value of type
+    /// `receiver`: one that the file can use, or one that a module declaring the type
+    /// exports. The compiler chooses the same way.
+    fn method<'a>(
+        &'a self,
+        module: &'a IndexedModule,
+        receiver: &Type,
+        name: &str,
+    ) -> Option<(&'a IndexedModule, &'a Function)> {
+        let visible = self.function_named(module, name);
+        if let Some((owner, function)) = visible
+            && self.takes(owner, function, module, receiver)
+        {
+            return visible;
+        }
+        self.type_owners(module, receiver)
+            .into_iter()
+            .find_map(|owner| {
+                let function = function_in(owner, name)?;
+                self.takes(owner, function, module, receiver).then_some((owner, function))
+            })
+    }
+
+    /// The functions that can be called on a value of type `receiver`.
+    fn methods(
+        &self,
+        module: &IndexedModule,
+        receiver: &Type,
+    ) -> Vec<(String, String, CompletionItemKind)> {
+        let mut names: Vec<String> = Vec::new();
+        if let Some(program) = &module.program {
+            names.extend(program.functions.iter().map(|function| function.name.clone()));
+        }
+        names.extend(
+            module.imports.iter().flat_map(|import| &import.names).map(|name| name.local.clone()),
+        );
+        for owner in self.type_owners(module, receiver) {
+            let functions = owner.program.iter().flat_map(|program| &program.functions);
+            names.extend(functions.filter(|item| item.exported).map(|item| item.name.clone()));
+        }
+        names.sort();
+        names.dedup();
+        names
+            .into_iter()
+            .filter_map(|name| {
+                let (owner, function) = self.method(module, receiver, &name)?;
+                self.takes(owner, function, module, receiver)
+                    .then(|| (name, function_detail(function), CompletionItemKind::METHOD))
+            })
+            .collect()
+    }
+
+    fn takes(
+        &self,
+        owner: &IndexedModule,
+        function: &Function,
+        module: &IndexedModule,
+        receiver: &Type,
+    ) -> bool {
+        function
+            .params
+            .first()
+            .is_some_and(|parameter| self.same_type(owner, &parameter.ty, module, receiver))
+    }
+
+    /// Whether `pattern`, as written in `owner`, is or can be `actual`, as written in `module`.
+    fn same_type(
+        &self,
+        owner: &IndexedModule,
+        pattern: &Type,
+        module: &IndexedModule,
+        actual: &Type,
+    ) -> bool {
+        let same = |pattern: &Type, actual: &Type| self.same_type(owner, pattern, module, actual);
+        match (pattern, actual) {
+            (Type::Generic(_), _) => true,
+            (Type::Named(pattern), Type::Named(actual)) => {
+                match (self.declared_type(owner, pattern), self.declared_type(module, actual)) {
+                    (Some((left, pattern)), Some((right, actual))) => {
+                        left.path == right.path && pattern == actual
+                    }
+                    (None, None) => pattern == actual,
+                    _ => false,
+                }
+            }
+            (Type::List(pattern), Type::List(actual)) => same(pattern, actual),
+            (Type::Map(key, value), Type::Map(actual_key, actual_value)) => {
+                same(key, actual_key) && same(value, actual_value)
+            }
+            (Type::Tuple(patterns), Type::Tuple(actuals)) => {
+                patterns.len() == actuals.len()
+                    && patterns.iter().zip(actuals).all(|(pattern, actual)| same(pattern, actual))
+            }
+            _ => pattern == actual,
+        }
+    }
+
+    /// The modules that declare a type, or the types it holds.
+    fn type_owners<'a>(&'a self, module: &'a IndexedModule, ty: &Type) -> Vec<&'a IndexedModule> {
+        match ty {
+            Type::Named(name) => {
+                self.declared_type(module, name).map(|(owner, _)| owner).into_iter().collect()
+            }
+            Type::List(element) => self.type_owners(module, element),
+            Type::Map(_, value) => self.type_owners(module, value),
+            Type::Tuple(elements) => {
+                elements.iter().flat_map(|element| self.type_owners(module, element)).collect()
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// `ty`, as written in `owner`, in a way that means the same in `module`, which may
+    /// not have a name for it.
+    fn seen_from(&self, module: &IndexedModule, owner: &IndexedModule, ty: &Type) -> Type {
+        let inner = |ty: &Type| Box::new(self.seen_from(module, owner, ty));
+        match ty {
+            Type::Named(_) if self.same_type(owner, ty, module, ty) => ty.clone(),
+            Type::Named(name) => match self.declared_type(owner, name) {
+                Some((declares, name)) => {
+                    Type::Named(format!("{name}{DECLARED_IN}{}", declares.path.display()))
+                }
+                None => ty.clone(),
+            },
+            Type::List(element) => Type::List(inner(element)),
+            Type::Map(key, value) => Type::Map(inner(key), inner(value)),
+            Type::Tuple(elements) => {
+                Type::Tuple(elements.iter().map(|element| *inner(element)).collect())
+            }
+            _ => ty.clone(),
+        }
     }
 
     pub fn completion_symbols(
@@ -492,20 +626,18 @@ impl WorkspaceIndex {
                     .iter()
                     .find(|import| import.namespace.as_deref() == Some(receiver))
             }) {
-                if let Some(target_path) = resolve_import_path(&module.path, &import.path) {
-                    if let Some(target) = self.modules.get(&target_path) {
-                        return target.program.as_ref().map(exported_items).unwrap_or_default();
-                    }
-                }
-                return standard_items(&import.path);
+                return self.offered_items(module, &import.path);
             }
-            let type_name = match infer_member_receiver_type(self, module, receiver, offset) {
-                Some(Type::Named(type_name)) => type_name,
-                Some(other) => return builtin_methods(&other),
-                None => return Vec::new(),
-            };
-            let Some((owner, actual_type)) = self.resolve_type_module(module, &type_name) else {
+            let Some(ty) = infer_member_receiver_type(self, module, receiver, offset) else {
                 return Vec::new();
+            };
+            let mut methods = self.methods(module, &ty);
+            let Type::Named(type_name) = ty else {
+                methods.extend(builtin_methods(&ty));
+                return methods;
+            };
+            let Some((owner, actual_type)) = self.declared_type(module, &type_name) else {
+                return methods;
             };
             let Some(structure) = owner.program.as_ref().and_then(|program| {
                 program
@@ -513,7 +645,7 @@ impl WorkspaceIndex {
                     .iter()
                     .find(|structure| structure.name == actual_type)
             }) else {
-                return Vec::new();
+                return methods;
             };
             return structure
                 .fields
@@ -525,6 +657,7 @@ impl WorkspaceIndex {
                         CompletionItemKind::FIELD,
                     )
                 })
+                .chain(methods)
                 .collect();
         }
 
@@ -551,23 +684,10 @@ impl WorkspaceIndex {
                 if import.namespace.is_some() {
                     continue;
                 }
-                if let Some(target_path) = resolve_import_path(&module.path, &import.path) {
-                    if let Some(target) = self.modules.get(&target_path) {
-                        for binding in &import.names {
-                            if let Some((_, detail, kind)) = target.program.as_ref().map(exported_items).unwrap_or_default()
-                                .into_iter()
-                                .find(|(name, _, _)| *name == binding.original)
-                            {
-                                items.push((binding.local.clone(), detail, kind));
-                            }
-                        }
-                        continue;
-                    }
-                }
-                let std = standard_items(&import.path);
+                let offered = self.offered_items(module, &import.path);
                 for binding in &import.names {
                     if let Some((_, detail, kind)) =
-                        std.iter().find(|(name, _, _)| *name == binding.original)
+                        offered.iter().find(|(name, _, _)| *name == binding.original)
                     {
                         items.push((binding.local.clone(), detail.clone(), *kind));
                     }
@@ -606,11 +726,27 @@ impl WorkspaceIndex {
             {
                 return self.imported_symbol(module, &import.path, &token.text);
             }
+            let called = module
+                .analysis
+                .tokens
+                .get(index + 1)
+                .is_some_and(|next| matches!(next.text.as_str(), "(" | "<"));
+            if called
+                && let Some(receiver) = index.checked_sub(2)
+                && let Some(ty) =
+                    infer_receiver_type(self, module, receiver, token.span.start, 0)
+                && let Some((owner, function)) = self.method(module, &ty, &token.text)
+            {
+                let declaration = owner.analysis.symbols.iter().find(|symbol| {
+                    symbol.kind == SymbolKind::FUNCTION && symbol.name == function.name
+                })?;
+                return Some(symbol_id(owner, declaration));
+            }
             if namespace.is_some() {
                 if let Some(Type::Named(type_name)) =
                     infer_receiver_type(self, module, index.saturating_sub(2), token.span.start, 0)
                 {
-                    if let Some((owner, actual_type)) = self.resolve_type_module(module, &type_name)
+                    if let Some((owner, actual_type)) = self.declared_type(module, &type_name)
                     {
                         return self.field_id(owner, &actual_type, &token.text);
                     }
@@ -644,7 +780,7 @@ impl WorkspaceIndex {
                         return self.field_id(owner, &type_symbol.name, &token.text);
                     }
                 }
-                if let Some((owner, actual_type)) = self.resolve_type_module(module, &type_name) {
+                if let Some((owner, actual_type)) = self.declared_type(module, &type_name) {
                     return self.field_id(owner, &actual_type, &token.text);
                 }
             }
@@ -699,7 +835,7 @@ impl WorkspaceIndex {
                         name: local,
                         kind: "ImportAlias".into(),
                         target_path: Some(target.path),
-                        target_name: Some(original),
+                        target_name: Some(target.name),
                     });
                 }
             }
@@ -728,14 +864,37 @@ impl WorkspaceIndex {
             .or_else(|| self.variant_id(module, index))
     }
 
+    /// The module that declares what `from` gets as `name` from an import, and its name
+    /// there. A module also offers what it imports by name itself.
+    fn offered<'a>(
+        &'a self,
+        from: &IndexedModule,
+        import_path: &str,
+        name: &str,
+        depth: usize,
+    ) -> Option<(&'a IndexedModule, String)> {
+        let module = self.modules.get(&resolve_import_path(&from.path, import_path)?)?;
+        let program = module.program.as_ref();
+        if program.is_some_and(|program| exports(program, name)) {
+            return Some((module, name.to_owned()));
+        }
+        if depth > 16 {
+            return None;
+        }
+        module.imports.iter().find_map(|import| {
+            let binding = import.names.iter().find(|binding| binding.local == name)?;
+            self.offered(module, &import.path, &binding.original, depth + 1)
+        })
+    }
+
     fn imported_symbol(
         &self,
         from: &IndexedModule,
         import_path: &str,
         name: &str,
     ) -> Option<SymbolId> {
-        let path = resolve_import_path(&from.path, import_path)?;
-        let module = self.modules.get(&path)?;
+        let (module, name) = self.offered(from, import_path, name, 0)?;
+        let name = name.as_str();
         let program = module.program.as_ref()?;
         let symbol = module.analysis.symbols.iter().find(|symbol| {
             symbol.name == name
@@ -784,39 +943,6 @@ impl WorkspaceIndex {
         None
     }
 
-    fn resolve_type_module<'a>(
-        &'a self,
-        from: &'a IndexedModule,
-        type_name: &str,
-    ) -> Option<(&'a IndexedModule, String)> {
-        if from
-            .program
-            .as_ref()?
-            .structs
-            .iter()
-            .any(|structure| structure.name == type_name)
-        {
-            return Some((from, type_name.to_owned()));
-        }
-        let program = from.program.as_ref()?;
-        for import in &program.imports {
-            if let Some(name) = import.names.iter().find(|name| name.local == type_name) {
-                let path = resolve_import_path(&from.path, &import.path)?;
-                return Some((self.modules.get(&path)?, name.original.clone()));
-            }
-            if let Some(namespace) = &import.namespace {
-                if type_name.starts_with(&format!("{namespace}__")) {
-                    let path = resolve_import_path(&from.path, &import.path)?;
-                    return Some((
-                        self.modules.get(&path)?,
-                        type_name[namespace.len() + 2..].to_owned(),
-                    ));
-                }
-            }
-        }
-        None
-    }
-
     fn field_id(
         &self,
         owner: &IndexedModule,
@@ -850,6 +976,14 @@ impl WorkspaceIndex {
     }
 }
 
+/// Between the name of a type and the path of the module that declares it.
+const DECLARED_IN: &str = "$";
+
+fn function_in<'a>(module: &'a IndexedModule, name: &str) -> Option<&'a Function> {
+    let functions = &module.program.as_ref()?.functions;
+    functions.iter().find(|item| item.name == name && item.exported)
+}
+
 /// A type together with the module whose names it is written in.
 type TypeIn<'a> = (&'a IndexedModule, Type);
 
@@ -874,6 +1008,9 @@ impl WorkspaceIndex {
                     || program.enums.iter().any(|item| item.name == name)
             })
         };
+        if let Some((name, path)) = name.split_once(DECLARED_IN) {
+            return Some((self.modules.get(Path::new(path))?, name.to_owned()));
+        }
         if declares(from, name) {
             return Some((from, name.to_owned()));
         }
@@ -891,9 +1028,7 @@ impl WorkspaceIndex {
             } else {
                 continue;
             };
-            let target = self
-                .modules
-                .get(&resolve_import_path(&from.path, &import.path)?)?;
+            let (target, original) = self.offered(from, &import.path, &original, 0)?;
             return declares(target, &original).then_some((target, original));
         }
         None
@@ -916,16 +1051,8 @@ impl WorkspaceIndex {
             let Some(binding) = import.names.iter().find(|binding| binding.local == name) else {
                 continue;
             };
-            let target = self
-                .modules
-                .get(&resolve_import_path(&module.path, &import.path)?)?;
-            let function = target
-                .program
-                .as_ref()?
-                .functions
-                .iter()
-                .find(|item| item.name == binding.original && item.exported)?;
-            return Some((target, function));
+            let (target, name) = self.offered(module, &import.path, &binding.original, 0)?;
+            return Some((target, function_in(target, &name)?));
         }
         None
     }
@@ -1491,6 +1618,13 @@ fn builtin_methods(ty: &Type) -> Vec<(String, String, CompletionItemKind)> {
         .collect()
 }
 
+fn exports(program: &Program, name: &str) -> bool {
+    program.functions.iter().any(|item| item.name == name && item.exported)
+        || program.structs.iter().any(|item| item.name == name && item.exported)
+        || program.enums.iter().any(|item| item.name == name && item.exported)
+        || program.constants.iter().any(|item| item.name == name && item.exported)
+}
+
 fn exported_items(program: &Program) -> Vec<(String, String, CompletionItemKind)> {
     let mut items = Vec::new();
     for function in program.functions.iter().filter(|item| item.exported) {
@@ -1526,6 +1660,95 @@ fn exported_items(program: &Program) -> Vec<(String, String, CompletionItemKind)
 
 pub fn constant_detail(constant: &syntax::Constant) -> String {
     format!("const {}: {}", constant.name, display_type(&constant.ty))
+}
+
+/// A name that a file uses but doesn't have, and how to import it.
+pub struct MissingImport {
+    pub module: String,
+    pub span: Span,
+    pub text: String,
+}
+
+impl WorkspaceIndex {
+    /// The ways to import `name` into the file at `path`: from the standard library, from a
+    /// dependency, or from a file of the same package.
+    pub fn missing_imports(&self, path: &Path, name: &str) -> Vec<MissingImport> {
+        let path = canonical_or_original(path);
+        let Some(from) = self.modules.get(&path) else {
+            return Vec::new();
+        };
+        let mut modules: Vec<String> = Vec::new();
+        let dependencies = super::project::dependencies_of(&path);
+        for module in self.modules.values().filter(|module| module.path != path) {
+            for import in import_paths(&path, &module.path, &dependencies) {
+                let same = resolve_import_path(&path, &import).as_ref() == Some(&module.path);
+                if same && self.offered(from, &import, name, 0).is_some() {
+                    modules.push(import);
+                }
+            }
+        }
+        modules.sort_by_key(|module| (module.len(), module.clone()));
+        for (standard, _) in super::project::STANDARD_MODULES {
+            let module = format!("std::{standard}");
+            if standard_items(&module).iter().any(|(item, _, _)| item == name) {
+                modules.push(module);
+            }
+        }
+        modules.into_iter().map(|module| import_edit(from, module, name)).collect()
+    }
+}
+
+/// How the file at `from` can write the path of the module at `to`.
+fn import_paths(from: &Path, to: &Path, dependencies: &HashMap<String, PathBuf>) -> Vec<String> {
+    let written = |path: &Path| {
+        let parts: Option<Vec<&str>> = path.iter().map(|part| part.to_str()).collect();
+        parts.map(|parts| parts.join("/"))
+    };
+    let target = to.with_extension("");
+    let mut paths = Vec::new();
+    for (name, package) in dependencies {
+        let Ok(rest) = target.strip_prefix(canonical_or_original(package).join("src")) else {
+            continue;
+        };
+        if rest == Path::new("lib") {
+            paths.push(name.clone());
+        } else {
+            paths.extend(written(rest).map(|rest| format!("{name}/{rest}")));
+        }
+    }
+    let directory = from.parent().unwrap_or(Path::new("."));
+    paths.extend(target.strip_prefix(directory).ok().and_then(written));
+    paths
+}
+
+fn import_edit(from: &IndexedModule, module: String, name: &str) -> MissingImport {
+    let tokens = &from.analysis.tokens;
+    let quoted = format!("\"{module}\"");
+    // `grab { a } from "module"`, which only needs one more name.
+    let known = tokens.windows(3).position(|next| {
+        next[0].text == "}" && next[1].text == "from" && next[2].text == quoted
+    });
+    if let Some(brace) = known {
+        let at = tokens[brace - 1].span.end;
+        let comma = if tokens[brace - 1].text == "," { "" } else { "," };
+        return MissingImport {
+            module,
+            span: Span::new(at, at),
+            text: format!("{comma} {name}"),
+        };
+    }
+    let line = format!("grab {{ {name} }} from {quoted};");
+    let last = tokens.iter().rposition(|token| token.text == "grab");
+    let end = last.and_then(|last| tokens[last..].iter().find(|token| token.text == ";"));
+    let (at, text) = match end {
+        Some(end) => (end.span.end, format!("\n{line}")),
+        None => (tokens.first().map_or(0, |first| first.span.start), format!("{line}\n\n")),
+    };
+    MissingImport {
+        module,
+        span: Span::new(at, at),
+        text,
+    }
 }
 
 /// What a standard module exports, read from its own source.
@@ -1743,6 +1966,17 @@ fn infer_variable_type(
     }
     let equals = after.iter().position(|token| token.text == "=")?;
     let next = after.get(equals + 1)?;
+    // `let name = value.first(...).second(...);`
+    let first = index + equals + 2;
+    let end = (first..tokens.len()).find(|at| tokens[*at].text == ";");
+    if let (Some(workspace), Some(last)) = (workspace, end.map(|end| end - 1))
+        && tokens[last].text == ")"
+        && chain_start(tokens, last) == Some(first)
+        && let Some(ty) = infer_receiver_type(workspace, module, last, next.span.start, 0)
+        && !matches!(ty, Type::Generic(_))
+    {
+        return Some(ty);
+    }
     infer_expression_type(module, next, function, workspace)
 }
 
@@ -1774,16 +2008,67 @@ fn infer_receiver_type(
     if depth > 24 {
         return None;
     }
-    let token = module.analysis.tokens.get(index)?;
-    if index >= 2 && module.analysis.tokens[index - 1].text == "." {
+    let tokens = &module.analysis.tokens;
+    let token = tokens.get(index)?;
+    if token.text == ")" {
+        // The result of a call: `name(...)`, `value.name(...)` or `module.name(...)`.
+        let callee = opening_parenthesis(tokens, index)?.checked_sub(1)?;
+        let name = &tokens[callee].text;
+        if callee < 2 || tokens[callee - 1].text != "." {
+            let (owner, function) = workspace.function_named(module, name)?;
+            if !function.type_params.is_empty() {
+                return None;
+            }
+            return Some(workspace.seen_from(module, owner, &function.result));
+        }
+        let namespace = &tokens[callee - 2].text;
+        if let Some(import) =
+            module.imports.iter().find(|import| import.namespace.as_ref() == Some(namespace))
+        {
+            let (owner, name) = workspace.offered(module, &import.path, name, 0)?;
+            return Some(workspace.seen_from(module, owner, &function_in(owner, &name)?.result));
+        }
+        let receiver = infer_receiver_type(workspace, module, callee - 2, offset, depth + 1)?;
+        let (owner, function) = workspace.method(module, &receiver, name)?;
+        return Some(workspace.seen_from(module, owner, &function.result));
+    }
+    if index >= 2 && tokens[index - 1].text == "." {
         let base_type = infer_receiver_type(workspace, module, index - 2, offset, depth + 1)?;
         let Type::Named(type_name) = base_type else {
             return None;
         };
-        let (owner, actual_type) = workspace.resolve_type_module(module, &type_name)?;
-        return field_type(owner, &actual_type, &token.text);
+        let (owner, actual_type) = workspace.declared_type(module, &type_name)?;
+        let ty = field_type(owner, &actual_type, &token.text)?;
+        return Some(workspace.seen_from(module, owner, &ty));
     }
     infer_variable_type(module, &token.text, offset, Some(workspace))
+}
+
+/// Where a value such as `router().routes.first(1)` starts, given its last token.
+fn chain_start(tokens: &[NameToken], last: usize) -> Option<usize> {
+    let mut at = last;
+    loop {
+        if tokens[at].text == ")" {
+            at = opening_parenthesis(tokens, at)?.checked_sub(1)?;
+        }
+        if at < 2 || tokens[at - 1].text != "." {
+            return Some(at);
+        }
+        at -= 2;
+    }
+}
+
+/// The `(` that the `)` at `close` belongs to.
+fn opening_parenthesis(tokens: &[NameToken], close: usize) -> Option<usize> {
+    let mut depth = 0;
+    (0..=close).rev().find(|index| {
+        match tokens[*index].text.as_str() {
+            ")" => depth += 1,
+            "(" => depth -= 1,
+            _ => {}
+        }
+        depth == 0
+    })
 }
 
 fn field_type(module: &IndexedModule, type_name: &str, field_name: &str) -> Option<Type> {
@@ -1965,7 +2250,7 @@ fn infer_expression_type(
                 return None;
             };
             let workspace = workspace?;
-            let (owner, actual_type) = workspace.resolve_type_module(module, &type_name)?;
+            let (owner, actual_type) = workspace.declared_type(module, &type_name)?;
             ty = field_type(owner, &actual_type, &name.text)?;
             member += 2;
         }
@@ -3430,5 +3715,81 @@ mod tests {
         let completion_offset = source.find("user.address.").unwrap() + "user.address.".len();
         let city_items = index.completion_symbols(&path, Some("address"), completion_offset);
         assert!(city_items.iter().any(|(name, _, _)| name == "city"));
+    }
+
+    /// A package `web` that offers what its files declare through `lib.xen`, and a program.
+    fn web_program(main: &str) -> (tempfile::TempDir, PathBuf, WorkspaceIndex) {
+        let root = tempfile::tempdir().unwrap();
+        let write = |path: &str, text: &str| {
+            let path = root.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write("web/xenith.toml", "[package]\nname = \"web\"\n");
+        write("web/src/lib.xen", "grab { Request, query } from \"request\";\ngrab { Router, router, add } from \"router\";\n");
+        write("web/src/request.xen", "export struct Request {\n    path: string\n}\nexport function query(request: Request, name: string) -> string { return name; }\nfunction secret(request: Request) -> i32 { return 1; }\n");
+        write("web/src/router.xen", "grab { Request } from \"request\";\nexport struct Router {\n    last: Request\n}\nexport function router() -> Router { return Router { last: Request { path: \"\" } }; }\nexport function add(router: Router, path: string) -> Router { return router; }\n");
+        write("app/xenith.toml", "[package]\nname = \"app\"\n[dependencies]\nweb = { path = \"../web\" }\n");
+        write("app/src/rows.xen", "export struct Rows {\n    size: i32\n}\nexport function query(rows: Rows, name: string) -> i32 { return 1; }\n");
+        write("app/src/main.xen", main);
+        let path = root.path().join("app/src/main.xen");
+        let index = WorkspaceIndex::from_roots(&[root.path().join("app")], &HashMap::new());
+        (root, path, index)
+    }
+
+    #[test]
+    fn methods_are_found_by_the_type_before_the_dot() {
+        let main = "grab { router, Request } from \"web\";\ngrab { Rows } from \"rows\";\nfunction run(request: Request, rows: Rows) -> null {\n    let app = router().add(\"/\");\n    request.query(\"a\");\n    rows.query(\"b\");\n    app.add(\"/b\").last.query(\"c\");\n    echo(app.last.path);\n    return null;\n}\n";
+        let (_root, path, index) = web_program(main);
+        let module_of = |text: &str| {
+            let offset = main.find(text).unwrap() + text.rfind('.').unwrap() + 1;
+            let id = index.symbol_at(&path, offset)?;
+            let (module, symbol) = index.definition(&id)?;
+            assert_eq!(symbol.kind, SymbolKind::FUNCTION);
+            Some(module.path.file_stem()?.to_str()?.to_owned())
+        };
+        assert_eq!(module_of("request.query").as_deref(), Some("request"));
+        assert_eq!(module_of("rows.query").as_deref(), Some("rows"));
+        assert_eq!(module_of("router().add").as_deref(), Some("router"));
+        assert_eq!(module_of("last.query").as_deref(), Some("request"));
+
+        let names = |receiver: &str, before: &str| -> Vec<String> {
+            let offset = main.find(before).unwrap() + before.len();
+            let items = index.completion_symbols(&path, Some(receiver), offset);
+            items.into_iter().map(|(name, _, _)| name).collect()
+        };
+        assert_eq!(names("request", "request."), ["path", "query", "run"]);
+        assert_eq!(names("app", "echo(app."), ["last", "add"]);
+    }
+
+    #[test]
+    fn a_name_that_is_not_imported_can_be() {
+        let main = "# A program.\ngrab { Request } from \"web\";\n\nfunction main() -> i32 { return 0; }\n";
+        let (_root, path, index) = web_program(main);
+        let fixed = |name: &str| -> Vec<String> {
+            index
+                .missing_imports(&path, name)
+                .into_iter()
+                .map(|import| {
+                    let mut text = main.to_owned();
+                    text.insert_str(import.span.start, &import.text);
+                    text.lines().skip(1).take_while(|line| !line.is_empty()).collect::<Vec<_>>().join("|")
+                })
+                .collect()
+        };
+        assert_eq!(
+            fixed("router"),
+            [
+                "grab { Request, router } from \"web\";",
+                "grab { Request } from \"web\";|grab { router } from \"web/router\";",
+            ]
+        );
+        assert_eq!(
+            fixed("Rows"),
+            ["grab { Request } from \"web\";|grab { Rows } from \"rows\";"]
+        );
+        assert_eq!(fixed("split").len(), 1);
+        assert!(fixed("split")[0].ends_with("grab { split } from \"std::text\";"));
+        assert!(fixed("secret").is_empty());
     }
 }
