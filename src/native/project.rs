@@ -314,6 +314,7 @@ fn load_module(
                         .map(|item| item.name.clone()),
                 )
                 .collect();
+            let exported_values = exported_constants.union(&exported_functions).cloned().collect();
             for function in dependency.functions.iter().filter(|item| item.exported) {
                 let mut function = namespace_function(
                     function.clone(),
@@ -321,7 +322,7 @@ fn load_module(
                     &exported_functions,
                     &exported_types,
                 );
-                rename_constants(&mut function, namespace, &exported_constants);
+                rename_values(&mut function, namespace, &exported_values);
                 functions.push(function);
             }
             for structure in dependency.structs.iter().filter(|item| item.exported) {
@@ -867,12 +868,13 @@ fn namespace_expr(
     }
 }
 
-/// Rename uses of `constants` in a function to `namespace__NAME`, except
-/// where a parameter or local of the same name hides the constant.
-fn rename_constants(function: &mut Function, namespace: &str, constants: &HashSet<String>) {
+/// Rename uses of `values`, constants and functions that aren't called there, in a
+/// function to `namespace__NAME`, except where a parameter or local of the same name
+/// hides them.
+fn rename_values(function: &mut Function, namespace: &str, values: &HashSet<String>) {
     let mut locals: HashSet<String> = function.params.iter().map(|param| param.name.clone()).collect();
     bound_names(&mut function.body, &mut locals);
-    let visible: HashSet<&String> = constants.iter().filter(|name| !locals.contains(*name)).collect();
+    let visible: HashSet<&String> = values.iter().filter(|name| !locals.contains(*name)).collect();
     if visible.is_empty() {
         return;
     }
@@ -968,6 +970,7 @@ fn keep_private_declarations(program: &mut Program, path: &Path) {
     if values.is_empty() && types.is_empty() && private_constants.is_empty() {
         return;
     }
+    let private_values = private_constants.union(&values).cloned().collect();
     for function in &mut program.functions {
         if !function.exported {
             function.name = qualified_name(&namespace, &function.name);
@@ -978,7 +981,7 @@ fn keep_private_declarations(program: &mut Program, path: &Path) {
         }
         namespace_type(&mut function.result, &namespace, &types);
         namespace_statements(&mut function.body, &namespace, &values, &types);
-        rename_constants(function, &namespace, &private_constants);
+        rename_values(function, &namespace, &private_values);
     }
     for structure in &mut program.structs {
         if !structure.exported {

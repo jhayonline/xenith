@@ -342,3 +342,56 @@ function main() -> i32 {
     let output = build_and_run(&config, "config");
     assert_eq!(String::from_utf8_lossy(&output.stdout), "6 2\n");
 }
+
+#[test]
+fn a_module_can_pass_its_functions_as_values() {
+    let directory = tempfile::tempdir().unwrap();
+    let module = r#"
+const LIMIT: i32 = 5;
+
+function index(n: i32) -> i32 { return n + LIMIT; }
+export function shown(n: i32) -> i32 { return n * 2; }
+
+export function apply(work: fn(i32) -> i32, n: i32) -> i32 { return work(n); }
+
+export function routes() -> list<fn(i32) -> i32> {
+    let first = index;
+    return [first, index, shown];
+}
+
+export function total() -> i32 {
+    return apply(index, 1) + apply(shown, 1);
+}
+
+export function hidden(index: i32) -> i32 { return index; }
+"#;
+    let project = package(
+        &directory.path().join("values"),
+        "values",
+        &[],
+        &[
+            (
+                "main.xen",
+                r#"
+grab { routes, total, hidden } from "module";
+grab * as other from "module";
+
+function index(n: i32) -> i32 { return n - 100; }
+
+function main() -> i32 {
+    for (work in routes()) echo("{work(10)}");
+    echo("{total()} {hidden(3)} {index(0)}");
+    echo("{other.total()}");
+    return 0;
+}
+"#,
+            ),
+            ("module.xen", module),
+        ],
+    );
+    let output = build_and_run(&project, "values");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "15\n15\n20\n8 3 -100\n8\n"
+    );
+}
