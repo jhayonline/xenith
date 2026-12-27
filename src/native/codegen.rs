@@ -929,6 +929,7 @@ fn emit(
                 }
                 Stmt::Panic { value, span } => {
                     emit_panic(&mut b, value, &vals, ids, m, l, *span);
+                    break;
                 }
                 Stmt::TryCatch {
                     body,
@@ -2164,6 +2165,7 @@ fn assigned_names_in_scope(
     names
 }
 
+/// Raises an error and leaves, so nothing can be lowered after it in the same block.
 fn emit_panic(
     b: &mut FunctionBuilder,
     value: &Expr,
@@ -2194,6 +2196,8 @@ fn emit_panic(
         &[message[0], message[1], code[0], code[1], name[0], name[1]],
     );
     release_operands(b, operands, m, layouts);
+    emit_error_exit(b, values, None, m, layouts);
+    UNCHECKED_RAISES.with(|raises| raises.set(0));
 }
 
 /// Where control goes when a statement inside a `try` body leaves an error
@@ -2687,6 +2691,7 @@ fn lower_branch(
             }
             Stmt::Panic { value, span } => {
                 emit_panic(b, value, values, ids, m, layouts, *span);
+                return LowerFlow::Returns;
             }
             Stmt::TryCatch {
                 body,

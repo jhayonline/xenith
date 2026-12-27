@@ -2874,6 +2874,7 @@ fn check_body(
                 }
             }
             Stmt::Panic { value, .. } => {
+                returned = true;
                 if expr(value, &names, signatures, layouts, errors) != Some(Type::String) {
                     errors.push(Diagnostic {
                         message: "panic expects one string message".into(),
@@ -2886,7 +2887,7 @@ fn check_body(
                 binding,
                 catch_body,
             } => {
-                let _ = check_block(body, &names, function, signatures, layouts, errors, 0);
+                let body_flow = check_block(body, &names, function, signatures, layouts, errors, 0);
                 let mut catch_names = names.clone();
                 catch_names.insert(binding.clone(), (Type::Named("Error".into()), false));
                 let catch_flow = check_block(
@@ -2898,7 +2899,7 @@ fn check_body(
                     errors,
                     0,
                 );
-                returned |= catch_flow.returns;
+                returned |= body_flow.returns && catch_flow.returns;
             }
             Stmt::Expr(value) => {
                 let _ = expr(value, &names, signatures, layouts, errors);
@@ -3170,6 +3171,8 @@ fn check_block(
                 }
             }
             Stmt::Panic { value, .. } => {
+                // What follows is never reached, but still checked.
+                flow.returns = true;
                 if expr(value, &names, signatures, layouts, errors) != Some(Type::String) {
                     errors.push(Diagnostic {
                         message: "panic expects one string message".into(),
@@ -3182,7 +3185,7 @@ fn check_block(
                 binding,
                 catch_body,
             } => {
-                let _ = check_block(
+                let body_flow = check_block(
                     body, &names, function, signatures, layouts, errors, loop_depth,
                 );
                 let mut catch_names = names.clone();
@@ -3196,9 +3199,8 @@ fn check_block(
                     errors,
                     loop_depth,
                 );
-                if catch_flow.returns {
-                    flow.returns = true;
-                }
+                flow.returns |= body_flow.returns && catch_flow.returns;
+                flow.breaks_loop |= body_flow.breaks_loop || catch_flow.breaks_loop;
             }
             Stmt::Expr(value) => {
                 let _ = expr(value, &names, signatures, layouts, errors);
@@ -3220,7 +3222,7 @@ fn check_block(
                 let else_flow = check_block(
                     else_body, &names, function, signatures, layouts, errors, loop_depth,
                 );
-                flow.returns = then_flow.returns && else_flow.returns;
+                flow.returns |= then_flow.returns && else_flow.returns;
                 flow.breaks_loop |= then_flow.breaks_loop || else_flow.breaks_loop;
                 flow.can_fall_through = then_flow.can_fall_through || else_flow.can_fall_through;
             }
@@ -3240,7 +3242,7 @@ fn check_block(
                     errors,
                     loop_depth + 1,
                 );
-                flow.returns = matches!(unlocated(condition), Expr::Bool(true))
+                flow.returns |= matches!(unlocated(condition), Expr::Bool(true))
                     && body_flow.returns
                     && !body_flow.breaks_loop;
                 flow.can_fall_through =

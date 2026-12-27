@@ -1243,3 +1243,87 @@ fn a_catch_can_read_the_error_message() {
         "disk is full\nsecond failure\n"
     );
 }
+
+fn output_of(source: &str) -> std::process::Output {
+    let program = parse(Path::new("main.xen"), source).unwrap();
+    let typed = check(&program).unwrap_or_else(|errors| panic!("{errors:?}"));
+    let directory = tempfile::tempdir().unwrap();
+    let object = directory.path().join("main.o");
+    let executable = directory.path().join("main");
+    emit_object(&typed, &object).unwrap();
+    link_host(&object, &executable).unwrap();
+    Command::new(executable).output().unwrap()
+}
+
+#[test]
+fn a_panic_ends_a_function_as_a_return_does() {
+    let output = output_of(
+        r#"function stop_here(problem: string) -> string {
+    panic("bad: " + problem);
+}
+function sign(n: i32) -> string {
+    let text = "n{n}";
+    if (n > 0) return text + "+";
+    if (n < 0) {
+        return text + "-";
+    } else {
+        panic("zero " + text);
+    }
+}
+function attempt(n: i32) -> string {
+    try {
+        return sign(n);
+    } catch (error) {
+        panic("again: " + error.message);
+    }
+}
+function forever(limit: i32) -> i32 {
+    let mut i = 0;
+    while (true) {
+        i += 1;
+        if (i == limit) panic("limit {i}");
+    }
+    return i;
+}
+function first(items: list<i32>) -> i32 {
+    for (item in items) {
+        let shown = "item {item}";
+        if (item > 1) panic(shown);
+    }
+    return 0;
+}
+function text_of() -> string { return "one"; }
+function main() -> i32 {
+    let work = fn(n: i32) -> i32 { panic("closure {n}"); };
+    echo(attempt(1));
+    try { echo(attempt(0)); } catch (error) { echo("{error.message} {error.code}"); }
+    try { echo(stop_here("x")); } catch (error) { echo(error.message); }
+    try { echo("{forever(3)}"); } catch (error) { echo(error.message); }
+    try { echo("{first([1, 2, 3])}"); } catch (error) { echo(error.message); }
+    try { echo("{work(4)}"); } catch (error) { echo(error.message); }
+    panic("last {text_of()}");
+}
+"#,
+    );
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "n1+\nagain: zero n0 XEN300\nbad: x\nlimit 3\nitem 2\nclosure 4\n"
+    );
+    assert!(String::from_utf8_lossy(&output.stderr).contains("last one"));
+}
+
+/// The compiler used to accept these and then crash.
+#[test]
+fn a_try_returns_only_if_both_of_its_blocks_do() {
+    let refused = |body: &str| {
+        let source = format!("fn f(n: i32) -> i32 {{ {body} }} fn main() -> i32 {{ return f(1); }}");
+        let errors = check(&parse(Path::new("main.xen"), &source).unwrap()).err().unwrap_or_default();
+        errors.iter().any(|error| error.message == "f must return")
+    };
+    assert!(refused(r#"try { echo("in"); } catch (error) { return 1; }"#));
+    assert!(refused(r#"try { return 1; } catch (error) { echo("out"); }"#));
+    assert!(refused(r#"if (n > 0) { try { echo("in"); } catch (error) { return 1; } } else { return 2; }"#));
+    assert!(refused(r#"if (n > 0) panic("a");"#));
+    assert!(!refused("try { return 1; } catch (error) { return 2; }"));
+}
