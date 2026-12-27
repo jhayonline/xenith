@@ -1,94 +1,98 @@
-grab { args } from "std::env";
-grab { bind, accept, read, write, close, poller, watch, ready } from "std::net";
+grab { args, exit } from "std::env";
+grab { bind, accept, read, write, close } from "std::net";
+grab { spawn } from "std::task";
+grab { from_bytes, starts_with } from "std::text";
+grab { server, secure } from "std::tls";
 
-# A hello world HTTP server. It keeps every connection open for as many requests as the
-# client sends on it, and waits on all of them at once with a poller.
+# A hello world HTTP server. Each connection has a task of its own, which answers as many
+# requests as the client sends on it. A task that waits for its client lets the others run.
 
-# Whether `data` has `part` at `start`.
-function has_at(data: bytes, part: bytes, start: i32) -> bool {
-    for (i in range(0, len(part))) if (data[start + i] != part[i]) return false;
+# A whole response with `body`.
+function response(status: string, body: string, keep: bool) -> bytes {
+    let connection = keep ? "keep-alive" : "close";
+    let head = "HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {len(bytes(body))}";
 
-    return true;
-}
-
-# Whether `data` has `part` anywhere in it.
-function contains(data: bytes, part: bytes) -> bool {
-    let last = len(data) - len(part);
-
-    for (start in range(0, last + 1)) if (has_at(data, part, start)) return true;
-
-    return false;
-}
-
-struct Replies {
-    hello: bytes,
-    hello_last: bytes,
-    missing: bytes,
-    missing_last: bytes
+    return bytes(head + "\r\nConnection: {connection}\r\n\r\n" + body);
 }
 
 # Answers one request, and says whether the connection stays open for another.
-function answer(connection: i64, request: bytes, replies: Replies) -> bool {
-    let found = len(request) >= 6 && has_at(request, bytes("GET / "), 0);
-
+function answer(connection: i64, request: string) -> bool {
     # HTTP/1.1 keeps a connection unless it is told not to, and HTTP/1.0 only when asked.
-    let modern = contains(request, bytes("HTTP/1.1"));
-    let keep = modern ? !contains(request, bytes("Connection: close")) : contains(request, bytes("Keep-Alive"));
+    let modern = contains(request, "HTTP/1.1");
+    let keep = modern ? !contains(request, "Connection: close") : contains(request, "Keep-Alive");
 
-    if (keep) {
-        write(connection, found ? replies.hello : replies.missing);
+    if (starts_with(request, "GET / ")) {
+        write(connection, response("200 OK", "Hello, World!", keep));
     } else {
-        write(connection, found ? replies.hello_last : replies.missing_last);
+        write(connection, response("404 Not Found", "Not Found", keep));
     }
 
     return keep;
 }
 
-# Reads a request and answers it, and says whether the connection stays open.
-function answered(connection: i64, replies: Replies) -> bool {
+# Answers the requests of one client until it is done.
+function serve(connection: i64) -> null {
     try {
-        let request = read(connection, 4096i64);
+        while (true) {
+            let request = match from_bytes(read(connection, 4096i64)) {
+                Pass(text) => text
+                Fail(error) => ""
+            };
 
-        # A read of nothing is the client closing its end.
-        if (len(request) > 0) return answer(connection, request, replies);
+            # A read of nothing is the client closing its end.
+            if (len(request) == 0) stop;
+            if (!answer(connection, request)) stop;
+        }
     } catch (error) {
         echo("dropped a connection: {error.message}");
     }
 
-    return false;
+    close(connection);
 }
 
-function serve(listener: i64, replies: Replies) -> null {
-    let waiter = poller();
-
-    watch(waiter, listener);
-
-    while (true) {
-        for (socket in ready(waiter, 256i64, -1i64)) {
-            if (socket == listener) {
-                watch(waiter, accept(listener));
-            } else if (!answered(socket, replies)) {
-                close(socket);
-            }
-        }
+# The same over TLS.
+function serve_securely(context: i64, connection: i64) -> null {
+    match secure(context, connection) {
+        Pass(done) => serve(connection)
+        Fail(error) => close(connection)
     }
+}
+
+# Says why there is no TLS, and ends the program.
+function without_tls(reason: string) -> i64 {
+    echo("{reason}");
+    exit(1);
+
+    return 0i64;
+}
+
+# What each connection needs to use TLS, or 0 to go without.
+function tls_from(arguments: list<string>) -> i64 {
+    if (len(arguments) < 4) return 0i64;
+
+    return match server(arguments[2], arguments[3]) {
+        Pass(context) => context
+        Fail(error) => without_tls(error.message)
+    };
 }
 
 function main() -> i32 {
     let arguments = args();
     let address = len(arguments) > 1 ? arguments[1] : "127.0.0.1:8080";
-
-    # `bytes` takes only a literal, so each whole response is written out.
-    let replies = Replies {
-        hello: bytes("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 13\r\nConnection: keep-alive\r\n\r\nHello, World!"),
-        hello_last: bytes("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 13\r\nConnection: close\r\n\r\nHello, World!"),
-        missing: bytes("HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 9\r\nConnection: keep-alive\r\n\r\nNot Found"),
-        missing_last: bytes("HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found")
-    };
-
+    let context = tls_from(arguments);
     let listener = bind(address, 1024i64);
 
-    echo("listening on http://{address}");
-    serve(listener, replies);
+    echo("listening on {address}");
+
+    while (true) {
+        let connection = accept(listener);
+
+        if (context == 0i64) {
+            spawn(fn() -> null => serve(connection));
+        } else {
+            spawn(fn() -> null => serve_securely(context, connection));
+        }
+    }
+
     return 0;
 }
