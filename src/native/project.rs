@@ -1028,6 +1028,7 @@ pub(super) const STANDARD_MODULES: &[(&str, &str)] = &[
     ("outcome", "results that can be a failure"),
     ("process", "subprocess execution"),
     ("random", "random numbers and bytes"),
+    ("task", "running several things at a time"),
     ("text", "splitting, searching and changing text"),
     ("time", "clocks and sleeping"),
 ];
@@ -1235,6 +1236,14 @@ fn standard_native_source(name: &str) -> Option<&'static str> {
              export function slice(data: bytes, start: i32, end: i32) -> bytes { return host_bytes_slice(data, start, end); }\n\
              export function index_of(data: bytes, part: bytes) -> Option<i32> { let index = host_bytes_index_of(data, part, 0); if (index < 0) return None; return Some(index); }\n\
              export function index_of_from(data: bytes, part: bytes, start: i32) -> Option<i32> { let index = host_bytes_index_of(data, part, start); if (index < 0) return None; return Some(index); }",
+        ),
+        "task" => Some(
+            "export function spawn(work: fn() -> null) -> i64 { return host_task_spawn(work); }\n\
+             export function wait(task: i64) -> null { return host_task_wait(task); }\n\
+             export function wait_all() -> null { return host_task_wait_all(); }\n\
+             export function pause() -> null { return host_task_pause(); }\n\
+             export function workers(count: i32) -> i32 { return host_task_workers(count); }\n\
+             export function processors() -> i32 { return host_task_processors(); }",
         ),
         "net" => Some(
             "export function bind(address: string, backlog: i64) -> i64 { return tcp_bind(address, backlog); }\n\

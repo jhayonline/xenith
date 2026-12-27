@@ -9,7 +9,8 @@ use std::{
 
 /// The native runtime is deliberately C ABI only: generated objects can link
 /// with a normal host C compiler without a separate runtime installation.
-const SOURCE: &str = r#"#include <stdio.h>
+const SOURCE: &str = concat!(
+    r#"#include <stdio.h>
 #include <sqlite3.h>
 #pragma weak sqlite3_open
 #pragma weak sqlite3_close
@@ -33,6 +34,10 @@ const SOURCE: &str = r#"#include <stdio.h>
 #pragma weak sqlite3_column_type
 #pragma weak sqlite3_finalize
 #pragma weak sqlite3_reset
+#pragma weak sqlite3_open_v2
+#pragma weak sqlite3_busy_timeout
+#pragma weak sqlite3_stmt_busy
+#pragma weak sqlite3_db_handle
 #include <sys/stat.h>
 #if defined(__APPLE__)
 #include <crt_externs.h>
@@ -43,13 +48,29 @@ const SOURCE: &str = r#"#include <stdio.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <pthread.h>
+#include <sys/mman.h>
+#include <sys/select.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <arpa/inet.h>
 #include <netdb.h>
 #include <poll.h>
 #include <spawn.h>
 #include <sys/wait.h>
+#include <signal.h>
 #include <errno.h>
+#if defined(__linux__)
+#include <sys/epoll.h>
+#else
+#include <sys/event.h>
+#endif
+#if defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define XENITH_ASAN 1
+#include <sanitizer/common_interface_defs.h>
+#include <sanitizer/asan_interface.h>
+#endif
+#endif
 #include <stdint.h>
 #include <time.h>
 #include <math.h>
@@ -221,10 +242,16 @@ void xenith_format_f64(double value, unsigned char *buffer, int64_t *out_len) { 
 int32_t xenith_i32_checked(int64_t value) { if (value < INT32_MIN || value > INT32_MAX) { const unsigned char message[] = "integer overflow"; const unsigned char code[] = "XEN017"; const unsigned char name[] = "Integer Overflow"; xenith_error_raise(message, sizeof(message) - 1, code, sizeof(code) - 1, name, sizeof(name) - 1); return 0; } return (int32_t)value; }
 void xenith_raise_overflow(void) { xenith_raise("integer overflow", "XEN017", "Integer Overflow"); }
 void xenith_raise_division_by_zero(void) { xenith_raise("cannot divide by zero", "XEN003", "Division by Zero"); }
+// Waiting, in tasks.c. While there are other tasks, they run in the meantime.
+typedef struct XenithTask XenithTask;
+static int64_t xenith_task_count;
+static int xenith_wait_socket(int fd, int writes, int64_t milliseconds);
+static void xenith_sleep(int64_t milliseconds);
+static void xenith_blocking(void (*run)(void *), void *argument);
 int64_t xenith_time_unix_seconds(void) { time_t value = time(NULL); if (value == (time_t)-1) { xenith_raise("unable to read system clock", "XEN300", "Time Error"); return 0; } return (int64_t)value; }
 int64_t xenith_time_unix_millis(void) { struct timespec value; if (clock_gettime(CLOCK_REALTIME, &value) != 0) { xenith_raise("unable to read system clock", "XEN300", "Time Error"); return 0; } return (int64_t)value.tv_sec * 1000 + value.tv_nsec / 1000000; }
 int64_t xenith_time_monotonic_millis(void) { struct timespec value; if (clock_gettime(CLOCK_MONOTONIC, &value) != 0) { xenith_raise("unable to read monotonic clock", "XEN300", "Time Error"); return 0; } return (int64_t)value.tv_sec * 1000 + value.tv_nsec / 1000000; }
-void xenith_time_sleep_millis(int64_t milliseconds) { if (milliseconds < 0) { xenith_raise("sleep duration cannot be negative", "XEN300", "Time Error"); return; } struct timespec requested = { milliseconds / 1000, (milliseconds % 1000) * 1000000 }; while (nanosleep(&requested, &requested) != 0) { if (errno != EINTR) { xenith_raise("unable to sleep", "XEN300", "Time Error"); return; } } }
+void xenith_time_sleep_millis(int64_t milliseconds) { if (milliseconds < 0) { xenith_raise("sleep duration cannot be negative", "XEN300", "Time Error"); return; } if (xenith_task_count) { xenith_sleep(milliseconds); return; } struct timespec requested = { milliseconds / 1000, (milliseconds % 1000) * 1000000 }; while (nanosleep(&requested, &requested) != 0) { if (errno != EINTR) { xenith_raise("unable to sleep", "XEN300", "Time Error"); return; } } }
 static int xenith_random_fill(unsigned char *buffer, size_t length) { int fd = open("/dev/urandom", O_RDONLY); if (fd < 0) return 0; size_t offset = 0; while (offset < length) { ssize_t count = read(fd, buffer + offset, length - offset); if (count < 0 && errno == EINTR) continue; if (count <= 0) { close(fd); return 0; } offset += (size_t)count; } close(fd); return 1; }
 void *xenith_list_new(int64_t, int64_t);
 void *xenith_bytes_new(const unsigned char *, int64_t);
@@ -506,13 +533,17 @@ static int xenith_capture_append(XenithCapture *capture, const unsigned char *da
     *capture->length += (int64_t)length;
     return 1;
 }
+typedef struct { struct pollfd *descriptors; int result; } XenithPoll;
+static void xenith_do_poll(void *raw) { XenithPoll *work = raw; do { work->result = poll(work->descriptors, 2, -1); } while (work->result < 0 && errno == EINTR); }
+typedef struct { pid_t child, result; int status; } XenithChild;
+static void xenith_do_wait(void *raw) { XenithChild *work = raw; do { work->result = waitpid(work->child, &work->status, 0); } while (work->result < 0 && errno == EINTR); }
 static int xenith_process_capture(int out_fd, int err_fd, unsigned char **out, int64_t *out_len, unsigned char **err, int64_t *err_len) {
     XenithCapture captures[2] = {{out_fd,out,out_len,0,0},{err_fd,err,err_len,0,0}};
     unsigned char buffer[8192]; int active = 2;
     while (active) {
         struct pollfd descriptors[2];
         for (int i = 0; i < 2; i++) descriptors[i] = (struct pollfd){captures[i].fd, POLLIN | POLLHUP | POLLERR, 0};
-        int ready; do { ready = poll(descriptors, 2, -1); } while (ready < 0 && errno == EINTR);
+        XenithPoll work = {descriptors, 0}; xenith_blocking(xenith_do_poll, &work); int ready = work.result;
         if (ready < 0) { for (int i = 0; i < 2; i++) if (captures[i].fd >= 0) close(captures[i].fd); return 0; }
         for (int i = 0; i < 2; i++) {
             if (captures[i].fd < 0 || !descriptors[i].revents) continue;
@@ -554,7 +585,7 @@ void xenith_process_run(const unsigned char *program, int64_t program_len, void 
     *out=NULL;*out_len=0;*err_out=NULL;*err_len=0;
     int captured=xenith_process_capture(stdout_pipe[0],stderr_pipe[0],out,out_len,err_out,err_len);
     if(!*out)*out=xenith_empty_text;if(!*err_out)*err_out=xenith_empty_text;
-    int wait_status=0;pid_t waited;do{waited=waitpid(child,&wait_status,0);}while(waited<0&&errno==EINTR);
+    XenithChild work={child,0,0};xenith_blocking(xenith_do_wait,&work);int wait_status=work.status;pid_t waited=work.result;
     if(waited<0){xenith_process_error(error,error_len,"unable to wait for subprocess");goto cleanup;}
     *status=WIFEXITED(wait_status)?WEXITSTATUS(wait_status):WIFSIGNALED(wait_status)?128+WTERMSIG(wait_status):-1;
     if(!captured)xenith_process_error(error,error_len,"subprocess output exceeded 64 MiB or could not be read");
@@ -582,6 +613,19 @@ int8_t xenith_config_get_bool(int64_t raw, const unsigned char *key, int64_t key
 void xenith_config_close(int64_t raw) { XenithConfig *config = (XenithConfig *)(intptr_t)raw; if (!config || config->closed) return; for (int64_t i = 0; i < config->length; i++) { free(config->entries[i].key); free(config->entries[i].value); } free(config->entries); config->entries = NULL; config->length = 0; config->closed = 1; }
 typedef struct XenithDbStore XenithDbStore;
 struct XenithDbStore { sqlite3 *database; char *table; };
+// The calls that can take long go through tasks.c.
+static int xenith_sqlite_step(sqlite3_stmt *);
+static int xenith_sqlite_exec(sqlite3 *, const char *, void *, void *, char **);
+static int xenith_sqlite_table(sqlite3 *, const char *, char ***, int *, int *, char **);
+static int xenith_sqlite_prepare(sqlite3 *, const char *, int, sqlite3_stmt **, const char **);
+static int xenith_sqlite_close(sqlite3 *);
+static int xenith_sqlite_open(const char *, sqlite3 **);
+#define sqlite3_step(...) xenith_sqlite_step(__VA_ARGS__)
+#define sqlite3_exec(...) xenith_sqlite_exec(__VA_ARGS__)
+#define sqlite3_get_table(...) xenith_sqlite_table(__VA_ARGS__)
+#define sqlite3_prepare_v2(...) xenith_sqlite_prepare(__VA_ARGS__)
+#define sqlite3_close(...) xenith_sqlite_close(__VA_ARGS__)
+#define sqlite3_open(...) xenith_sqlite_open(__VA_ARGS__)
 static void xenith_json_append(char **out, int64_t *length, int64_t *capacity, const char *text);
 static int xenith_db_identifier(const unsigned char *value, int64_t length) { if (length <= 0 || length > 128) return 0; for (int64_t i = 0; i < length; i++) if (!((value[i] >= 'a' && value[i] <= 'z') || (value[i] >= 'A' && value[i] <= 'Z') || (value[i] >= '0' && value[i] <= '9') || value[i] == '_')) return 0; return 1; }
 int64_t xenith_db_map_i64(void *raw, const unsigned char *key, int64_t key_len) { void *value = xenith_map_at(raw, key, key_len); if (xenith_error_pending()) return 0; int64_t value_len = 0; memcpy(&value_len, (unsigned char *)value + 8, 8); char buffer[64]; if (value_len <= 0 || value_len >= (int64_t)sizeof(buffer)) { xenith_raise("database value is not an integer", "XEN300", "Database Error"); return 0; } memcpy(buffer, *(unsigned char **)value, (size_t)value_len); buffer[value_len] = 0; char *end = NULL; long long result = strtoll(buffer, &end, 10); if (!end || *end) { xenith_raise("database value is not an integer", "XEN300", "Database Error"); return 0; } return (int64_t)result; }
@@ -655,14 +699,12 @@ void xenith_db_finalize(int64_t raw) { if(raw&&sqlite3_finalize&&sqlite3_finaliz
 #if defined(__aarch64__)
 typedef struct { unsigned char bytes[128]; } XenithIndirectResult;
 #endif
-static int xenith_tcp_parse_endpoint(const unsigned char *address, int64_t length, struct sockaddr_storage *out, socklen_t *out_len) { if (length <= 0 || length >= 256) return 0; char buffer[256]; memcpy(buffer, address, (size_t)length); buffer[length] = 0; char *host = buffer; char *service = NULL; if (buffer[0] == '[') { char *closing = strchr(buffer, ']'); if (!closing || closing[1] != ':') return 0; *closing = 0; host = buffer + 1; service = closing + 2; } else { service = strrchr(buffer, ':'); if (!service || service == buffer || !service[1]) return 0; *service++ = 0; } char *end = NULL; long port = strtol(service, &end, 10); if (!end || *end || port < 0 || port > 65535) return 0; struct addrinfo hints; memset(&hints, 0, sizeof(hints)); hints.ai_family = strchr(host, ':') ? AF_UNSPEC : AF_INET; hints.ai_socktype = SOCK_STREAM; struct addrinfo *result = NULL; if (getaddrinfo(host, service, &hints, &result) != 0 || !result || result->ai_addrlen > sizeof(*out)) { if (result) freeaddrinfo(result); return 0; } memset(out, 0, sizeof(*out)); memcpy(out, result->ai_addr, result->ai_addrlen); *out_len = result->ai_addrlen; freeaddrinfo(result); return 1; }
-int64_t xenith_tcp_bind(const unsigned char *address, int64_t length, int64_t backlog) { struct sockaddr_storage endpoint; socklen_t endpoint_len = 0; if (backlog <= 0 || backlog > 4096 || !xenith_tcp_parse_endpoint(address, length, &endpoint, &endpoint_len)) { xenith_raise("TCP address or backlog is invalid", "XEN300", "TCP Error"); return -1; } int fd = socket(endpoint.ss_family, SOCK_STREAM, 0); if (fd < 0) { xenith_raise("unable to create TCP listener", "XEN300", "TCP Error"); return -1; } int reuse = 1; setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse)); if (bind(fd, (struct sockaddr *)&endpoint, endpoint_len) < 0 || listen(fd, (int)backlog) < 0) { close(fd); xenith_raise("unable to bind TCP listener", "XEN300", "TCP Error"); return -1; } return (int64_t)fd; }
-int64_t xenith_tcp_accept(int64_t listener) { int fd = accept((int)listener, NULL, NULL); if (fd < 0) { xenith_raise("unable to accept TCP connection", "XEN300", "TCP Error"); return -1; } return (int64_t)fd; }
-void xenith_tcp_read(int64_t connection, int64_t maximum, void **out, unsigned char **error, int64_t *error_len) { *out = NULL; *error = xenith_empty_text; *error_len = 0; if (maximum <= 0 || maximum > 67108864) { xenith_fs_error("TCP read size must be between 1 and 67108864", error, error_len); return; } unsigned char *buffer = malloc((size_t)maximum); if (!buffer) { xenith_allocation_failure(); return; } ssize_t received = recv((int)connection, buffer, (size_t)maximum, 0); if (received < 0) { free(buffer); xenith_fs_error("unable to read TCP connection", error, error_len); return; } *out = xenith_bytes_new(buffer, (int64_t)received); free(buffer); }
-void xenith_tcp_write(int64_t connection, void *raw, unsigned char **error, int64_t *error_len) { *error = xenith_empty_text; *error_len = 0; XenithList *bytes = raw; if (connection < 0 || !bytes || bytes->length < 0) { xenith_fs_error("invalid TCP payload", error, error_len); return; } int64_t sent = 0; while (sent < bytes->length) { ssize_t count = send((int)connection, bytes->data + sent, (size_t)(bytes->length - sent), 0); if (count < 0 && errno == EINTR) continue; if (count <= 0) { xenith_fs_error("unable to write TCP connection", error, error_len); return; } sent += count; } }
-void xenith_tcp_close(int64_t connection) { if (connection >= 0) close((int)connection); }
-int64_t xenith_tcp_connect(const unsigned char *address, int64_t length) { struct sockaddr_storage endpoint; socklen_t endpoint_len = 0; if (!xenith_tcp_parse_endpoint(address, length, &endpoint, &endpoint_len)) { xenith_raise("TCP address must be a host and port", "XEN300", "TCP Error"); return -1; } int fd = socket(endpoint.ss_family, SOCK_STREAM, 0); if (fd < 0) { xenith_raise("unable to create TCP socket", "XEN300", "TCP Error"); return -1; } if (connect(fd, (struct sockaddr *)&endpoint, endpoint_len) < 0) { close(fd); xenith_raise("unable to connect TCP socket", "XEN300", "TCP Error"); return -1; } return (int64_t)fd; }
-void xenith_tcp_timeout(int64_t connection, int64_t read_ms, int64_t write_ms, unsigned char **error, int64_t *error_len) { *error = xenith_empty_text; *error_len = 0; if (connection < 0 || read_ms < 0 || write_ms < 0) { xenith_fs_error("TCP timeouts must be non-negative", error, error_len); return; } struct timeval read_timeout = {read_ms / 1000, (read_ms % 1000) * 1000}; struct timeval write_timeout = {write_ms / 1000, (write_ms % 1000) * 1000}; if (setsockopt((int)connection, SOL_SOCKET, SO_RCVTIMEO, &read_timeout, sizeof(read_timeout)) < 0 || setsockopt((int)connection, SOL_SOCKET, SO_SNDTIMEO, &write_timeout, sizeof(write_timeout)) < 0) xenith_fs_error("unable to set TCP timeouts", error, error_len); }
+// The functions of `check::host_functions`. Each lane of a result is 8 bytes. All of them are
+// written, also when there is an error.
+static void xenith_host_text(int64_t *out, const void *data, int64_t length) { unsigned char *text; xenith_text(data, length, &text, &out[1]); out[0] = (int64_t)(intptr_t)text; }
+"#,
+    include_str!("tasks.c"),
+    r#"void xenith_tcp_timeout(int64_t connection, int64_t read_ms, int64_t write_ms, unsigned char **error, int64_t *error_len) { *error = xenith_empty_text; *error_len = 0; if (connection < 0 || read_ms < 0 || write_ms < 0) { xenith_fs_error("TCP timeouts must be non-negative", error, error_len); return; } struct timeval read_timeout = {read_ms / 1000, (read_ms % 1000) * 1000}; struct timeval write_timeout = {write_ms / 1000, (write_ms % 1000) * 1000}; if (setsockopt((int)connection, SOL_SOCKET, SO_RCVTIMEO, &read_timeout, sizeof(read_timeout)) < 0 || setsockopt((int)connection, SOL_SOCKET, SO_SNDTIMEO, &write_timeout, sizeof(write_timeout)) < 0) xenith_fs_error("unable to set TCP timeouts", error, error_len); }
 static void xenith_tcp_address_text(const struct sockaddr_in *endpoint, unsigned char **out, int64_t *out_len) { char host[INET_ADDRSTRLEN]; char buffer[INET_ADDRSTRLEN + 8]; if (!inet_ntop(AF_INET, &endpoint->sin_addr, host, sizeof(host))) { xenith_raise("unable to format TCP address", "XEN300", "TCP Error"); return; } int written = snprintf(buffer, sizeof(buffer), "%s:%d", host, (int)ntohs(endpoint->sin_port)); if (written <= 0 || written >= (int)sizeof(buffer)) { xenith_raise("unable to format TCP address", "XEN300", "TCP Error"); return; } xenith_text(buffer, written, out, out_len); }
 static void xenith_tcp_storage_text(const struct sockaddr_storage *endpoint, unsigned char **out, int64_t *out_len) { char host[INET6_ADDRSTRLEN]; char buffer[INET6_ADDRSTRLEN + 16]; uint16_t port = 0; const void *address = NULL; if (endpoint->ss_family == AF_INET) { const struct sockaddr_in *ipv4 = (const struct sockaddr_in *)endpoint; address = &ipv4->sin_addr; port = ntohs(ipv4->sin_port); } else if (endpoint->ss_family == AF_INET6) { const struct sockaddr_in6 *ipv6 = (const struct sockaddr_in6 *)endpoint; address = &ipv6->sin6_addr; port = ntohs(ipv6->sin6_port); } else { xenith_raise("unable to format TCP address", "XEN300", "TCP Error"); return; } if (!inet_ntop(endpoint->ss_family, address, host, sizeof(host))) { xenith_raise("unable to format TCP address", "XEN300", "TCP Error"); return; } int written = endpoint->ss_family == AF_INET6 ? snprintf(buffer, sizeof(buffer), "[%s]:%u", host, (unsigned)port) : snprintf(buffer, sizeof(buffer), "%s:%u", host, (unsigned)port); if (written <= 0 || written >= (int)sizeof(buffer)) { xenith_raise("unable to format TCP address", "XEN300", "TCP Error"); return; } xenith_text(buffer, written, out, out_len); }
 void xenith_tcp_local(int64_t connection, unsigned char **out, int64_t *out_len) { *out = xenith_empty_text; *out_len = 0; struct sockaddr_storage endpoint; socklen_t size = sizeof(endpoint); if (connection < 0 || getsockname((int)connection, (struct sockaddr *)&endpoint, &size) < 0) { xenith_raise("unable to read local TCP address", "XEN300", "TCP Error"); return; } xenith_tcp_storage_text(&endpoint, out, out_len); }
@@ -674,13 +716,13 @@ void xenith_tcp_peer(int64_t connection, unsigned char **out, int64_t *out_len) 
 int64_t xenith_tcp_poller(void) { int fd = epoll_create1(EPOLL_CLOEXEC); if (fd < 0) { xenith_raise("unable to create TCP poller", "XEN300", "TCP Error"); return -1; } return (int64_t)fd; }
 void xenith_tcp_watch(int64_t poller, int64_t socket) { struct epoll_event event; memset(&event, 0, sizeof(event)); event.events = EPOLLIN | EPOLLRDHUP; event.data.fd = (int)socket; if (poller < 0 || socket < 0 || epoll_ctl((int)poller, EPOLL_CTL_ADD, (int)socket, &event) < 0) xenith_raise("unable to watch TCP socket", "XEN300", "TCP Error"); }
 void xenith_tcp_unwatch(int64_t poller, int64_t socket) { struct epoll_event event; memset(&event, 0, sizeof(event)); if (poller < 0 || socket < 0 || epoll_ctl((int)poller, EPOLL_CTL_DEL, (int)socket, &event) < 0) xenith_raise("unable to stop watching TCP socket", "XEN300", "TCP Error"); }
-void *xenith_tcp_ready(int64_t poller, int64_t maximum, int64_t timeout_ms) { if (poller < 0 || maximum <= 0 || maximum > 4096 || timeout_ms > 2147483647) { xenith_raise("TCP poller, maximum or timeout is invalid", "XEN300", "TCP Error"); return xenith_list_new(0, 8); } struct epoll_event *events = malloc((size_t)maximum * sizeof(struct epoll_event)); if (!events) { xenith_allocation_failure(); return xenith_list_new(0, 8); } int count; do { count = epoll_wait((int)poller, events, (int)maximum, timeout_ms < 0 ? -1 : (int)timeout_ms); } while (count < 0 && errno == EINTR); if (count < 0) { free(events); xenith_raise("unable to wait on TCP poller", "XEN300", "TCP Error"); return xenith_list_new(0, 8); } XenithList *list = xenith_list_new(count, 8); if (!xenith_error_pending()) for (int i = 0; i < count; i++) { int64_t socket = (int64_t)events[i].data.fd; memcpy(list->data + (size_t)i * 8, &socket, 8); } free(events); return list; }
+void *xenith_tcp_ready(int64_t poller, int64_t maximum, int64_t timeout_ms) { if (poller < 0 || maximum <= 0 || maximum > 4096 || timeout_ms > 2147483647) { xenith_raise("TCP poller, maximum or timeout is invalid", "XEN300", "TCP Error"); return xenith_list_new(0, 8); } struct epoll_event *events = malloc((size_t)maximum * sizeof(struct epoll_event)); if (!events) { xenith_allocation_failure(); return xenith_list_new(0, 8); } if (xenith_task_count && xenith_wait_socket((int)poller, 0, timeout_ms) >= 0) timeout_ms = 0; int count; do { count = epoll_wait((int)poller, events, (int)maximum, timeout_ms < 0 ? -1 : (int)timeout_ms); } while (count < 0 && errno == EINTR); if (count < 0) { free(events); xenith_raise("unable to wait on TCP poller", "XEN300", "TCP Error"); return xenith_list_new(0, 8); } XenithList *list = xenith_list_new(count, 8); if (!xenith_error_pending()) for (int i = 0; i < count; i++) { int64_t socket = (int64_t)events[i].data.fd; memcpy(list->data + (size_t)i * 8, &socket, 8); } free(events); return list; }
 #else
 #include <sys/event.h>
 int64_t xenith_tcp_poller(void) { int fd = kqueue(); if (fd < 0) { xenith_raise("unable to create TCP poller", "XEN300", "TCP Error"); return -1; } return (int64_t)fd; }
 void xenith_tcp_watch(int64_t poller, int64_t socket) { struct kevent change; EV_SET(&change, (uintptr_t)socket, EVFILT_READ, EV_ADD, 0, 0, NULL); if (poller < 0 || socket < 0 || kevent((int)poller, &change, 1, NULL, 0, NULL) < 0) xenith_raise("unable to watch TCP socket", "XEN300", "TCP Error"); }
 void xenith_tcp_unwatch(int64_t poller, int64_t socket) { struct kevent change; EV_SET(&change, (uintptr_t)socket, EVFILT_READ, EV_DELETE, 0, 0, NULL); if (poller < 0 || socket < 0 || kevent((int)poller, &change, 1, NULL, 0, NULL) < 0) xenith_raise("unable to stop watching TCP socket", "XEN300", "TCP Error"); }
-void *xenith_tcp_ready(int64_t poller, int64_t maximum, int64_t timeout_ms) { if (poller < 0 || maximum <= 0 || maximum > 4096) { xenith_raise("TCP poller, maximum or timeout is invalid", "XEN300", "TCP Error"); return xenith_list_new(0, 8); } struct kevent *events = malloc((size_t)maximum * sizeof(struct kevent)); if (!events) { xenith_allocation_failure(); return xenith_list_new(0, 8); } struct timespec wait = {timeout_ms / 1000, (timeout_ms % 1000) * 1000000}; int count; do { count = kevent((int)poller, NULL, 0, events, (int)maximum, timeout_ms < 0 ? NULL : &wait); } while (count < 0 && errno == EINTR); if (count < 0) { free(events); xenith_raise("unable to wait on TCP poller", "XEN300", "TCP Error"); return xenith_list_new(0, 8); } XenithList *list = xenith_list_new(count, 8); if (!xenith_error_pending()) for (int i = 0; i < count; i++) { int64_t socket = (int64_t)events[i].ident; memcpy(list->data + (size_t)i * 8, &socket, 8); } free(events); return list; }
+void *xenith_tcp_ready(int64_t poller, int64_t maximum, int64_t timeout_ms) { if (poller < 0 || maximum <= 0 || maximum > 4096) { xenith_raise("TCP poller, maximum or timeout is invalid", "XEN300", "TCP Error"); return xenith_list_new(0, 8); } struct kevent *events = malloc((size_t)maximum * sizeof(struct kevent)); if (!events) { xenith_allocation_failure(); return xenith_list_new(0, 8); } if (xenith_task_count && xenith_wait_socket((int)poller, 0, timeout_ms) >= 0) timeout_ms = 0; struct timespec wait = {timeout_ms / 1000, (timeout_ms % 1000) * 1000000}; int count; do { count = kevent((int)poller, NULL, 0, events, (int)maximum, timeout_ms < 0 ? NULL : &wait); } while (count < 0 && errno == EINTR); if (count < 0) { free(events); xenith_raise("unable to wait on TCP poller", "XEN300", "TCP Error"); return xenith_list_new(0, 8); } XenithList *list = xenith_list_new(count, 8); if (!xenith_error_pending()) for (int i = 0; i < count; i++) { int64_t socket = (int64_t)events[i].ident; memcpy(list->data + (size_t)i * 8, &socket, 8); } free(events); return list; }
 #endif
 static void xenith_json_ws(const unsigned char *text, int64_t length, int64_t *cursor) { while (*cursor < length && (text[*cursor] == ' ' || text[*cursor] == '\t' || text[*cursor] == '\r' || text[*cursor] == '\n')) (*cursor)++; }
 static int xenith_json_string_token(const unsigned char *text, int64_t length, int64_t *cursor) {
@@ -1058,9 +1100,7 @@ int32_t xenith_map_remove(void *raw, const unsigned char *key, int64_t key_len) 
     return 1;
 }
 int8_t xenith_map_contains(void *raw, const unsigned char *key, int64_t key_len) { return xenith_map_find(raw, key, key_len) >= 0; }
-// The functions of `check::host_functions`. Each lane of a result is 8 bytes. All of them are
-// written, also when there is an error.
-static void xenith_host_text(int64_t *out, const void *data, int64_t length) { unsigned char *text; xenith_text(data, length, &text, &out[1]); out[0] = (int64_t)(intptr_t)text; }
+// More of `check::host_functions`.
 static const unsigned char *xenith_find(const unsigned char *data, int64_t length, const unsigned char *part, int64_t part_length) {
     if (part_length == 0) return data;
     const unsigned char *end = data + length;
@@ -1196,7 +1236,8 @@ void xenith_host_bytes_from_list(void *raw, int64_t *out) {
 void xenith_host_bytes_index_of(void *raw, void *raw_part, int64_t start, int64_t *out) { XenithList *bytes = raw, *part = raw_part; out[0] = xenith_index_of(bytes->data, bytes->length, part->data, part->length, start); }
 void xenith_host_bytes_slice(void *raw, int64_t start, int64_t end, int64_t *out) { XenithList *bytes = raw; int fits = xenith_range_fits(start, end, bytes->length); out[0] = (int64_t)(intptr_t)(fits ? xenith_bytes_new(bytes->data + start, end - start) : (void *)&xenith_error_list); }
 int8_t xenith_list_contains_i64(void *raw, int64_t needle) { XenithList *list = raw; for (int64_t i = 0; i < list->length; i++) { int64_t value = 0; memcpy(&value, list->data + i * list->width, 8); if (value == needle) return 1; } return 0; }
-"#;
+"#
+);
 
 pub fn write_source(directory: &Path) -> std::io::Result<PathBuf> {
     let path = directory.join("xenith-runtime.c");

@@ -1977,6 +1977,12 @@ fn host_functions() -> Vec<(&'static str, Vec<Type>, Type)> {
         ("host_bytes_add", vec![Type::Bytes, Type::Bytes], Type::Bytes),
         ("host_bytes_from_list", vec![list(Type::I32)], Type::Bytes),
         ("host_bytes_index_of", vec![Type::Bytes, Type::Bytes, Type::I32], Type::I32),
+        ("host_task_spawn", vec![Type::Function(vec![], Box::new(Type::Null))], Type::I64),
+        ("host_task_wait", vec![Type::I64], Type::Null),
+        ("host_task_wait_all", vec![], Type::Null),
+        ("host_task_pause", vec![], Type::Null),
+        ("host_task_workers", vec![Type::I32], Type::I32),
+        ("host_task_processors", vec![], Type::I32),
         ("host_bytes_slice", vec![Type::Bytes, Type::I32, Type::I32], Type::Bytes),
     ]
 }
