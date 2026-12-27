@@ -1,5 +1,6 @@
 use super::{
     check::{StructLayout, TypedProgram},
+    checks,
     error::NativeError,
     interface,
     syntax::{Expr, Function, InterpolationPart, MatchArm, Span, Stmt, Type, unlocated},
@@ -701,6 +702,7 @@ fn emit(
                 result: f.result.clone(),
             })
         });
+        UNCHECKED_RAISES.with(|raises| raises.set(0));
         let mut at = usize::from(return_area.is_some());
         let mut vals = HashMap::new();
         let env = if f.name != "main" {
@@ -896,6 +898,7 @@ fn emit(
         FUNCTION_EXIT.with(|exit| exit.borrow_mut().take());
         b.finalize();
     }
+    checks::remove_known(&mut c.func);
     m.define_function(id, &mut c)
         .map_err(|e| NativeError::not_implemented(format!("{e}\n{}", c.func.display())))?;
     m.clear_context(&mut c);
@@ -1818,7 +1821,10 @@ fn emit_return_checked(
 ) {
     let (returned, ty) = lower(b, expression, values, ids, m, layouts);
     emit_retain_borrowed(b, expression, &returned, &ty, m, layouts);
-    emit_error_check(b, values, Some((&returned, &ty)), m, layouts);
+    if unchecked_raises() > 0 {
+        emit_error_check(b, values, Some((&returned, &ty)), m, layouts);
+        UNCHECKED_RAISES.with(|raises| raises.set(0));
+    }
     emit_release_values(b, values, m, layouts);
     if let Some(area) = return_area {
         for (value, (_, offset)) in returned
@@ -7286,7 +7292,7 @@ const TEXT_HEADER: i64 = 32;
 const RC_MAGIC: i64 = 0x5845_4e52;
 
 fn list_length(b: &mut FunctionBuilder, list: Value) -> Value {
-    b.ins().load(types::I64, MemFlags::trusted(), list, 0)
+    b.ins().load(types::I64, checks::length_flags(), list, 0)
 }
 
 /// The address of an element, after checking that the index is in bounds.
