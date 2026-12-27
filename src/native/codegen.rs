@@ -92,6 +92,7 @@ fn emit_object_on_this_thread(program: &TypedProgram, output: &Path) -> Result<(
             .map_err(|e| NativeError::not_implemented(e.to_string()))?,
     );
     ERROR_SOURCES.with(|sources| sources.borrow_mut().clear());
+    DESCRIPTORS.with(|descriptors| descriptors.borrow_mut().clear());
     let mut synthetic = Vec::new();
     let mut closure_captures = HashMap::new();
     for f in &program.0.functions {
@@ -668,8 +669,8 @@ fn signature(m: &ObjectModule, f: &Function, l: &HashMap<String, StructLayout>) 
     s
 }
 /// Emits a function that the program which loaded this library provides. It gets a
-/// pointer to each argument and one to the place for the result, and owns the lists and
-/// maps it is given.
+/// pointer to each argument and one to the place for the result, and owns the lists, maps
+/// and texts it is given. The texts it gives back are copied.
 fn emit_external(
     m: &mut ObjectModule,
     f: &Function,
@@ -716,7 +717,12 @@ fn emit_external(
         }
         b.ins().store(MemFlags::new(), place, arguments, index as i32 * 8);
         if parameter.mutable {
-            changed.push((place, layout));
+            let before = holds_text(&parameter.ty, l).then(|| {
+                let before = slot(&mut b, size);
+                copy_lanes(&mut b, place, before, &layout);
+                before
+            });
+            changed.push((place, layout, before, &parameter.ty));
         }
     }
     let (size, layout) = return_layout(result, l);
@@ -737,15 +743,22 @@ fn emit_external(
     emit_error_check(&mut b, &HashMap::new(), None, m, l);
     let mut results = Vec::new();
     if *result != Type::Null {
-        results.push((place, layout));
+        results.push((place, layout, None, result));
     }
     results.extend(changed);
+    for (place, _, before, ty) in &results {
+        if holds_text(ty, l) {
+            let before = before.unwrap_or_else(|| b.ins().iconst(types::I64, 0));
+            adopt_texts(&mut b, m, *place, before, ty, l);
+        }
+    }
+    emit_error_check(&mut b, &HashMap::new(), None, m, l);
     let values: Vec<Value> = if f.result == Type::Null {
         vec![zero_lane(&mut b, flat(&Type::Null, l)[0])]
     } else {
         results
             .into_iter()
-            .flat_map(|(place, layout)| layout.into_iter().map(move |lane| (place, lane)))
+            .flat_map(|(place, layout, _, _)| layout.into_iter().map(move |lane| (place, lane)))
             .map(|(place, (ty, offset))| b.ins().load(ty, MemFlags::new(), place, offset))
             .collect()
     };
@@ -761,6 +774,45 @@ fn emit_external(
     b.finalize();
     m.define_function(ids[&f.name].0, &mut c)
         .map_err(|e| NativeError::not_implemented(e.to_string()))
+}
+
+fn holds_text(ty: &Type, layouts: &HashMap<String, StructLayout>) -> bool {
+    fn any(references: &[Reference]) -> bool {
+        references.iter().any(|reference| match reference {
+            Reference::Text(_) => true,
+            Reference::Object(_) => false,
+            Reference::Tagged(_, _, held) => any(held),
+        })
+    }
+    any(&references(ty, layouts))
+}
+
+fn copy_lanes(b: &mut FunctionBuilder, from: Value, to: Value, lanes: &[(ClifType, i32)]) {
+    for (ty, offset) in lanes {
+        let value = b.ins().load(*ty, MemFlags::new(), from, *offset);
+        b.ins().store(MemFlags::new(), value, to, *offset);
+    }
+}
+
+/// Copies the texts in a value that comes from a library's host, which can be anywhere in
+/// memory, except for those that the value `before` has too.
+fn adopt_texts(
+    b: &mut FunctionBuilder,
+    m: &mut ObjectModule,
+    place: Value,
+    before: Value,
+    ty: &Type,
+    layouts: &HashMap<String, StructLayout>,
+) {
+    let descriptor = type_descriptor(b, m, ty, layouts);
+    let _ = runtime_call(
+        b,
+        m,
+        "xenith_adopt_texts",
+        vec![AbiParam::new(types::I64); 3],
+        vec![],
+        &[place, before, descriptor],
+    );
 }
 
 /// Emits `int64_t xenith_export_name(int64_t count, void **arguments, const int64_t
@@ -811,16 +863,31 @@ fn emit_export(
     let mut values = vec![b.ins().iconst(types::I64, 0)];
     let mut old = Vec::new();
     for (parameter, place) in f.params.iter().zip(&current[1..]) {
-        let lanes: Vec<Value> = return_layout(&parameter.ty, l)
-            .1
+        let (size, layout) = return_layout(&parameter.ty, l);
+        // The function gets its own copies of the host's texts.
+        let passed = if holds_text(&parameter.ty, l) {
+            let slot = StackSlotData::new(StackSlotKind::ExplicitSlot, size, 3);
+            let slot = b.create_sized_stack_slot(slot);
+            let copy = b.ins().stack_addr(types::I64, slot, 0);
+            copy_lanes(&mut b, *place, copy, &layout);
+            let none = b.ins().iconst(types::I64, 0);
+            adopt_texts(&mut b, m, copy, none, &parameter.ty, l);
+            copy
+        } else {
+            *place
+        };
+        let lanes: Vec<Value> = layout
             .into_iter()
-            .map(|(ty, offset)| b.ins().load(ty, MemFlags::new(), *place, offset))
+            .map(|(ty, offset)| b.ins().load(ty, MemFlags::new(), passed, offset))
             .collect();
         // The function releases its parameters.
-        adjust_managed_value(&mut b, &lanes, &parameter.ty, true, m, l);
+        let held = references(&parameter.ty, l);
+        adjust_references(&mut b, &lanes, &held, true, Which::Objects, m);
         values.extend(&lanes);
         if parameter.mutable {
-            old.push((*place, lanes, &parameter.ty));
+            // These have to exist until they are compared with what comes back.
+            adjust_references(&mut b, &lanes, &held, true, Which::Texts, m);
+            old.push((*place, passed, lanes, &parameter.ty));
         }
     }
     let returned = return_layout(&f.result, l);
@@ -840,6 +907,9 @@ fn emit_export(
     b.ins().brif(pending, failed, &[], next, &[]);
 
     b.switch_to_block(failed);
+    for (_, _, lanes, ty) in &old {
+        adjust_references(&mut b, lanes, &references(ty, l), false, Which::Texts, m);
+    }
     b.ins().return_(&[current[0]]);
 
     b.switch_to_block(next);
@@ -858,11 +928,34 @@ fn emit_export(
             b.ins().store(MemFlags::new(), value, result_place, offset);
         }
     }
-    for (place, lanes, ty) in old {
-        adjust_managed_value(&mut b, &lanes, ty, false, m, l);
-        for (_, offset) in return_layout(ty, l).1 {
+    for (place, passed, lanes, ty) in old {
+        adjust_references(&mut b, &lanes, &references(ty, l), false, Which::Objects, m);
+        let (size, layout) = return_layout(ty, l);
+        let texts = holds_text(ty, l);
+        let returned = if texts {
+            let slot = StackSlotData::new(StackSlotKind::ExplicitSlot, size, 3);
+            let slot = b.create_sized_stack_slot(slot);
+            b.ins().stack_addr(types::I64, slot, 0)
+        } else {
+            place
+        };
+        for (_, offset) in &layout {
             let value = values.next().expect("a value for each lane");
-            b.ins().store(MemFlags::new(), value, place, offset);
+            b.ins().store(MemFlags::new(), value, returned, *offset);
+        }
+        if texts {
+            // The host keeps its own texts where the function didn't change them.
+            let descriptor = type_descriptor(&mut b, m, ty, l);
+            let _ = runtime_call(
+                &mut b,
+                m,
+                "xenith_return_texts",
+                vec![AbiParam::new(types::I64); 4],
+                vec![],
+                &[returned, passed, place, descriptor],
+            );
+            copy_lanes(&mut b, returned, place, &layout);
+            adjust_references(&mut b, &lanes, &references(ty, l), false, Which::Texts, m);
         }
     }
     let after: Vec<Value> = current
@@ -1052,7 +1145,7 @@ fn emit(
                     name, ty, value, ..
                 } => {
                     let v = lower_binding(&mut b, value, ty.as_ref(), &vals, ids, m, l);
-                    emit_retain_borrowed_with_layouts(&mut b, value, &v.0, &v.1, m, l);
+                    emit_retain_borrowed(&mut b, value, &v.0, &v.1, m, l);
                     vals.insert(name.clone(), v);
                 }
                 Stmt::Assign { name, value, .. } if appends_to(name, value, ids) => {
@@ -1061,9 +1154,9 @@ fn emit(
                 }
                 Stmt::Assign { name, value, .. } => {
                     let v = lower(&mut b, value, &vals, ids, m, l);
-                    emit_retain_borrowed(&mut b, value, &v.0, &v.1, m);
+                    emit_retain_borrowed(&mut b, value, &v.0, &v.1, m, l);
                     if let Some((old, old_ty)) = vals.get(name) {
-                        emit_release_one_with_layouts(&mut b, old, old_ty, m, l);
+                        emit_release_one(&mut b, old, old_ty, m, l);
                     }
                     vals.insert(name.clone(), v);
                 }
@@ -1079,7 +1172,9 @@ fn emit(
                 }
                 Stmt::Expr(value) => {
                     let lowered = lower(&mut b, value, &vals, ids, m, l);
-                    release_temporary_with_layouts(&mut b, value, &lowered.0, &lowered.1, m, l);
+                    if is_owned(value) {
+                        emit_release_one(&mut b, &lowered.0, &lowered.1, m, l);
+                    }
                 }
                 Stmt::Panic { value, span } => {
                     emit_panic(&mut b, value, &vals, ids, m, l, *span);
@@ -1263,10 +1358,11 @@ fn lower_append(
     else {
         unreachable!()
     };
-    let (list, Type::List(element)) = lower(b, &arguments[0], v, ids, m, l) else {
+    let operands = held();
+    let (list, Type::List(element)) = lower_operand(b, &arguments[0], v, ids, m, l) else {
         unreachable!()
     };
-    let (value, value_type) = lower(b, &arguments[1], v, ids, m, l);
+    let (value, _) = lower_operand(b, &arguments[1], v, ids, m, l);
     locate_errors(*span);
     let (width, lanes) = return_layout(&element, l);
     let slot = b.create_sized_stack_slot(StackSlotData::new(
@@ -1281,6 +1377,7 @@ fn lower_append(
         b.ins().store(MemFlags::new(), item, pointer, offset);
     }
     let width_value = b.ins().iconst(types::I64, width as i64);
+    let descriptor = type_descriptor(b, m, &element, l);
     let result = runtime_call(
         b,
         m,
@@ -1289,32 +1386,11 @@ fn lower_append(
         } else {
             "xenith_list_append"
         },
-        vec![AbiParam::new(types::I64); 3],
+        vec![AbiParam::new(types::I64); 4],
         vec![AbiParam::new(types::I64)],
-        &[list[0], width_value, pointer],
+        &[list[0], width_value, pointer, descriptor],
     );
-    if !replaces {
-        release_owned_temporary(b, &arguments[0], &list, &Type::List(element.clone()), m);
-    }
-    match value_type {
-        Type::List(_) | Type::Map(_, _) | Type::Bytes => {
-            let temporary = unlocated(&arguments[1]);
-            let borrowed = matches!(temporary, Expr::Name(_) | Expr::Field { .. })
-                || matches!(temporary, Expr::Index { .. }) && !projection_is_owned(temporary);
-            if !borrowed {
-                let _ = runtime_call(
-                    b,
-                    m,
-                    "xenith_list_release_appended",
-                    vec![AbiParam::new(types::I64); 2],
-                    vec![],
-                    &[result[0], value[0]],
-                );
-            }
-        }
-        Type::Function(_, _) => {}
-        _ => release_owned_temporary(b, &arguments[1], &value, &value_type, m),
-    }
+    release_operands(b, operands, m, l);
     (result, Type::List(element))
 }
 
@@ -1327,13 +1403,6 @@ fn runtime_data(b: &mut FunctionBuilder, m: &mut ObjectModule, name: &str) -> Va
     b.ins().symbol_value(m.target_config().pointer_type(), data)
 }
 
-#[derive(Clone)]
-struct InFlightArgument {
-    lanes: Vec<Value>,
-    ty: Type,
-    owned_temporary: bool,
-}
-
 thread_local! {
     /// The parameter types of each function being compiled, for lowering a
     /// function named as a value, as in `map(items, describe)`, to the full
@@ -1343,7 +1412,8 @@ thread_local! {
 }
 
 thread_local! {
-    static IN_FLIGHT_ARGUMENTS: std::cell::RefCell<Vec<InFlightArgument>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Values that the statement being lowered owns, but that no variable has.
+    static IN_FLIGHT: std::cell::RefCell<Vec<(Vec<Value>, Type)>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 #[derive(Clone)]
@@ -1394,48 +1464,136 @@ fn sync_loop_values(loops: &mut [LoopTarget], values: &Values, shadowed: &HashSe
     }
 }
 
-fn managed_lane(ty: &Type) -> Option<usize> {
-    match ty {
-        Type::List(_) | Type::Map(_, _) | Type::Bytes => Some(0),
-        Type::Function(_, _) => Some(1),
-        _ => None,
-    }
+/// Where a value holds references, by lane.
+enum Reference {
+    Text(usize),
+    Object(usize),
+    /// The payload of an enum, which holds these only if the lane has this tag.
+    Tagged(usize, i64, Vec<Reference>),
 }
 
-fn managed_lanes(ty: &Type, layouts: &HashMap<String, StructLayout>) -> Vec<usize> {
+fn references(ty: &Type, layouts: &HashMap<String, StructLayout>) -> Vec<Reference> {
     fn collect(
         ty: &Type,
         layouts: &HashMap<String, StructLayout>,
-        offset: &mut usize,
-        out: &mut Vec<usize>,
+        lane: usize,
+        out: &mut Vec<Reference>,
     ) {
-        // Each lane is counted once: a tuple, struct or enum advances the
-        // offset through its parts, and every other type by its own width.
+        let all = |types: &mut dyn Iterator<Item = &Type>, mut lane, out: &mut Vec<Reference>| {
+            for ty in types {
+                collect(ty, layouts, lane, out);
+                lane += flat(ty, layouts).len();
+            }
+        };
         match ty {
-            Type::List(_) | Type::Map(_, _) | Type::Bytes => out.push(*offset),
-            Type::Function(_, _) => out.push(*offset + 1),
-            Type::Tuple(elements) => {
-                for element in elements {
-                    collect(element, layouts, offset, out);
-                }
-                return;
-            }
-            Type::Named(name) => {
-                if let Some(layout) = layouts.get(name) {
-                    for (_, field) in &layout.fields {
-                        collect(field, layouts, offset, out);
+            Type::String => out.push(Reference::Text(lane)),
+            Type::List(_) | Type::Map(_, _) | Type::Bytes => out.push(Reference::Object(lane)),
+            Type::Function(_, _) => out.push(Reference::Object(lane + 1)),
+            Type::Tuple(elements) => all(&mut elements.iter(), lane, out),
+            Type::Named(name) => match &layouts[name].variants {
+                None => all(
+                    &mut layouts[name].fields.iter().map(|(_, ty)| ty),
+                    lane,
+                    out,
+                ),
+                Some(variants) => {
+                    for (tag, (_, payload)) in variants.iter().enumerate() {
+                        let mut held = Vec::new();
+                        all(&mut payload.iter(), lane + 1, &mut held);
+                        if !held.is_empty() {
+                            out.push(Reference::Tagged(lane, tag as i64, held));
+                        }
                     }
-                    return;
                 }
-            }
+            },
             _ => {}
         }
-        *offset += flat(ty, layouts).len();
     }
     let mut out = Vec::new();
-    let mut offset = 0;
-    collect(ty, layouts, &mut offset, &mut out);
+    collect(ty, layouts, 0, &mut out);
     out
+}
+
+thread_local! {
+    /// The `XenithDescriptor`s in the object, by their steps.
+    static DESCRIPTORS: std::cell::RefCell<HashMap<Vec<i64>, DataId>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+/// A constant `XenithDescriptor`, which tells the runtime where these references are, or
+/// null if there are none. `offsets` has the place of each lane in memory.
+fn descriptor(
+    b: &mut FunctionBuilder,
+    m: &mut ObjectModule,
+    references: &[Reference],
+    offsets: &[i32],
+) -> Value {
+    fn write(references: &[Reference], offsets: &[i32], steps: &mut Vec<i64>) {
+        for reference in references {
+            match reference {
+                Reference::Text(lane) => steps.extend([1, i64::from(offsets[*lane]), 0, 0]),
+                Reference::Object(lane) => steps.extend([2, i64::from(offsets[*lane]), 0, 0]),
+                Reference::Tagged(lane, tag, held) => {
+                    let start = steps.len();
+                    steps.extend([3, i64::from(offsets[*lane]), *tag, 0]);
+                    write(held, offsets, steps);
+                    steps[start + 3] = (steps.len() - start) as i64 / 4 - 1;
+                }
+            }
+        }
+    }
+    if references.is_empty() {
+        return b.ins().iconst(types::I64, 0);
+    }
+    let mut steps = Vec::new();
+    write(references, offsets, &mut steps);
+    let known = DESCRIPTORS.with(|descriptors| descriptors.borrow().get(&steps).copied());
+    let data = known.unwrap_or_else(|| {
+        let id = constant_data(m, "descriptor", |_, data| {
+            let words = std::iter::once(steps.len() as i64 / 4).chain(steps.iter().copied());
+            data.define(words.flat_map(i64::to_ne_bytes).collect());
+            data.set_align(8);
+        })
+        .expect("descriptor definition");
+        DESCRIPTORS.with(|descriptors| descriptors.borrow_mut().insert(steps, id));
+        id
+    });
+    let data = m.declare_data_in_func(data, b.func);
+    b.ins().symbol_value(m.target_config().pointer_type(), data)
+}
+
+/// The descriptor of a type's values in memory.
+fn type_descriptor(
+    b: &mut FunctionBuilder,
+    m: &mut ObjectModule,
+    ty: &Type,
+    layouts: &HashMap<String, StructLayout>,
+) -> Value {
+    let (_, lanes) = return_layout(ty, layouts);
+    let offsets: Vec<i32> = lanes.into_iter().map(|(_, offset)| offset).collect();
+    descriptor(b, m, &references(ty, layouts), &offsets)
+}
+
+/// Tells a new list or map what its elements hold.
+fn describe_elements(
+    b: &mut FunctionBuilder,
+    m: &mut ObjectModule,
+    collection: Value,
+    element: &Type,
+    layouts: &HashMap<String, StructLayout>,
+) {
+    if references(element, layouts).is_empty() {
+        return;
+    }
+    let descriptor = type_descriptor(b, m, element, layouts);
+    let _ = runtime_call(
+        b,
+        m,
+        "xenith_set_descriptor",
+        vec![AbiParam::new(types::I64); 2],
+        vec![],
+        &[collection, descriptor],
+    );
 }
 
 fn emit_release_values(
@@ -1457,65 +1615,30 @@ fn adjust_managed_value(
     m: &mut ObjectModule,
     layouts: &HashMap<String, StructLayout>,
 ) {
-    let Type::Named(name) = ty else {
-        for lane in managed_lanes(ty, layouts) {
-            let _ = runtime_call(
-                b,
-                m,
-                if retain {
-                    "xenith_retain"
-                } else {
-                    "xenith_release"
-                },
-                vec![AbiParam::new(m.target_config().pointer_type())],
-                vec![],
-                &[lanes[lane]],
-            );
-        }
-        return;
-    };
-    let Some(variants) = layouts
-        .get(name)
-        .and_then(|layout| layout.variants.as_ref())
-    else {
-        for lane in managed_lanes(ty, layouts) {
-            let _ = runtime_call(
-                b,
-                m,
-                if retain {
-                    "xenith_retain"
-                } else {
-                    "xenith_release"
-                },
-                vec![AbiParam::new(m.target_config().pointer_type())],
-                vec![],
-                &[lanes[lane]],
-            );
-        }
-        return;
-    };
-    let variants = variants.clone();
-    let merge = b.create_block();
-    let tests: Vec<_> = (0..variants.len()).map(|_| b.create_block()).collect();
-    if let Some(first) = tests.first() {
-        b.ins().jump(*first, &[]);
-    } else {
-        b.ins().jump(merge, &[]);
-    }
-    for (index, (_, payload)) in variants.iter().enumerate() {
-        b.switch_to_block(tests[index]);
-        let body = b.create_block();
-        if index + 1 == variants.len() {
-            b.ins().jump(body, &[]);
-        } else {
-            let is_variant = b.ins().icmp_imm(IntCC::Equal, lanes[0], index as i64);
-            b.ins().brif(is_variant, body, &[], tests[index + 1], &[]);
-        }
-        b.seal_block(tests[index]);
-        b.switch_to_block(body);
-        let mut offset = 1;
-        for field in payload {
-            for lane in managed_lanes(field, layouts) {
+    adjust_references(b, lanes, &references(ty, layouts), retain, Which::All, m);
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Which {
+    All,
+    Texts,
+    Objects,
+}
+
+/// Retains or releases what a value holds.
+fn adjust_references(
+    b: &mut FunctionBuilder,
+    lanes: &[Value],
+    references: &[Reference],
+    retain: bool,
+    which: Which,
+    m: &mut ObjectModule,
+) {
+    for reference in references {
+        match reference {
+            Reference::Text(_) if which == Which::Objects => {}
+            Reference::Object(_) if which == Which::Texts => {}
+            Reference::Text(lane) | Reference::Object(lane) => {
                 let _ = runtime_call(
                     b,
                     m,
@@ -1526,23 +1649,37 @@ fn adjust_managed_value(
                     },
                     vec![AbiParam::new(m.target_config().pointer_type())],
                     vec![],
-                    &[lanes[offset + lane]],
+                    &[lanes[*lane]],
                 );
             }
-            offset += flat(field, layouts).len();
+            Reference::Tagged(lane, tag, held) => {
+                let holds = b.create_block();
+                let next = b.create_block();
+                let is_variant = b.ins().icmp_imm(IntCC::Equal, lanes[*lane], *tag);
+                b.ins().brif(is_variant, holds, &[], next, &[]);
+                b.switch_to_block(holds);
+                b.seal_block(holds);
+                adjust_references(b, lanes, held, retain, which, m);
+                b.ins().jump(next, &[]);
+                b.switch_to_block(next);
+                b.seal_block(next);
+            }
         }
-        b.ins().jump(merge, &[]);
-        b.seal_block(body);
     }
-    if let Some(last) = tests.last() {
-        // The last tag is the fallback branch; its payload was just handled.
-        let _ = last;
-    }
-    b.switch_to_block(merge);
-    b.seal_block(merge);
 }
 
-fn emit_retain_borrowed_with_layouts(
+/// Every value has an owner that releases it. A name, and a part of one, only borrows
+/// from the variable. Any other expression gives a value that whoever uses it owns.
+fn is_owned(expression: &Expr) -> bool {
+    match unlocated(expression) {
+        Expr::Index { base, .. } | Expr::Field { base, .. } => is_owned(base),
+        Expr::Name(_) => false,
+        _ => true,
+    }
+}
+
+/// Makes the value of an expression one that can be kept.
+fn emit_retain_borrowed(
     b: &mut FunctionBuilder,
     expression: &Expr,
     lowered: &[Value],
@@ -1550,38 +1687,12 @@ fn emit_retain_borrowed_with_layouts(
     m: &mut ObjectModule,
     layouts: &HashMap<String, StructLayout>,
 ) {
-    let expression = unlocated(expression);
-    if matches!(expression, Expr::Name(_) | Expr::Field { .. })
-        || matches!(expression, Expr::Index { .. }) && !projection_is_owned(expression)
-    {
+    if !is_owned(expression) {
         adjust_managed_value(b, lowered, ty, true, m, layouts);
     }
 }
 
-fn emit_retain_borrowed(
-    b: &mut FunctionBuilder,
-    expression: &Expr,
-    lowered: &[Value],
-    ty: &Type,
-    m: &mut ObjectModule,
-) {
-    let expression = unlocated(expression);
-    if let Some(lane) = managed_lane(ty).filter(|_| {
-        matches!(expression, Expr::Name(_) | Expr::Field { .. })
-            || matches!(expression, Expr::Index { .. }) && !projection_is_owned(expression)
-    }) {
-        let _ = runtime_call(
-            b,
-            m,
-            "xenith_retain",
-            vec![AbiParam::new(m.target_config().pointer_type())],
-            vec![],
-            &[lowered[lane]],
-        );
-    }
-}
-
-fn emit_release_one_with_layouts(
+fn emit_release_one(
     b: &mut FunctionBuilder,
     lanes: &[Value],
     ty: &Type,
@@ -1591,7 +1702,7 @@ fn emit_release_one_with_layouts(
     adjust_managed_value(b, lanes, ty, false, m, layouts);
 }
 
-fn emit_release_extras_with_layouts(
+fn emit_release_extras(
     b: &mut FunctionBuilder,
     values: &Values,
     keep: &HashSet<String>,
@@ -1600,93 +1711,54 @@ fn emit_release_extras_with_layouts(
 ) {
     for (name, (lanes, ty)) in values {
         if !keep.contains(name) {
-            emit_release_one_with_layouts(b, lanes, ty, m, layouts);
+            emit_release_one(b, lanes, ty, m, layouts);
         }
     }
 }
 
-fn retain_call_argument(
-    b: &mut FunctionBuilder,
-    lowered: &[Value],
-    ty: &Type,
-    m: &mut ObjectModule,
-    layouts: &HashMap<String, StructLayout>,
-) {
-    adjust_managed_value(b, lowered, ty, true, m, layouts);
-}
-
-fn release_temporary_with_layouts(
+/// Lowers an expression that is only read, like the operand of an operator. If nothing
+/// else owns its value, it is held until `release_operands`, which `lower` calls after
+/// the expression that this is a part of. An error releases it too.
+fn lower_operand(
     b: &mut FunctionBuilder,
     expression: &Expr,
-    lowered: &[Value],
-    ty: &Type,
+    values: &Values,
+    ids: &HashMap<String, (FuncId, Type)>,
     m: &mut ObjectModule,
     layouts: &HashMap<String, StructLayout>,
-) {
-    release_owned_temporary_with_layouts(b, expression, lowered, ty, m, layouts);
-}
-
-fn release_owned_temporary_with_layouts(
-    b: &mut FunctionBuilder,
-    expression: &Expr,
-    lowered: &[Value],
-    ty: &Type,
-    m: &mut ObjectModule,
-    layouts: &HashMap<String, StructLayout>,
-) {
-    let expression = unlocated(expression);
-    if matches!(expression, Expr::Name(_) | Expr::Field { .. })
-        || matches!(expression, Expr::Index { .. }) && !projection_is_owned(expression)
-    {
-        return;
+) -> (Vec<Value>, Type) {
+    let lowered = lower(b, expression, values, ids, m, layouts);
+    // A text in the source is never freed.
+    if is_owned(expression) && !matches!(unlocated(expression), Expr::String(_)) {
+        hold(&lowered, layouts);
     }
-    release_managed_with_layouts(b, lowered, ty, m, layouts);
+    lowered
 }
 
-fn projection_is_owned(expression: &Expr) -> bool {
-    match unlocated(expression) {
-        Expr::Index { base, .. } | Expr::Field { base, .. } => projection_is_owned(base),
-        Expr::Name(_) => false,
-        _ => true,
+/// Makes an error release this value, until the caller removes it.
+fn hold((lanes, ty): &(Vec<Value>, Type), layouts: &HashMap<String, StructLayout>) {
+    if !references(ty, layouts).is_empty() {
+        IN_FLIGHT.with(|values| values.borrow_mut().push((lanes.clone(), ty.clone())));
     }
 }
 
-fn release_owned_temporary(
-    b: &mut FunctionBuilder,
-    expression: &Expr,
-    lowered: &[Value],
-    ty: &Type,
-    m: &mut ObjectModule,
-) {
-    let expression = unlocated(expression);
-    if matches!(expression, Expr::Name(_) | Expr::Field { .. })
-        || matches!(expression, Expr::Index { .. }) && !projection_is_owned(expression)
-    {
-        return;
-    }
-    release_managed(b, lowered, ty, m);
+fn held() -> usize {
+    IN_FLIGHT.with(|values| values.borrow().len())
 }
 
-fn release_managed_with_layouts(
+/// Removes the values that were held since there were `count`, without releasing them.
+fn take_held(count: usize) -> Vec<(Vec<Value>, Type)> {
+    IN_FLIGHT.with(|values| values.borrow_mut().split_off(count))
+}
+
+fn release_operands(
     b: &mut FunctionBuilder,
-    lowered: &[Value],
-    ty: &Type,
+    count: usize,
     m: &mut ObjectModule,
     layouts: &HashMap<String, StructLayout>,
 ) {
-    adjust_managed_value(b, lowered, ty, false, m, layouts);
-}
-
-fn release_managed(b: &mut FunctionBuilder, lowered: &[Value], ty: &Type, m: &mut ObjectModule) {
-    if let Some(lane) = managed_lane(ty) {
-        let _ = runtime_call(
-            b,
-            m,
-            "xenith_release",
-            vec![AbiParam::new(m.target_config().pointer_type())],
-            vec![],
-            &[lowered[lane]],
-        );
+    for (lanes, ty) in take_held(count) {
+        emit_release_one(b, &lanes, &ty, m, layouts);
     }
 }
 
@@ -1807,7 +1879,8 @@ fn emit_panic(
     span: Span,
 ) {
     locate_errors(span);
-    let (message, _) = lower(b, value, values, ids, m, layouts);
+    let operands = held();
+    let (message, _) = lower_operand(b, value, values, ids, m, layouts);
     let code = lower(b, &Expr::String("XEN300".into()), values, ids, m, layouts).0;
     let name = lower(b, &Expr::String("Panic".into()), values, ids, m, layouts).0;
     let _ = runtime_call(
@@ -1825,6 +1898,7 @@ fn emit_panic(
         vec![],
         &[message[0], message[1], code[0], code[1], name[0], name[1]],
     );
+    release_operands(b, operands, m, layouts);
 }
 
 /// Where control goes when a statement inside a `try` body leaves an error
@@ -1957,17 +2031,14 @@ fn emit_error_exit(
             .map(|exit| (exit.is_main, exit.return_area, exit.result.clone()))
     });
     if let Some((lanes, ty)) = in_flight {
-        emit_release_one_with_layouts(b, lanes, ty, m, layouts);
+        emit_release_one(b, lanes, ty, m, layouts);
     }
-    let in_flight_arguments = IN_FLIGHT_ARGUMENTS.with(|arguments| arguments.borrow().clone());
-    for argument in in_flight_arguments.iter().rev() {
-        emit_release_one_with_layouts(b, &argument.lanes, &argument.ty, m, layouts);
-        if argument.owned_temporary {
-            emit_release_one_with_layouts(b, &argument.lanes, &argument.ty, m, layouts);
-        }
+    let held = IN_FLIGHT.with(|values| values.borrow().clone());
+    for (lanes, ty) in held.iter().rev() {
+        emit_release_one(b, lanes, ty, m, layouts);
     }
     if let Some((catch, names, keep)) = target {
-        emit_release_extras_with_layouts(b, values, &keep, m, layouts);
+        emit_release_extras(b, values, &keep, m, layouts);
         let args: Vec<Value> = names
             .iter()
             .flat_map(|name| values[name].0.iter().copied())
@@ -2022,7 +2093,7 @@ fn emit_return_checked(
     return_area: Option<Value>,
 ) {
     let (returned, ty) = lower(b, expression, values, ids, m, layouts);
-    emit_retain_borrowed_with_layouts(b, expression, &returned, &ty, m, layouts);
+    emit_retain_borrowed(b, expression, &returned, &ty, m, layouts);
     emit_error_check(b, values, Some((&returned, &ty)), m, layouts);
     emit_release_values(b, values, m, layouts);
     if let Some(area) = return_area {
@@ -2038,30 +2109,18 @@ fn emit_return_checked(
     }
 }
 
-/// The lanes of the `Error` value a catch binds, read from the runtime's
-/// pending error.
+/// Takes the pending error out of the runtime, as the lanes of the `Error` that a catch
+/// binds.
 fn emit_error_lanes(b: &mut FunctionBuilder, m: &mut ObjectModule) -> Vec<Value> {
-    let mut lanes = Vec::new();
-    for field in [
-        ("xenith_error_message", "xenith_error_message_len"),
-        ("xenith_error_code", "xenith_error_code_len"),
-        ("xenith_error_name", "xenith_error_name_len"),
-        ("xenith_error_hint", "xenith_error_hint_len"),
-        ("xenith_error_function", "xenith_error_function_len"),
-    ] {
-        lanes.push(runtime_call(b, m, field.0, vec![], vec![AbiParam::new(types::I64)], &[])[0]);
-        lanes.push(runtime_call(b, m, field.1, vec![], vec![AbiParam::new(types::I64)], &[])[0]);
-    }
-    for field in [
-        "xenith_error_offset_value",
-        "xenith_error_line_value",
-        "xenith_error_column_value",
-        "xenith_error_file",
-        "xenith_error_file_len",
-    ] {
-        lanes.push(runtime_call(b, m, field, vec![], vec![AbiParam::new(types::I64)], &[])[0]);
-    }
-    lanes
+    const LANES: i32 = 15;
+    let slot = StackSlotData::new(StackSlotKind::ExplicitSlot, LANES as u32 * 8, 3);
+    let slot = b.create_sized_stack_slot(slot);
+    let place = b.ins().stack_addr(types::I64, slot, 0);
+    let parameters = vec![AbiParam::new(types::I64)];
+    let _ = runtime_call(b, m, "xenith_error_catch", parameters, vec![], &[place]);
+    (0..LANES)
+        .map(|lane| b.ins().load(types::I64, MemFlags::new(), place, lane * 8))
+        .collect()
 }
 
 fn append_params_for(
@@ -2155,7 +2214,7 @@ fn lower_try_catch(
     }
     if body_flow == LowerFlow::FallsThrough {
         // The check after the body's last statement ran, so nothing is pending.
-        emit_release_extras_with_layouts(b, &body_values, &keep_at_merge, m, layouts);
+        emit_release_extras(b, &body_values, &keep_at_merge, m, layouts);
         let args: Vec<Value> = merge_names
             .iter()
             .flat_map(|name| body_values[name].0.iter().copied())
@@ -2170,14 +2229,11 @@ fn lower_try_catch(
     let mut catch_values = values.clone();
     let raised_at = b.block_params(catch_block).to_vec();
     bind_params(&raised_at, &body_names, &mut catch_values);
-    // The binding takes ownership of the message; clearing would free it.
-    let _ = runtime_call(b, m, "xenith_error_catch", vec![], vec![], &[]);
     let error_lanes = emit_error_lanes(b, m);
     catch_values.insert(
         binding.to_string(),
         (error_lanes, Type::Named("Error".into())),
     );
-    let _ = runtime_call(b, m, "xenith_error_forget", vec![], vec![], &[]);
     let mut catch_loops = loops.clone();
     let mut catch_shadows = inherited_shadows.clone();
     let catch_flow = lower_branch(
@@ -2196,11 +2252,8 @@ fn lower_try_catch(
     }
     if catch_flow == LowerFlow::FallsThrough {
         // An error raised in the catch body stays pending for the enclosing
-        // `try`, or for the abort at the next return when there is none. The
-        // error binding's strings belong to the runtime and are not released.
-        let mut keep = keep_at_merge.clone();
-        keep.insert(binding.to_string());
-        emit_release_extras_with_layouts(b, &catch_values, &keep, m, layouts);
+        // `try`, or for the abort at the next return when there is none.
+        emit_release_extras(b, &catch_values, &keep_at_merge, m, layouts);
         let args: Vec<Value> = merge_names
             .iter()
             .flat_map(|name| catch_values[name].0.iter().copied())
@@ -2241,7 +2294,7 @@ fn lower_branch(
                 let target = loops.last_mut().expect("checked loop control has a target");
                 target.has_stop = true;
                 let keep = target.keep.clone();
-                emit_release_extras_with_layouts(b, values, &keep, m, layouts);
+                emit_release_extras(b, values, &keep, m, layouts);
                 let args = loop_args(target);
                 b.ins().jump(target.exit, &args);
                 return LowerFlow::LoopJump;
@@ -2249,7 +2302,7 @@ fn lower_branch(
             Stmt::Skip => {
                 let target = loops.last().expect("checked loop control has a target");
                 let keep = target.keep.clone();
-                emit_release_extras_with_layouts(b, values, &keep, m, layouts);
+                emit_release_extras(b, values, &keep, m, layouts);
                 let args = loop_args(target);
                 b.ins().jump(target.continue_to, &args);
                 return LowerFlow::LoopJump;
@@ -2258,7 +2311,7 @@ fn lower_branch(
                 name, ty, value, ..
             } => {
                 let lowered = lower_binding(b, value, ty.as_ref(), values, ids, m, layouts);
-                emit_retain_borrowed_with_layouts(b, value, &lowered.0, &lowered.1, m, layouts);
+                emit_retain_borrowed(b, value, &lowered.0, &lowered.1, m, layouts);
                 values.insert(name.clone(), lowered);
                 shadowed.insert(name.clone());
                 for target in &mut *loops {
@@ -2274,9 +2327,9 @@ fn lower_branch(
             }
             Stmt::Assign { name, value, .. } => {
                 let lowered = lower(b, value, values, ids, m, layouts);
-                emit_retain_borrowed_with_layouts(b, value, &lowered.0, &lowered.1, m, layouts);
+                emit_retain_borrowed(b, value, &lowered.0, &lowered.1, m, layouts);
                 if let Some((old, old_ty)) = values.get(name) {
-                    emit_release_one_with_layouts(b, old, old_ty, m, layouts);
+                    emit_release_one(b, old, old_ty, m, layouts);
                 }
                 if !shadowed.contains(name) {
                     record_assignment(loops, name, &lowered.0);
@@ -2298,7 +2351,9 @@ fn lower_branch(
             }
             Stmt::Expr(value) => {
                 let lowered = lower(b, value, values, ids, m, layouts);
-                release_temporary_with_layouts(b, value, &lowered.0, &lowered.1, m, layouts);
+                if is_owned(value) {
+                    emit_release_one(b, &lowered.0, &lowered.1, m, layouts);
+                }
             }
             Stmt::Panic { value, span } => {
                 emit_panic(b, value, values, ids, m, layouts, *span);
@@ -2523,7 +2578,7 @@ fn lower_for_in(
         }
     }
     let (iter_values, iterable_type) = lower(b, iterable, values, ids, m, layouts);
-    emit_retain_borrowed_with_layouts(b, iterable, &iter_values, &iterable_type, m, layouts);
+    emit_retain_borrowed(b, iterable, &iter_values, &iterable_type, m, layouts);
     // Each loop's hidden iterator and index are named by nesting depth, so an
     // inner loop neither overwrites nor removes its enclosing loop's.
     let depth = values.keys().filter(|name| name.starts_with("__xenith_iter")).count();
@@ -2627,7 +2682,7 @@ fn lower_for_in(
     );
     if flow != LowerFlow::Returns {
         if let Some((iter_values, iter_type)) = values.get(&iter_name) {
-            emit_release_one_with_layouts(b, iter_values, iter_type, m, layouts);
+            emit_release_one(b, iter_values, iter_type, m, layouts);
         }
     }
     values.remove(&iter_name);
@@ -2663,7 +2718,7 @@ fn lower_for(
     let init_name = match init {
         Stmt::Let { name, value, .. } => {
             let lowered = lower(b, value, &for_values, ids, m, layouts);
-            emit_retain_borrowed_with_layouts(b, value, &lowered.0, &lowered.1, m, layouts);
+            emit_retain_borrowed(b, value, &lowered.0, &lowered.1, m, layouts);
             for_values.insert(name.clone(), lowered);
             name.clone()
         }
@@ -2688,7 +2743,7 @@ fn lower_for(
     );
     if flow == LowerFlow::FallsThrough {
         if let Some((lanes, ty)) = for_values.get(&init_name) {
-            emit_release_one_with_layouts(b, lanes, ty, m, layouts);
+            emit_release_one(b, lanes, ty, m, layouts);
         }
     }
     for name in outer_names {
@@ -2800,7 +2855,7 @@ fn lower_while(
             .cloned()
             .chain(names.iter().cloned())
             .collect();
-        emit_release_extras_with_layouts(b, &loop_values, &keep, m, layouts);
+        emit_release_extras(b, &loop_values, &keep, m, layouts);
         let next: Vec<Value> = names
             .iter()
             .flat_map(|name| loop_values[name].0.iter().copied())
@@ -2931,7 +2986,7 @@ fn lower_if(
                 .cloned()
                 .chain(names.iter().cloned())
                 .collect();
-            emit_release_extras_with_layouts(b, &branch_values, &keep, m, layouts);
+            emit_release_extras(b, &branch_values, &keep, m, layouts);
             let args: Vec<Value> = names
                 .iter()
                 .flat_map(|name| branch_values[name].0.iter().copied())
@@ -3029,7 +3084,9 @@ fn lower(
 ) -> (Vec<Value>, Type) {
     let raises = unchecked_raises();
     let offset = ERROR_OFFSET.with(|offset| offset.get());
+    let operands = held();
     let lowered = lower_inner(b, expression, values, ids, m, layouts);
+    release_operands(b, operands, m, layouts);
     ERROR_OFFSET.with(|current| current.set(offset));
     let checks = match unlocated(expression) {
         Expr::Call { .. }
@@ -3050,6 +3107,22 @@ fn lower(
         emit_error_check(b, values, Some((&lowered.0, &lowered.1)), m, layouts);
         UNCHECKED_RAISES.with(|unchecked| unchecked.set(raises));
     }
+    lowered
+}
+
+/// Lowers a part of a new value, or an argument of a function, which releases its
+/// parameters. It is held for errors until the caller takes it.
+fn lower_part(
+    b: &mut FunctionBuilder,
+    argument: &Expr,
+    values: &Values,
+    ids: &HashMap<String, (FuncId, Type)>,
+    m: &mut ObjectModule,
+    layouts: &HashMap<String, StructLayout>,
+) -> (Vec<Value>, Type) {
+    let lowered = lower(b, argument, values, ids, m, layouts);
+    emit_retain_borrowed(b, argument, &lowered.0, &lowered.1, m, layouts);
+    hold(&lowered, layouts);
     lowered
 }
 
@@ -3121,18 +3194,12 @@ fn lower_inner(
                 .and_then(|variants| variants.iter().position(|(name, _)| name == variant))
                 .expect("checked enum variant") as i64;
             let mut values = vec![b.ins().iconst(types::I32, tag)];
+            let operands = held();
             for argument in arguments {
-                let (argument_values, argument_type) = lower(b, argument, v, ids, m, l);
-                emit_retain_borrowed_with_layouts(
-                    b,
-                    argument,
-                    &argument_values,
-                    &argument_type,
-                    m,
-                    l,
-                );
+                let (argument_values, argument_type) = lower_part(b, argument, v, ids, m, l);
                 values.extend(encode_enum_payload(b, &argument_values, &argument_type, l));
             }
+            take_held(operands);
             let expected = flat(&Type::Named(enum_name.clone()), l);
             for _ in expected.into_iter().skip(values.len()) {
                 values.push(b.ins().iconst(types::I64, 0));
@@ -3140,7 +3207,8 @@ fn lower_inner(
             (values, Type::Named(enum_name.clone()))
         }
         Expr::Match { subject, arms } => {
-            let (subject_values, Type::Named(enum_name)) = lower(b, subject, v, ids, m, l) else {
+            let (subject_values, Type::Named(enum_name)) = lower_operand(b, subject, v, ids, m, l)
+            else {
                 unreachable!()
             };
             let merge = b.create_block();
@@ -3207,12 +3275,18 @@ fn lower_inner(
                         &payload_type,
                         l,
                     );
+                    // An error in the arm releases all of its variables.
+                    adjust_managed_value(b, &decoded, &payload_type, true, m, l);
                     arm_values.insert(binding.clone(), (decoded, payload_type));
                 }
                 let (body, body_type) = lower(b, &arm.body, &arm_values, ids, m, l);
                 // What a match gives is a new value, while an arm like
                 // `Some(list) => list` only borrows from the subject.
-                emit_retain_borrowed_with_layouts(b, &arm.body, &body, &body_type, m, l);
+                emit_retain_borrowed(b, &arm.body, &body, &body_type, m, l);
+                if let Some(binding) = &arm.binding {
+                    let (lanes, ty) = &arm_values[binding];
+                    emit_release_one(b, lanes, ty, m, l);
+                }
                 if result_type.is_none() {
                     for ty in flat(&body_type, l) {
                         b.append_block_param(merge, ty);
@@ -3230,76 +3304,71 @@ fn lower_inner(
         Expr::Tuple(elements) => {
             let mut values = Vec::new();
             let mut types = Vec::new();
+            let operands = held();
             for element in elements {
-                let (element_values, element_type) = lower(b, element, v, ids, m, l);
-                emit_retain_borrowed_with_layouts(b, element, &element_values, &element_type, m, l);
+                let (element_values, element_type) = lower_part(b, element, v, ids, m, l);
                 values.extend(element_values);
                 types.push(element_type);
             }
+            take_held(operands);
             (values, Type::Tuple(types))
         }
         Expr::Interpolated(parts, span) => {
             locate_errors(*span);
-            let mut current = lower(b, &Expr::String(String::new()), v, ids, m, l).0;
-            for part in parts {
-                let next = match part {
+            let pieces = StackSlotData::new(
+                StackSlotKind::ExplicitSlot,
+                (parts.len() as u32 * 16).max(16),
+                3,
+            );
+            let pieces = b.create_sized_stack_slot(pieces);
+            let pieces = b.ins().stack_addr(types::I64, pieces, 0);
+            for (index, part) in parts.iter().enumerate() {
+                let piece = match part {
                     InterpolationPart::Text(text) => {
                         lower(b, &Expr::String(text.clone()), v, ids, m, l).0
                     }
                     InterpolationPart::Expr(inner) => {
-                        let (value, value_type) = lower(b, inner, v, ids, m, l);
+                        let (value, value_type) = lower_operand(b, inner, v, ids, m, l);
                         interpolation_text(b, &value, &value_type, v, ids, m, l)
                     }
                 };
-                let ptr_slot = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let len_slot = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let ptr_out = b.ins().stack_addr(types::I64, ptr_slot, 0);
-                let len_out = b.ins().stack_addr(types::I64, len_slot, 0);
-                runtime_call(
-                    b,
-                    m,
-                    "xenith_string_concat",
-                    vec![AbiParam::new(types::I64); 6],
-                    vec![],
-                    &[current[0], current[1], next[0], next[1], ptr_out, len_out],
-                );
-                current = vec![
-                    b.ins().load(types::I64, MemFlags::new(), ptr_out, 0),
-                    b.ins().load(types::I64, MemFlags::new(), len_out, 0),
-                ];
+                let place = index as i32 * 16;
+                b.ins().store(MemFlags::new(), piece[0], pieces, place);
+                b.ins().store(MemFlags::new(), piece[1], pieces, place + 8);
             }
-            (current, Type::String)
+            let out = StackSlotData::new(StackSlotKind::ExplicitSlot, 16, 3);
+            let out = b.create_sized_stack_slot(out);
+            let pointer = b.ins().stack_addr(types::I64, out, 0);
+            let length = b.ins().stack_addr(types::I64, out, 8);
+            let count = b.ins().iconst(types::I64, parts.len() as i64);
+            runtime_call(
+                b,
+                m,
+                "xenith_string_join",
+                vec![AbiParam::new(types::I64); 4],
+                vec![],
+                &[pieces, count, pointer, length],
+            );
+            let joined =
+                [pointer, length].map(|lane| b.ins().load(types::I64, MemFlags::new(), lane, 0));
+            (joined.to_vec(), Type::String)
         }
         Expr::String(value) => {
-            let id = m
-                .declare_data(
-                    &format!(
-                        "xenith_string_{}",
-                        STRING_ID.fetch_add(1, Ordering::Relaxed)
-                    ),
-                    Linkage::Local,
-                    true,
-                    false,
-                )
-                .map_err(|e| NativeError::not_implemented(e.to_string()))
-                .expect("string declaration");
-            let mut data = DataDescription::new();
-            data.define(value.as_bytes().to_vec().into_boxed_slice());
-            m.define_data(id, &data)
-                .map_err(|e| NativeError::not_implemented(e.to_string()))
-                .expect("string definition");
+            // A header of zeros comes first, so the runtime leaves the text alone.
+            let id = constant_data(m, "string", |_, data| {
+                data.define(
+                    [&[0; TEXT_HEADER as usize], value.as_bytes()]
+                        .concat()
+                        .into(),
+                );
+                data.set_align(8);
+            })
+            .expect("string definition");
             let global = m.declare_data_in_func(id, b.func);
-            let pointer = b
+            let data = b
                 .ins()
                 .symbol_value(m.target_config().pointer_type(), global);
+            let pointer = b.ins().iadd_imm(data, TEXT_HEADER);
             let length = b.ins().iconst(types::I64, value.len() as i64);
             (vec![pointer, length], Type::String)
         }
@@ -3336,21 +3405,10 @@ fn lower_inner(
                 vec![AbiParam::new(types::I64)],
                 &[length, width_value],
             )[0];
-            let managed_descriptor = if managed_descriptor_supported(&element_type, l) {
-                let (offsets, kinds, count) = managed_lane_metadata(b, &element_type, l);
-                let count_value = b.ins().iconst(types::I64, count);
-                let _ = runtime_call(
-                    b,
-                    m,
-                    "xenith_list_set_managed_descriptor",
-                    vec![AbiParam::new(types::I64); 4],
-                    vec![],
-                    &[raw, count_value, offsets, kinds],
-                );
-                true
-            } else {
-                false
-            };
+            let list = Type::List(Box::new(element_type.clone()));
+            describe_elements(b, m, raw, &element_type, l);
+            let operands = held();
+            hold(&(vec![raw], list.clone()), l);
             for (offset, element) in elements.iter().enumerate() {
                 let offset_value = b.ins().iconst(types::I64, offset as i64);
                 let pointer = runtime_call(
@@ -3363,15 +3421,14 @@ fn lower_inner(
                 )[0];
                 let values = lower(b, element, v, ids, m, l).0;
                 let element_type_ref = infer_lowered_type(element, v, ids, l);
-                if managed_descriptor {
-                    emit_retain_borrowed_with_layouts(b, element, &values, &element_type_ref, m, l);
-                }
+                emit_retain_borrowed(b, element, &values, &element_type_ref, m, l);
                 for (value, (_, field_offset)) in values.into_iter().zip(lanes.iter()) {
                     b.ins()
                         .store(MemFlags::new(), value, pointer, *field_offset);
                 }
             }
-            (vec![raw], Type::List(Box::new(element_type)))
+            take_held(operands);
+            (vec![raw], list)
         }
         Expr::Map(pairs, span) => {
             locate_errors(*span);
@@ -3393,28 +3450,17 @@ fn lower_inner(
                 vec![AbiParam::new(types::I64)],
                 &[length, width_value],
             )[0];
-            let managed_descriptor = if managed_descriptor_supported(&value_type, l) {
-                let (offsets, kinds, count) = managed_lane_metadata(b, &value_type, l);
-                let count_value = b.ins().iconst(types::I64, count);
-                let _ = runtime_call(
-                    b,
-                    m,
-                    "xenith_map_set_managed_descriptor",
-                    vec![AbiParam::new(types::I64); 4],
-                    vec![],
-                    &[raw, count_value, offsets, kinds],
-                );
-                true
-            } else {
-                false
-            };
+            let map = Type::Map(Box::new(key_type), Box::new(value_type.clone()));
+            describe_elements(b, m, raw, &value_type, l);
+            let operands = held();
+            hold(&(vec![raw], map.clone()), l);
             let mut entries = pairs.clone();
             entries.sort_by_key(|(key, _)| match unlocated(key) {
                 Expr::String(value) => value.clone(),
                 _ => String::new(),
             });
             for (slot, (key, value)) in entries.iter().enumerate() {
-                let key = lower(b, key, v, ids, m, l).0;
+                let key = lower_operand(b, key, v, ids, m, l).0;
                 let slot = b.ins().iconst(types::I64, slot as i64);
                 let buffer = b.create_sized_stack_slot(StackSlotData::new(
                     StackSlotKind::ExplicitSlot,
@@ -3425,16 +3471,8 @@ fn lower_inner(
                     .ins()
                     .stack_addr(m.target_config().pointer_type(), buffer, 0);
                 let value_lowered = lower(b, value, v, ids, m, l);
-                if managed_descriptor {
-                    emit_retain_borrowed_with_layouts(
-                        b,
-                        value,
-                        &value_lowered.0,
-                        &value_lowered.1,
-                        m,
-                        l,
-                    );
-                }
+                let (item, item_type) = &value_lowered;
+                emit_retain_borrowed(b, value, item, item_type, m, l);
                 for (item, (_, field_offset)) in value_lowered.0.into_iter().zip(lanes.iter()) {
                     b.ins().store(MemFlags::new(), item, pointer, *field_offset);
                 }
@@ -3453,10 +3491,9 @@ fn lower_inner(
                     &[raw, slot, key[0], key[1], pointer],
                 );
             }
-            (
-                vec![raw],
-                Type::Map(Box::new(key_type), Box::new(value_type)),
-            )
+            release_operands(b, operands + 1, m, l);
+            take_held(operands);
+            (vec![raw], map)
         }
         Expr::Neg(value) => {
             let (values, ty) = lower(b, value, v, ids, m, l);
@@ -3480,7 +3517,7 @@ fn lower_inner(
                 let (values, ty) = lower(b, branch, v, ids, m, l);
                 // Like a match arm, a value that only borrows is retained, so
                 // `? :` always gives a new value.
-                emit_retain_borrowed_with_layouts(b, branch, &values, &ty, m, l);
+                emit_retain_borrowed(b, branch, &values, &ty, m, l);
                 if result_type.is_none() {
                     for lane in flat(&ty, l) {
                         b.append_block_param(merge, lane);
@@ -3568,22 +3605,11 @@ fn lower_inner(
                 &[capture_count],
             )[0];
             let mut slot_index = 0;
-            let mut managed_mask: i64 = 0;
+            let mut captured = Vec::new();
             for capture in capture_names.iter() {
-                if let Some(lane) = managed_lane(&v[capture].1) {
-                    let mask_slot = slot_index + lane;
-                    if mask_slot < 63 {
-                        managed_mask |= 1_i64 << mask_slot;
-                    }
-                    let _ = runtime_call(
-                        b,
-                        m,
-                        "xenith_retain",
-                        vec![AbiParam::new(m.target_config().pointer_type())],
-                        vec![],
-                        &[v[capture].0[lane]],
-                    );
-                }
+                let (values, ty) = &v[capture];
+                adjust_managed_value(b, values, ty, true, m, l);
+                captured.push(ty.clone());
                 for (lane_type, value) in flat(&v[capture].1, l).into_iter().zip(&v[capture].0) {
                     let stored = match lane_type {
                         lane if lane == types::I32 => b.ins().sextend(types::I64, *value),
@@ -3593,7 +3619,7 @@ fn lower_inner(
                         }
                         _ => *value,
                     };
-                    let slot = b.ins().iconst(types::I64, slot_index as i64);
+                    let slot = b.ins().iconst(types::I64, i64::from(slot_index));
                     let _ = runtime_call(
                         b,
                         m,
@@ -3609,15 +3635,19 @@ fn lower_inner(
                     slot_index += 1;
                 }
             }
-            let mask = b.ins().iconst(types::I64, managed_mask);
-            let _ = runtime_call(
-                b,
-                m,
-                "xenith_closure_set_mask",
-                vec![AbiParam::new(types::I64), AbiParam::new(types::I64)],
-                vec![],
-                &[env, mask],
-            );
+            let captured = references(&Type::Tuple(captured), l);
+            if !captured.is_empty() {
+                let offsets: Vec<i32> = (0..slot_index).map(|slot| slot * 8).collect();
+                let descriptor = descriptor(b, m, &captured, &offsets);
+                let _ = runtime_call(
+                    b,
+                    m,
+                    "xenith_closure_set_descriptor",
+                    vec![AbiParam::new(types::I64); 2],
+                    vec![],
+                    &[env, descriptor],
+                );
+            }
             (
                 vec![b.ins().func_addr(types::I64, callee), env],
                 Type::Function(
@@ -3631,6 +3661,7 @@ fn lower_inner(
         }
         Expr::StructLiteral { name, fields } => {
             let mut out = vec![];
+            let operands = held();
             for (field, field_type) in &l[name].fields {
                 // Lowered against the field's type, so an empty list or map
                 // gets the field's element type.
@@ -3639,19 +3670,26 @@ fn lower_inner(
                 // The struct owns its fields: a value borrowed from a name
                 // or another struct gains a reference, as list elements and
                 // enum payloads do.
-                emit_retain_borrowed_with_layouts(b, value, &lowered.0, &lowered.1, m, l);
+                emit_retain_borrowed(b, value, &lowered.0, &lowered.1, m, l);
+                hold(&lowered, l);
                 out.extend(lowered.0);
             }
+            take_held(operands);
             (out, Type::Named(name.clone()))
         }
         Expr::Field { base, name } => {
-            let (a, t) = lower(b, base, v, ids, m, l);
+            let (a, t) = lower_operand(b, base, v, ids, m, l);
             let Type::Named(s) = t else { unreachable!() };
             let mut offset = 0;
             for (field, ty) in &l[&s].fields {
                 let width = flat(ty, l).len();
                 if field == name {
-                    return (a[offset..offset + width].to_vec(), ty.clone());
+                    let lanes = a[offset..offset + width].to_vec();
+                    // The rest of a temporary struct is released.
+                    if is_owned(base) {
+                        adjust_managed_value(b, &lanes, ty, true, m, l);
+                    }
+                    return (lanes, ty.clone());
                 }
                 offset += width;
             }
@@ -3659,11 +3697,11 @@ fn lower_inner(
         }
         Expr::Index { base, index, span } => {
             locate_errors(*span);
-            let (raw, collection_type) = lower(b, base, v, ids, m, l);
-            let base_is_owned = projection_is_owned(base);
+            let (raw, collection_type) = lower_operand(b, base, v, ids, m, l);
+            let base_is_owned = is_owned(base);
             let base_type = collection_type.clone();
             let index_expr = index.as_ref();
-            let index = lower(b, index_expr, v, ids, m, l).0;
+            let index = lower_operand(b, index_expr, v, ids, m, l).0;
             let (element_type, pointer) = match collection_type {
                 Type::List(element) => {
                     let width = return_layout(&element, l).0;
@@ -3704,18 +3742,16 @@ fn lower_inner(
                         offset += width;
                     }
                     let (element, offset) = selected.expect("checked tuple index");
-                    return (
-                        raw[offset..offset + flat(&element, l).len()].to_vec(),
-                        element,
-                    );
+                    let lanes = raw[offset..offset + flat(&element, l).len()].to_vec();
+                    if base_is_owned {
+                        adjust_managed_value(b, &lanes, &element, true, m, l);
+                    }
+                    return (lanes, element);
                 }
                 _ => unreachable!(),
             };
             if base_type == Type::Bytes {
                 let byte = b.ins().load(types::I8, MemFlags::new(), pointer, 0);
-                if base_is_owned {
-                    release_owned_temporary_with_layouts(b, base, &raw, &base_type, m, l);
-                }
                 return (vec![b.ins().uextend(types::I32, byte)], Type::I32);
             }
             let (_, lanes) = return_layout(&element_type, l);
@@ -3723,11 +3759,10 @@ fn lower_inner(
                 .into_iter()
                 .map(|(ty, offset)| b.ins().load(ty, MemFlags::new(), pointer, offset))
                 .collect();
-            // The collection is a temporary, released below, and it owns the
-            // references in its elements. The element taken out needs its own.
+            // The collection is a temporary and owns the references in its elements. The
+            // element taken out needs its own.
             if base_is_owned {
                 adjust_managed_value(b, &values, &element_type, true, m, l);
-                release_owned_temporary_with_layouts(b, base, &raw, &base_type, m, l);
             }
             (values, element_type)
         }
@@ -3738,8 +3773,8 @@ fn lower_inner(
         } => {
             locate_errors(*span);
             if name == "range" && !ids.contains_key(name) {
-                let (start, element) = lower(b, &arguments[0], v, ids, m, l);
-                let end = lower(b, &arguments[1], v, ids, m, l).0;
+                let (start, element) = lower_operand(b, &arguments[0], v, ids, m, l);
+                let end = lower_operand(b, &arguments[1], v, ids, m, l).0;
                 let (runtime, lane) = if element == Type::I64 {
                     ("xenith_list_range_i64", types::I64)
                 } else {
@@ -3756,7 +3791,7 @@ fn lower_inner(
                 return (vec![list], Type::List(Box::new(element)));
             }
             if super::check::conversion(name).is_some() && !ids.contains_key(name) {
-                let (value, source_type) = lower(b, &arguments[0], v, ids, m, l);
+                let (value, source_type) = lower_operand(b, &arguments[0], v, ids, m, l);
                 // Towards zero, and to the nearest integer that fits.
                 let whole = |b: &mut FunctionBuilder| b.ins().fcvt_to_sint_sat(types::I64, value[0]);
                 let (value, source_type) = match (name.as_str(), source_type) {
@@ -3786,8 +3821,8 @@ fn lower_inner(
                 };
             }
             if name == "__xenith_map_key" {
-                let (map, _) = lower(b, &arguments[0], v, ids, m, l);
-                let index_value = lower(b, &arguments[1], v, ids, m, l).0[0];
+                let (map, _) = lower_operand(b, &arguments[0], v, ids, m, l);
+                let index_value = lower_operand(b, &arguments[1], v, ids, m, l).0[0];
                 let index = b.ins().sextend(types::I64, index_value);
                 let pointer = runtime_call(
                     b,
@@ -3808,7 +3843,7 @@ fn lower_inner(
                 return (vec![pointer, length], Type::String);
             }
             if name == "fs_read" {
-                let path = lower(b, &arguments[0], v, ids, m, l).0;
+                let path = lower_operand(b, &arguments[0], v, ids, m, l).0;
                 let data_ptr = b.create_sized_stack_slot(StackSlotData::new(
                     StackSlotKind::ExplicitSlot,
                     8,
@@ -3856,8 +3891,8 @@ fn lower_inner(
                 );
             }
             if name == "fs_write" {
-                let path = lower(b, &arguments[0], v, ids, m, l).0;
-                let data = lower(b, &arguments[1], v, ids, m, l).0;
+                let path = lower_operand(b, &arguments[0], v, ids, m, l).0;
+                let data = lower_operand(b, &arguments[1], v, ids, m, l).0;
                 let error_ptr = b.create_sized_stack_slot(StackSlotData::new(
                     StackSlotKind::ExplicitSlot,
                     8,
@@ -3893,8 +3928,8 @@ fn lower_inner(
                 );
             }
             if name == "fs_append" {
-                let path = lower(b, &arguments[0], v, ids, m, l).0;
-                let data = lower(b, &arguments[1], v, ids, m, l).0;
+                let path = lower_operand(b, &arguments[0], v, ids, m, l).0;
+                let data = lower_operand(b, &arguments[1], v, ids, m, l).0;
                 let error_ptr = b.create_sized_stack_slot(StackSlotData::new(
                     StackSlotKind::ExplicitSlot,
                     8,
@@ -3930,8 +3965,8 @@ fn lower_inner(
                 );
             }
             if name == "fs_write_bytes" || name == "fs_append_bytes" {
-                let path = lower(b, &arguments[0], v, ids, m, l).0;
-                let data = lower(b, &arguments[1], v, ids, m, l).0;
+                let path = lower_operand(b, &arguments[0], v, ids, m, l).0;
+                let data = lower_operand(b, &arguments[1], v, ids, m, l).0;
                 let error_ptr = b.create_sized_stack_slot(StackSlotData::new(
                     StackSlotKind::ExplicitSlot,
                     8,
@@ -3971,7 +4006,7 @@ fn lower_inner(
                 );
             }
             if name == "fs_read_bytes" {
-                let path = lower(b, &arguments[0], v, ids, m, l).0;
+                let path = lower_operand(b, &arguments[0], v, ids, m, l).0;
                 let data_ptr = b.create_sized_stack_slot(StackSlotData::new(
                     StackSlotKind::ExplicitSlot,
                     8,
@@ -4012,7 +4047,7 @@ fn lower_inner(
                 );
             }
             if name == "fs_remove" {
-                let path = lower(b, &arguments[0], v, ids, m, l).0;
+                let path = lower_operand(b, &arguments[0], v, ids, m, l).0;
                 let error_ptr = b.create_sized_stack_slot(StackSlotData::new(
                     StackSlotKind::ExplicitSlot,
                     8,
@@ -4046,7 +4081,7 @@ fn lower_inner(
                 );
             }
             if name == "fs_create_dir" || name == "fs_remove_dir" {
-                let path = lower(b, &arguments[0], v, ids, m, l).0;
+                let path = lower_operand(b, &arguments[0], v, ids, m, l).0;
                 let error_ptr = b.create_sized_stack_slot(StackSlotData::new(
                     StackSlotKind::ExplicitSlot,
                     8,
@@ -4085,7 +4120,7 @@ fn lower_inner(
                 );
             }
             if name == "fs_list" {
-                let path = lower(b, &arguments[0], v, ids, m, l).0;
+                let path = lower_operand(b, &arguments[0], v, ids, m, l).0;
                 let data_ptr = b.create_sized_stack_slot(StackSlotData::new(
                     StackSlotKind::ExplicitSlot,
                     8,
@@ -4126,7 +4161,7 @@ fn lower_inner(
                 );
             }
             if name == "fs_exists" || name == "fs_is_file" || name == "fs_is_dir" {
-                let path = lower(b, &arguments[0], v, ids, m, l).0;
+                let path = lower_operand(b, &arguments[0], v, ids, m, l).0;
                 let runtime_name = match name.as_str() {
                     "fs_exists" => "xenith_fs_exists",
                     "fs_is_file" => "xenith_fs_is_file",
@@ -4143,7 +4178,7 @@ fn lower_inner(
                 return (vec![value], Type::Bool);
             }
             if name == "fs_size" {
-                let path = lower(b, &arguments[0], v, ids, m, l).0;
+                let path = lower_operand(b, &arguments[0], v, ids, m, l).0;
                 let size = b.create_sized_stack_slot(StackSlotData::new(
                     StackSlotKind::ExplicitSlot,
                     8,
@@ -4184,7 +4219,7 @@ fn lower_inner(
                 );
             }
             if name == "env_get" {
-                let key = lower(b, &arguments[0], v, ids, m, l).0;
+                let key = lower_operand(b, &arguments[0], v, ids, m, l).0;
                 let value_ptr = b.create_sized_stack_slot(StackSlotData::new(
                     StackSlotKind::ExplicitSlot,
                     8,
@@ -4225,7 +4260,7 @@ fn lower_inner(
                 );
             }
             if name == "config_load" {
-                let path = lower(b, &arguments[0], v, ids, m, l).0;
+                let path = lower_operand(b, &arguments[0], v, ids, m, l).0;
                 let value = runtime_call(
                     b,
                     m,
@@ -4237,8 +4272,8 @@ fn lower_inner(
                 return (vec![value], Type::I64);
             }
             if name == "config_get_string" || name == "config_required" {
-                let config = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let key = lower(b, &arguments[1], v, ids, m, l).0;
+                let config = lower_operand(b, &arguments[0], v, ids, m, l).0[0];
+                let key = lower_operand(b, &arguments[1], v, ids, m, l).0;
                 let value_ptr = b.create_sized_stack_slot(StackSlotData::new(
                     StackSlotKind::ExplicitSlot,
                     8,
@@ -4250,7 +4285,7 @@ fn lower_inner(
                     3,
                 ));
                 if name == "config_get_string" {
-                    let fallback = lower(b, &arguments[2], v, ids, m, l).0;
+                    let fallback = lower_operand(b, &arguments[2], v, ids, m, l).0;
                     let args = [
                         config,
                         key[0],
@@ -4296,9 +4331,9 @@ fn lower_inner(
                 );
             }
             if name == "config_get_i32" || name == "config_get_i64" || name == "config_get_bool" {
-                let config = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let key = lower(b, &arguments[1], v, ids, m, l).0;
-                let fallback = lower(b, &arguments[2], v, ids, m, l).0[0];
+                let config = lower_operand(b, &arguments[0], v, ids, m, l).0[0];
+                let key = lower_operand(b, &arguments[1], v, ids, m, l).0;
+                let fallback = lower_operand(b, &arguments[2], v, ids, m, l).0[0];
                 let (runtime_name, result_type) = match name.as_str() {
                     "config_get_i32" => ("xenith_config_get_i32", types::I32),
                     "config_get_i64" => ("xenith_config_get_i64", types::I64),
@@ -4327,7 +4362,7 @@ fn lower_inner(
                 return (vec![value], result);
             }
             if name == "config_close" {
-                let config = lower(b, &arguments[0], v, ids, m, l).0[0];
+                let config = lower_operand(b, &arguments[0], v, ids, m, l).0[0];
                 let _ = runtime_call(
                     b,
                     m,
@@ -4339,8 +4374,8 @@ fn lower_inner(
                 return (vec![b.ins().iconst(types::I8, 0)], Type::Null);
             }
             if name == "tcp_bind" {
-                let address = lower(b, &arguments[0], v, ids, m, l).0;
-                let backlog = lower(b, &arguments[1], v, ids, m, l).0[0];
+                let address = lower_operand(b, &arguments[0], v, ids, m, l).0;
+                let backlog = lower_operand(b, &arguments[1], v, ids, m, l).0[0];
                 let value = runtime_call(
                     b,
                     m,
@@ -4365,7 +4400,7 @@ fn lower_inner(
                 return (vec![value], Type::I64);
             }
             if name == "time_sleep_millis" {
-                let milliseconds = lower(b, &arguments[0], v, ids, m, l).0[0];
+                let milliseconds = lower_operand(b, &arguments[0], v, ids, m, l).0[0];
                 let _ = runtime_call(
                     b,
                     m,
@@ -4377,8 +4412,8 @@ fn lower_inner(
                 return (vec![b.ins().iconst(types::I8, 0)], Type::Null);
             }
             if name == "random_integer" {
-                let minimum = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let maximum = lower(b, &arguments[1], v, ids, m, l).0[0];
+                let minimum = lower_operand(b, &arguments[0], v, ids, m, l).0[0];
+                let maximum = lower_operand(b, &arguments[1], v, ids, m, l).0[0];
                 let value = runtime_call(
                     b,
                     m,
@@ -4390,7 +4425,7 @@ fn lower_inner(
                 return (vec![value], Type::I64);
             }
             if name == "random_bytes" {
-                let length = lower(b, &arguments[0], v, ids, m, l).0[0];
+                let length = lower_operand(b, &arguments[0], v, ids, m, l).0[0];
                 let value = runtime_call(
                     b,
                     m,
@@ -4402,7 +4437,7 @@ fn lower_inner(
                 return (vec![value], Type::Bytes);
             }
             if name == "tcp_accept" {
-                let listener = lower(b, &arguments[0], v, ids, m, l).0[0];
+                let listener = lower_operand(b, &arguments[0], v, ids, m, l).0[0];
                 let value = runtime_call(
                     b,
                     m,
@@ -4414,8 +4449,8 @@ fn lower_inner(
                 return (vec![value], Type::I64);
             }
             if name == "tcp_read" {
-                let connection = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let maximum = lower(b, &arguments[1], v, ids, m, l).0[0];
+                let connection = lower_operand(b, &arguments[0], v, ids, m, l).0[0];
+                let maximum = lower_operand(b, &arguments[1], v, ids, m, l).0[0];
                 let data_ptr = b.create_sized_stack_slot(StackSlotData::new(
                     StackSlotKind::ExplicitSlot,
                     8,
@@ -4456,8 +4491,8 @@ fn lower_inner(
                 );
             }
             if name == "tcp_write" {
-                let connection = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let body = lower(b, &arguments[1], v, ids, m, l).0;
+                let connection = lower_operand(b, &arguments[0], v, ids, m, l).0[0];
+                let body = lower_operand(b, &arguments[1], v, ids, m, l).0;
                 let error_ptr = b.create_sized_stack_slot(StackSlotData::new(
                     StackSlotKind::ExplicitSlot,
                     8,
@@ -4491,7 +4526,7 @@ fn lower_inner(
                 );
             }
             if name == "tcp_close" {
-                let connection = lower(b, &arguments[0], v, ids, m, l).0[0];
+                let connection = lower_operand(b, &arguments[0], v, ids, m, l).0[0];
                 let _ = runtime_call(
                     b,
                     m,
@@ -4503,7 +4538,7 @@ fn lower_inner(
                 return (vec![b.ins().iconst(types::I8, 0)], Type::Null);
             }
             if name == "tcp_connect" {
-                let address = lower(b, &arguments[0], v, ids, m, l).0;
+                let address = lower_operand(b, &arguments[0], v, ids, m, l).0;
                 let value = runtime_call(
                     b,
                     m,
@@ -4515,9 +4550,9 @@ fn lower_inner(
                 return (vec![value], Type::I64);
             }
             if name == "tcp_timeout" {
-                let connection = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let read_ms = lower(b, &arguments[1], v, ids, m, l).0[0];
-                let write_ms = lower(b, &arguments[2], v, ids, m, l).0[0];
+                let connection = lower_operand(b, &arguments[0], v, ids, m, l).0[0];
+                let read_ms = lower_operand(b, &arguments[1], v, ids, m, l).0[0];
+                let write_ms = lower_operand(b, &arguments[2], v, ids, m, l).0[0];
                 let error_ptr = b.create_sized_stack_slot(StackSlotData::new(
                     StackSlotKind::ExplicitSlot,
                     8,
@@ -4552,7 +4587,7 @@ fn lower_inner(
                 );
             }
             if name == "tcp_local" || name == "tcp_peer" {
-                let connection = lower(b, &arguments[0], v, ids, m, l).0[0];
+                let connection = lower_operand(b, &arguments[0], v, ids, m, l).0[0];
                 let output_ptr = b.create_sized_stack_slot(StackSlotData::new(
                     StackSlotKind::ExplicitSlot,
                     8,
@@ -4601,8 +4636,8 @@ fn lower_inner(
                 return (vec![value], Type::I64);
             }
             if name == "tcp_watch" || name == "tcp_unwatch" {
-                let poller = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let socket = lower(b, &arguments[1], v, ids, m, l).0[0];
+                let poller = lower_operand(b, &arguments[0], v, ids, m, l).0[0];
+                let socket = lower_operand(b, &arguments[1], v, ids, m, l).0[0];
                 let symbol = if name == "tcp_watch" {
                     "xenith_tcp_watch"
                 } else {
@@ -4619,9 +4654,9 @@ fn lower_inner(
                 return (vec![b.ins().iconst(types::I8, 0)], Type::Null);
             }
             if name == "tcp_ready" {
-                let poller = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let maximum = lower(b, &arguments[1], v, ids, m, l).0[0];
-                let timeout_ms = lower(b, &arguments[2], v, ids, m, l).0[0];
+                let poller = lower_operand(b, &arguments[0], v, ids, m, l).0[0];
+                let maximum = lower_operand(b, &arguments[1], v, ids, m, l).0[0];
+                let timeout_ms = lower_operand(b, &arguments[2], v, ids, m, l).0[0];
                 let raw = runtime_call(
                     b,
                     m,
@@ -4633,7 +4668,7 @@ fn lower_inner(
                 return (vec![raw], Type::List(Box::new(Type::I64)));
             }
             if name == "json_validate" || name == "json_escape" {
-                let value = lower(b, &arguments[0], v, ids, m, l).0;
+                let value = lower_operand(b, &arguments[0], v, ids, m, l).0;
                 if name == "json_validate" {
                     let error_ptr = b.create_sized_stack_slot(StackSlotData::new(
                         StackSlotKind::ExplicitSlot,
@@ -4702,7 +4737,7 @@ fn lower_inner(
                 }
             }
             if name == "json_format" {
-                let body = lower(b, &arguments[0], v, ids, m, l).0;
+                let body = lower_operand(b, &arguments[0], v, ids, m, l).0;
                 let output = b.create_sized_stack_slot(StackSlotData::new(
                     StackSlotKind::ExplicitSlot,
                     8,
@@ -4786,9 +4821,9 @@ fn lower_inner(
                 );
             }
             if name == "json_object_set" {
-                let value = lower(b, &arguments[0], v, ids, m, l).0;
-                let key = lower(b, &arguments[1], v, ids, m, l).0;
-                let child = lower(b, &arguments[2], v, ids, m, l).0;
+                let value = lower_operand(b, &arguments[0], v, ids, m, l).0;
+                let key = lower_operand(b, &arguments[1], v, ids, m, l).0;
+                let child = lower_operand(b, &arguments[2], v, ids, m, l).0;
                 let output = b.create_sized_stack_slot(StackSlotData::new(
                     StackSlotKind::ExplicitSlot,
                     8,
@@ -4845,7 +4880,7 @@ fn lower_inner(
                 || name == "json_array_set"
                 || name == "json_array_remove"
             {
-                let value = lower(b, &arguments[0], v, ids, m, l).0;
+                let value = lower_operand(b, &arguments[0], v, ids, m, l).0;
                 let output = b.create_sized_stack_slot(StackSlotData::new(
                     StackSlotKind::ExplicitSlot,
                     8,
@@ -4868,17 +4903,17 @@ fn lower_inner(
                 ));
                 let mut args = vec![value[0], value[1]];
                 if name == "json_object_remove" {
-                    let key = lower(b, &arguments[1], v, ids, m, l).0;
+                    let key = lower_operand(b, &arguments[1], v, ids, m, l).0;
                     args.extend([key[0], key[1]]);
                 } else if name == "json_array_append" {
-                    let child = lower(b, &arguments[1], v, ids, m, l).0;
+                    let child = lower_operand(b, &arguments[1], v, ids, m, l).0;
                     args.extend([child[0], child[1]]);
                 } else if name == "json_array_set" {
-                    let index = lower(b, &arguments[1], v, ids, m, l).0[0];
-                    let child = lower(b, &arguments[2], v, ids, m, l).0;
+                    let index = lower_operand(b, &arguments[1], v, ids, m, l).0[0];
+                    let child = lower_operand(b, &arguments[2], v, ids, m, l).0;
                     args.extend([index, child[0], child[1]]);
                 } else if name == "json_array_remove" {
-                    let index = lower(b, &arguments[1], v, ids, m, l).0[0];
+                    let index = lower_operand(b, &arguments[1], v, ids, m, l).0[0];
                     args.push(index);
                 }
                 args.extend([
@@ -4918,7 +4953,7 @@ fn lower_inner(
                 );
             }
             if name == "json_size" {
-                let value = lower(b, &arguments[0], v, ids, m, l).0;
+                let value = lower_operand(b, &arguments[0], v, ids, m, l).0;
                 let output = b.create_sized_stack_slot(StackSlotData::new(
                     StackSlotKind::ExplicitSlot,
                     8,
@@ -4959,7 +4994,7 @@ fn lower_inner(
                 );
             }
             if name == "json_float" {
-                let value = lower(b, &arguments[0], v, ids, m, l).0;
+                let value = lower_operand(b, &arguments[0], v, ids, m, l).0;
                 let output = b.create_sized_stack_slot(StackSlotData::new(
                     StackSlotKind::ExplicitSlot,
                     8,
@@ -5000,7 +5035,7 @@ fn lower_inner(
                 );
             }
             if name == "json_float_text" {
-                let value = lower(b, &arguments[0], v, ids, m, l).0[0];
+                let value = lower_operand(b, &arguments[0], v, ids, m, l).0[0];
                 let output = b.create_sized_stack_slot(StackSlotData::new(
                     StackSlotKind::ExplicitSlot,
                     8,
@@ -5053,7 +5088,7 @@ fn lower_inner(
                 );
             }
             if name == "json_kind" {
-                let value = lower(b, &arguments[0], v, ids, m, l).0;
+                let value = lower_operand(b, &arguments[0], v, ids, m, l).0;
                 let output = b.create_sized_stack_slot(StackSlotData::new(
                     StackSlotKind::ExplicitSlot,
                     8,
@@ -5101,8 +5136,8 @@ fn lower_inner(
                 );
             }
             if name == "json_get" {
-                let value = lower(b, &arguments[0], v, ids, m, l).0;
-                let key = lower(b, &arguments[1], v, ids, m, l).0;
+                let value = lower_operand(b, &arguments[0], v, ids, m, l).0;
+                let key = lower_operand(b, &arguments[1], v, ids, m, l).0;
                 let output = b.create_sized_stack_slot(StackSlotData::new(
                     StackSlotKind::ExplicitSlot,
                     8,
@@ -5152,8 +5187,8 @@ fn lower_inner(
                 );
             }
             if name == "json_at" {
-                let value = lower(b, &arguments[0], v, ids, m, l).0;
-                let index = lower(b, &arguments[1], v, ids, m, l).0[0];
+                let value = lower_operand(b, &arguments[0], v, ids, m, l).0;
+                let index = lower_operand(b, &arguments[1], v, ids, m, l).0[0];
                 let output = b.create_sized_stack_slot(StackSlotData::new(
                     StackSlotKind::ExplicitSlot,
                     8,
@@ -5202,7 +5237,7 @@ fn lower_inner(
                 );
             }
             if name == "json_object" {
-                let body = lower(b, &arguments[0], v, ids, m, l).0;
+                let body = lower_operand(b, &arguments[0], v, ids, m, l).0;
                 let map = b.create_sized_stack_slot(StackSlotData::new(
                     StackSlotKind::ExplicitSlot,
                     8,
@@ -5246,7 +5281,7 @@ fn lower_inner(
                 );
             }
             if name == "json_string" || name == "json_i64" || name == "json_bool" {
-                let value = lower(b, &arguments[0], v, ids, m, l).0;
+                let value = lower_operand(b, &arguments[0], v, ids, m, l).0;
                 let output = b.create_sized_stack_slot(StackSlotData::new(
                     StackSlotKind::ExplicitSlot,
                     8,
@@ -5336,8 +5371,8 @@ fn lower_inner(
                 );
             }
             if name == "db_prepare" {
-                let handle = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let sql = lower(b, &arguments[1], v, ids, m, l).0;
+                let handle = lower_operand(b, &arguments[0], v, ids, m, l).0[0];
+                let sql = lower_operand(b, &arguments[1], v, ids, m, l).0;
                 let stmt = runtime_call(
                     b,
                     m,
@@ -5354,29 +5389,29 @@ fn lower_inner(
                 || name == "db_bind_bool"
                 || name == "db_bind_null"
             {
-                let statement = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let index = lower(b, &arguments[1], v, ids, m, l).0[0];
+                let statement = lower_operand(b, &arguments[0], v, ids, m, l).0[0];
+                let index = lower_operand(b, &arguments[1], v, ids, m, l).0[0];
                 let mut params = vec![AbiParam::new(types::I64), AbiParam::new(types::I32)];
                 let mut values = vec![statement, index];
                 let symbol = match name.as_str() {
                     "db_bind_i64" => {
                         params.push(AbiParam::new(types::I64));
-                        values.push(lower(b, &arguments[2], v, ids, m, l).0[0]);
+                        values.push(lower_operand(b, &arguments[2], v, ids, m, l).0[0]);
                         "xenith_db_bind_i64"
                     }
                     "db_bind_float" => {
                         params.push(AbiParam::new(types::F64));
-                        values.push(lower(b, &arguments[2], v, ids, m, l).0[0]);
+                        values.push(lower_operand(b, &arguments[2], v, ids, m, l).0[0]);
                         "xenith_db_bind_float"
                     }
                     "db_bind_string" => {
                         params.extend([AbiParam::new(types::I64), AbiParam::new(types::I64)]);
-                        values.extend(lower(b, &arguments[2], v, ids, m, l).0);
+                        values.extend(lower_operand(b, &arguments[2], v, ids, m, l).0);
                         "xenith_db_bind_string"
                     }
                     "db_bind_bool" => {
                         params.push(AbiParam::new(types::I8));
-                        values.push(lower(b, &arguments[2], v, ids, m, l).0[0]);
+                        values.push(lower_operand(b, &arguments[2], v, ids, m, l).0[0]);
                         "xenith_db_bind_bool"
                     }
                     _ => "xenith_db_bind_null",
@@ -5390,12 +5425,12 @@ fn lower_inner(
                 || name == "db_column_is_null"
                 || name == "db_column_count"
             {
-                let stmt = lower(b, &arguments[0], v, ids, m, l).0[0];
+                let stmt = lower_operand(b, &arguments[0], v, ids, m, l).0[0];
                 let mut params = vec![AbiParam::new(types::I64)];
                 let mut values = vec![stmt];
                 if arguments.len() > 1 {
                     params.push(AbiParam::new(types::I32));
-                    values.push(lower(b, &arguments[1], v, ids, m, l).0[0]);
+                    values.push(lower_operand(b, &arguments[1], v, ids, m, l).0[0]);
                 }
                 let (symbol, ret, ty) = match name.as_str() {
                     "db_step" => ("xenith_db_step", types::I32, Type::Bool),
@@ -5413,8 +5448,8 @@ fn lower_inner(
                 return (vec![value], ty);
             }
             if name == "db_column_string" {
-                let stmt = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let column = lower(b, &arguments[1], v, ids, m, l).0[0];
+                let stmt = lower_operand(b, &arguments[0], v, ids, m, l).0[0];
+                let column = lower_operand(b, &arguments[1], v, ids, m, l).0[0];
                 let pointer = b.create_sized_stack_slot(StackSlotData::new(
                     StackSlotKind::ExplicitSlot,
                     8,
@@ -5453,7 +5488,7 @@ fn lower_inner(
                 );
             }
             if name == "db_reset" || name == "db_finalize" {
-                let stmt = lower(b, &arguments[0], v, ids, m, l).0[0];
+                let stmt = lower_operand(b, &arguments[0], v, ids, m, l).0[0];
                 let symbol = if name == "db_reset" {
                     "xenith_db_reset"
                 } else {
@@ -5470,7 +5505,7 @@ fn lower_inner(
                 return (vec![b.ins().iconst(types::I8, 0)], Type::Null);
             }
             if name == "db_open" {
-                let path = lower(b, &arguments[0], v, ids, m, l).0;
+                let path = lower_operand(b, &arguments[0], v, ids, m, l).0;
                 let handle = runtime_call(
                     b,
                     m,
@@ -5482,8 +5517,8 @@ fn lower_inner(
                 return (vec![handle], Type::I64);
             }
             if name == "db_exec" {
-                let handle = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let sql = lower(b, &arguments[1], v, ids, m, l).0;
+                let handle = lower_operand(b, &arguments[0], v, ids, m, l).0[0];
+                let sql = lower_operand(b, &arguments[1], v, ids, m, l).0;
                 let error_ptr = b.create_sized_stack_slot(StackSlotData::new(
                     StackSlotKind::ExplicitSlot,
                     8,
@@ -5518,7 +5553,7 @@ fn lower_inner(
                 );
             }
             if name == "db_error_detail" {
-                let error = lower(b, &arguments[0], v, ids, m, l).0;
+                let error = lower_operand(b, &arguments[0], v, ids, m, l).0;
                 let code_ptr = b.create_sized_stack_slot(StackSlotData::new(
                     StackSlotKind::ExplicitSlot,
                     8,
@@ -5566,7 +5601,7 @@ fn lower_inner(
                 );
             }
             if name == "db_close" {
-                let handle = lower(b, &arguments[0], v, ids, m, l).0[0];
+                let handle = lower_operand(b, &arguments[0], v, ids, m, l).0[0];
                 let _ = runtime_call(
                     b,
                     m,
@@ -5578,8 +5613,8 @@ fn lower_inner(
                 return (vec![b.ins().iconst(types::I8, 0)], Type::Null);
             }
             if name == "db_store" {
-                let handle = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let table = lower(b, &arguments[1], v, ids, m, l).0;
+                let handle = lower_operand(b, &arguments[0], v, ids, m, l).0[0];
+                let table = lower_operand(b, &arguments[1], v, ids, m, l).0;
                 let store = runtime_call(
                     b,
                     m,
@@ -5591,8 +5626,8 @@ fn lower_inner(
                 return (vec![store], Type::I64);
             }
             if name == "db_find" {
-                let store = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let id = lower(b, &arguments[1], v, ids, m, l).0[0];
+                let store = lower_operand(b, &arguments[0], v, ids, m, l).0[0];
+                let id = lower_operand(b, &arguments[1], v, ids, m, l).0[0];
                 let data_ptr = b.create_sized_stack_slot(StackSlotData::new(
                     StackSlotKind::ExplicitSlot,
                     8,
@@ -5640,8 +5675,8 @@ fn lower_inner(
                 );
             }
             if name == "db_find_map" {
-                let store = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let id = lower(b, &arguments[1], v, ids, m, l).0[0];
+                let store = lower_operand(b, &arguments[0], v, ids, m, l).0[0];
+                let id = lower_operand(b, &arguments[1], v, ids, m, l).0[0];
                 let map = runtime_call(
                     b,
                     m,
@@ -5656,8 +5691,8 @@ fn lower_inner(
                 );
             }
             if name == "db_map_i64" {
-                let map = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let key = lower(b, &arguments[1], v, ids, m, l).0;
+                let map = lower_operand(b, &arguments[0], v, ids, m, l).0[0];
+                let key = lower_operand(b, &arguments[1], v, ids, m, l).0;
                 let value = runtime_call(
                     b,
                     m,
@@ -5669,8 +5704,8 @@ fn lower_inner(
                 return (vec![value], Type::I64);
             }
             if name == "db_map_i32" {
-                let map = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let key = lower(b, &arguments[1], v, ids, m, l).0;
+                let map = lower_operand(b, &arguments[0], v, ids, m, l).0[0];
+                let key = lower_operand(b, &arguments[1], v, ids, m, l).0;
                 let value = runtime_call(
                     b,
                     m,
@@ -5682,8 +5717,8 @@ fn lower_inner(
                 return (vec![value], Type::I32);
             }
             if name == "db_map_bool" {
-                let map = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let key = lower(b, &arguments[1], v, ids, m, l).0;
+                let map = lower_operand(b, &arguments[0], v, ids, m, l).0[0];
+                let key = lower_operand(b, &arguments[1], v, ids, m, l).0;
                 let value = runtime_call(
                     b,
                     m,
@@ -5695,8 +5730,8 @@ fn lower_inner(
                 return (vec![value], Type::Bool);
             }
             if name == "db_map_string" {
-                let map = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let key = lower(b, &arguments[1], v, ids, m, l).0;
+                let map = lower_operand(b, &arguments[0], v, ids, m, l).0[0];
+                let key = lower_operand(b, &arguments[1], v, ids, m, l).0;
                 let value_ptr = b.create_sized_stack_slot(StackSlotData::new(
                     StackSlotKind::ExplicitSlot,
                     8,
@@ -5735,9 +5770,9 @@ fn lower_inner(
                 || name == "db_set_bool"
                 || name == "db_set_string"
             {
-                let map = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let key = lower(b, &arguments[1], v, ids, m, l).0;
-                let value = lower(b, &arguments[2], v, ids, m, l).0;
+                let map = lower_operand(b, &arguments[0], v, ids, m, l).0[0];
+                let key = lower_operand(b, &arguments[1], v, ids, m, l).0;
+                let value = lower_operand(b, &arguments[2], v, ids, m, l).0;
                 let (runtime_name, value_type) = match name.as_str() {
                     "db_set_i32" => ("xenith_db_set_i32", types::I32),
                     "db_set_i64" => ("xenith_db_set_i64", types::I64),
@@ -5761,8 +5796,8 @@ fn lower_inner(
                 return (vec![b.ins().iconst(types::I8, 0)], Type::Null);
             }
             if name == "db_insert" {
-                let store = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let row = lower(b, &arguments[1], v, ids, m, l).0[0];
+                let store = lower_operand(b, &arguments[0], v, ids, m, l).0[0];
+                let row = lower_operand(b, &arguments[1], v, ids, m, l).0[0];
                 let value = runtime_call(
                     b,
                     m,
@@ -5774,8 +5809,8 @@ fn lower_inner(
                 return (vec![value], Type::I64);
             }
             if name == "db_delete" {
-                let store = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let id = lower(b, &arguments[1], v, ids, m, l).0[0];
+                let store = lower_operand(b, &arguments[0], v, ids, m, l).0[0];
+                let id = lower_operand(b, &arguments[1], v, ids, m, l).0[0];
                 let error_ptr = b.create_sized_stack_slot(StackSlotData::new(
                     StackSlotKind::ExplicitSlot,
                     8,
@@ -5809,9 +5844,9 @@ fn lower_inner(
                 );
             }
             if name == "db_update" {
-                let store = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let id = lower(b, &arguments[1], v, ids, m, l).0[0];
-                let row = lower(b, &arguments[2], v, ids, m, l).0[0];
+                let store = lower_operand(b, &arguments[0], v, ids, m, l).0[0];
+                let id = lower_operand(b, &arguments[1], v, ids, m, l).0[0];
+                let row = lower_operand(b, &arguments[2], v, ids, m, l).0[0];
                 let error_ptr = b.create_sized_stack_slot(StackSlotData::new(
                     StackSlotKind::ExplicitSlot,
                     8,
@@ -5846,7 +5881,7 @@ fn lower_inner(
                 );
             }
             if name == "db_all" {
-                let store = lower(b, &arguments[0], v, ids, m, l).0[0];
+                let store = lower_operand(b, &arguments[0], v, ids, m, l).0[0];
                 let list = runtime_call(
                     b,
                     m,
@@ -5864,9 +5899,9 @@ fn lower_inner(
                 );
             }
             if name == "db_filter" {
-                let store = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let column = lower(b, &arguments[1], v, ids, m, l).0;
-                let value = lower(b, &arguments[2], v, ids, m, l).0;
+                let store = lower_operand(b, &arguments[0], v, ids, m, l).0[0];
+                let column = lower_operand(b, &arguments[1], v, ids, m, l).0;
+                let value = lower_operand(b, &arguments[2], v, ids, m, l).0;
                 let list = runtime_call(
                     b,
                     m,
@@ -5884,9 +5919,9 @@ fn lower_inner(
                 );
             }
             if name == "db_order" {
-                let store = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let column = lower(b, &arguments[1], v, ids, m, l).0;
-                let descending = lower(b, &arguments[2], v, ids, m, l).0[0];
+                let store = lower_operand(b, &arguments[0], v, ids, m, l).0[0];
+                let column = lower_operand(b, &arguments[1], v, ids, m, l).0;
+                let descending = lower_operand(b, &arguments[2], v, ids, m, l).0[0];
                 let list = runtime_call(
                     b,
                     m,
@@ -5909,9 +5944,9 @@ fn lower_inner(
                 );
             }
             if name == "db_page" {
-                let store = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let limit = lower(b, &arguments[1], v, ids, m, l).0[0];
-                let offset = lower(b, &arguments[2], v, ids, m, l).0[0];
+                let store = lower_operand(b, &arguments[0], v, ids, m, l).0[0];
+                let limit = lower_operand(b, &arguments[1], v, ids, m, l).0[0];
+                let offset = lower_operand(b, &arguments[2], v, ids, m, l).0[0];
                 let list = runtime_call(
                     b,
                     m,
@@ -5929,13 +5964,13 @@ fn lower_inner(
                 );
             }
             if name == "db_query" {
-                let store = lower(b, &arguments[0], v, ids, m, l).0[0];
-                let filter_column = lower(b, &arguments[1], v, ids, m, l).0;
-                let filter_value = lower(b, &arguments[2], v, ids, m, l).0;
-                let order_column = lower(b, &arguments[3], v, ids, m, l).0;
-                let descending = lower(b, &arguments[4], v, ids, m, l).0[0];
-                let limit = lower(b, &arguments[5], v, ids, m, l).0[0];
-                let offset = lower(b, &arguments[6], v, ids, m, l).0[0];
+                let store = lower_operand(b, &arguments[0], v, ids, m, l).0[0];
+                let filter_column = lower_operand(b, &arguments[1], v, ids, m, l).0;
+                let filter_value = lower_operand(b, &arguments[2], v, ids, m, l).0;
+                let order_column = lower_operand(b, &arguments[3], v, ids, m, l).0;
+                let descending = lower_operand(b, &arguments[4], v, ids, m, l).0[0];
+                let limit = lower_operand(b, &arguments[5], v, ids, m, l).0[0];
+                let offset = lower_operand(b, &arguments[6], v, ids, m, l).0[0];
                 let list = runtime_call(
                     b,
                     m,
@@ -5975,7 +6010,7 @@ fn lower_inner(
                 );
             }
             if name == "db_begin" || name == "db_commit" || name == "db_rollback" {
-                let handle = lower(b, &arguments[0], v, ids, m, l).0[0];
+                let handle = lower_operand(b, &arguments[0], v, ids, m, l).0[0];
                 let error_ptr = b.create_sized_stack_slot(StackSlotData::new(
                     StackSlotKind::ExplicitSlot,
                     8,
@@ -6013,10 +6048,10 @@ fn lower_inner(
                 );
             }
             if name == "env_set" || name == "env_unset" {
-                let key = lower(b, &arguments[0], v, ids, m, l).0;
+                let key = lower_operand(b, &arguments[0], v, ids, m, l).0;
                 let mut args = vec![key[0], key[1]];
                 let runtime_name = if name == "env_set" {
-                    let value = lower(b, &arguments[1], v, ids, m, l).0;
+                    let value = lower_operand(b, &arguments[1], v, ids, m, l).0;
                     args.extend(value);
                     "xenith_env_set"
                 } else {
@@ -6045,7 +6080,7 @@ fn lower_inner(
                 return (vec![raw], Type::List(Box::new(Type::String)));
             }
             if name == "cli_parse" {
-                let input = lower(b, &arguments[0], v, ids, m, l).0[0];
+                let input = lower_operand(b, &arguments[0], v, ids, m, l).0[0];
                 let slots: Vec<_> = (0..5)
                     .map(|_| {
                         b.create_sized_stack_slot(StackSlotData::new(
@@ -6085,7 +6120,7 @@ fn lower_inner(
             if name == "io_read_stdin" || name == "io_write_stdout" || name == "io_write_stderr" {
                 let mut args = Vec::new();
                 if name != "io_read_stdin" {
-                    args.extend(lower(b, &arguments[0], v, ids, m, l).0);
+                    args.extend(lower_operand(b, &arguments[0], v, ids, m, l).0);
                 }
                 let count = if name == "io_read_stdin" { 4 } else { 2 };
                 let slots: Vec<_> = (0..count)
@@ -6126,8 +6161,8 @@ fn lower_inner(
                 return (values, ty);
             }
             if name == "process_run" {
-                let program = lower(b, &arguments[0], v, ids, m, l).0;
-                let argv = lower(b, &arguments[1], v, ids, m, l).0[0];
+                let program = lower_operand(b, &arguments[0], v, ids, m, l).0;
+                let argv = lower_operand(b, &arguments[1], v, ids, m, l).0[0];
                 let slots: Vec<_> = (0..7)
                     .map(|_| {
                         b.create_sized_stack_slot(StackSlotData::new(
@@ -6227,7 +6262,7 @@ fn lower_inner(
                 );
             }
             if name == "env_exit" {
-                let code = lower(b, &arguments[0], v, ids, m, l).0[0];
+                let code = lower_operand(b, &arguments[0], v, ids, m, l).0[0];
                 let _ = runtime_call(
                     b,
                     m,
@@ -6239,36 +6274,14 @@ fn lower_inner(
                 return (vec![b.ins().iconst(types::I8, 0)], Type::Null);
             }
             if let Some((_, Type::Function(parameters, result))) = v.get(name) {
-                let argument_stack_start =
-                    IN_FLIGHT_ARGUMENTS.with(|arguments| arguments.borrow().len());
+                let operands = held();
                 let mut args = Vec::new();
                 args.push(v[name].0[1]);
                 let closure_type = Type::Function(parameters.clone(), result.clone());
-                retain_call_argument(b, &v[name].0, &closure_type, m, l);
-                IN_FLIGHT_ARGUMENTS.with(|arguments| {
-                    arguments.borrow_mut().push(InFlightArgument {
-                        lanes: v[name].0.clone(),
-                        ty: closure_type.clone(),
-                        owned_temporary: false,
-                    })
-                });
-                let mut temporary_arguments = Vec::new();
+                adjust_managed_value(b, &v[name].0, &closure_type, true, m, l);
+                hold(&v[name], l);
                 for argument in arguments {
-                    let lowered = lower(b, argument, v, ids, m, l);
-                    let ty = lowered.1.clone();
-                    retain_call_argument(b, &lowered.0, &ty, m, l);
-                    let owned_temporary = projection_is_owned(argument);
-                    IN_FLIGHT_ARGUMENTS.with(|arguments| {
-                        arguments.borrow_mut().push(InFlightArgument {
-                            lanes: lowered.0.clone(),
-                            ty: ty.clone(),
-                            owned_temporary,
-                        })
-                    });
-                    if owned_temporary {
-                        temporary_arguments.push((lowered.0.clone(), ty));
-                    }
-                    args.extend(lowered.0);
+                    args.extend(lower_part(b, argument, v, ids, m, l).0);
                 }
                 let mut signature = m.make_signature();
                 let indirect = indirect_return(result, l);
@@ -6305,12 +6318,8 @@ fn lower_inner(
                 let sig_ref = b.func.dfg.signatures.push(signature);
                 let call = b.ins().call_indirect(sig_ref, v[name].0[0], &args);
                 note_raise();
-                for (lowered, ty) in temporary_arguments {
-                    release_managed_with_layouts(b, &lowered, &ty, m, l);
-                }
-                emit_release_one_with_layouts(b, &v[name].0, &closure_type, m, l);
-                IN_FLIGHT_ARGUMENTS
-                    .with(|arguments| arguments.borrow_mut().truncate(argument_stack_start));
+                take_held(operands);
+                emit_release_one(b, &v[name].0, &closure_type, m, l);
                 let values = if let Some(return_buffer) = return_buffer {
                     return_layout(result, l)
                         .1
@@ -6325,7 +6334,7 @@ fn lower_inner(
                 return (values, (**result).clone());
             }
             if name == "echo" && !ids.contains_key(name) {
-                let argument = lower(b, &arguments[0], v, ids, m, l).0;
+                let argument = lower_operand(b, &arguments[0], v, ids, m, l).0;
                 let mut signature = m.make_signature();
                 signature
                     .params
@@ -6340,7 +6349,7 @@ fn lower_inner(
                 return (vec![b.ins().iconst(types::I32, 0)], Type::I32);
             }
             if name == "len" && !ids.contains_key(name) {
-                let (argument, argument_type) = lower(b, &arguments[0], v, ids, m, l);
+                let (argument, argument_type) = lower_operand(b, &arguments[0], v, ids, m, l);
                 return match argument_type {
                     Type::String => (vec![b.ins().ireduce(types::I32, argument[1])], Type::I32),
                     Type::Bytes | Type::List(_) => (
@@ -6368,13 +6377,12 @@ fn lower_inner(
                 return lower_append(b, x, false, v, ids, m, l);
             }
             if name == "map" && !ids.contains_key(name) {
-                let (list, list_type) = lower(b, &arguments[0], v, ids, m, l);
+                let (list, list_type) = lower_operand(b, &arguments[0], v, ids, m, l);
                 let (callback, Type::Function(parameters, result)) =
-                    lower(b, &arguments[1], v, ids, m, l)
+                    lower_operand(b, &arguments[1], v, ids, m, l)
                 else {
                     unreachable!()
                 };
-                let callback_type = Type::Function(parameters.clone(), result.clone());
                 if list_type == Type::Bytes && parameters == vec![Type::I32] && *result == Type::I32
                 {
                     let mapped = runtime_call(
@@ -6389,8 +6397,6 @@ fn lower_inner(
                         vec![AbiParam::new(types::I64)],
                         &[list[0], callback[0], callback[1]],
                     );
-                    release_owned_temporary(b, &arguments[0], &list, &list_type, m);
-                    release_owned_temporary(b, &arguments[1], &callback, &callback_type, m);
                     return (mapped, Type::Bytes);
                 }
                 let Type::List(element) = list_type else {
@@ -6409,14 +6415,6 @@ fn lower_inner(
                         vec![AbiParam::new(types::I64)],
                         &[list[0], callback[0], callback[1]],
                     );
-                    release_owned_temporary(
-                        b,
-                        &arguments[0],
-                        &list,
-                        &Type::List(Box::new(Type::I32)),
-                        m,
-                    );
-                    release_owned_temporary(b, &arguments[1], &callback, &callback_type, m);
                     return (mapped, Type::List(Box::new(Type::I32)));
                 }
                 if *element == Type::I64 && parameters == vec![Type::I64] && *result == Type::I64 {
@@ -6432,14 +6430,6 @@ fn lower_inner(
                         vec![AbiParam::new(types::I64)],
                         &[list[0], callback[0], callback[1]],
                     );
-                    release_owned_temporary(
-                        b,
-                        &arguments[0],
-                        &list,
-                        &Type::List(element.clone()),
-                        m,
-                    );
-                    release_owned_temporary(b, &arguments[1], &callback, &callback_type, m);
                     return (mapped, Type::List(Box::new(Type::I64)));
                 }
                 if *element == Type::String
@@ -6458,14 +6448,6 @@ fn lower_inner(
                         vec![AbiParam::new(types::I64)],
                         &[list[0], callback[0], callback[1]],
                     );
-                    release_owned_temporary(
-                        b,
-                        &arguments[0],
-                        &list,
-                        &Type::List(element.clone()),
-                        m,
-                    );
-                    release_owned_temporary(b, &arguments[1], &callback, &callback_type, m);
                     return (mapped, Type::List(Box::new(Type::String)));
                 }
                 if callback_collection_supported_type(&element, l)
@@ -6495,14 +6477,6 @@ fn lower_inner(
                             widths,
                         ],
                     );
-                    release_owned_temporary(
-                        b,
-                        &arguments[0],
-                        &list,
-                        &Type::List(element.clone()),
-                        m,
-                    );
-                    release_owned_temporary(b, &arguments[1], &callback, &callback_type, m);
                     return (mapped, Type::List(result));
                 }
                 if callback_collection_supported_type(&element, l)
@@ -6513,16 +6487,14 @@ fn lower_inner(
                 {
                     let (offsets, widths, count) = lane_metadata(b, &element, l);
                     let (output_width, _) = return_layout(&result, l);
-                    let (output_offsets, output_kinds, output_count) =
-                        managed_lane_metadata(b, &result, l);
+                    let descriptor = type_descriptor(b, m, &result, l);
                     let count_value = b.ins().iconst(types::I64, count);
                     let output_width_value = b.ins().iconst(types::I64, output_width as i64);
-                    let output_count_value = b.ins().iconst(types::I64, output_count);
                     let mapped = runtime_call(
                         b,
                         m,
                         "xenith_list_map_lanes_raw",
-                        vec![AbiParam::new(types::I64); 10],
+                        vec![AbiParam::new(types::I64); 8],
                         vec![AbiParam::new(types::I64)],
                         &[
                             list[0],
@@ -6532,19 +6504,9 @@ fn lower_inner(
                             offsets,
                             widths,
                             output_width_value,
-                            output_count_value,
-                            output_offsets,
-                            output_kinds,
+                            descriptor,
                         ],
                     );
-                    release_owned_temporary(
-                        b,
-                        &arguments[0],
-                        &list,
-                        &Type::List(element.clone()),
-                        m,
-                    );
-                    release_owned_temporary(b, &arguments[1], &callback, &callback_type, m);
                     return (mapped, Type::List(result));
                 }
                 if callback_collection_supported_type(&element, l)
@@ -6569,26 +6531,17 @@ fn lower_inner(
                             widths,
                         ],
                     );
-                    release_owned_temporary(
-                        b,
-                        &arguments[0],
-                        &list,
-                        &Type::List(element.clone()),
-                        m,
-                    );
-                    release_owned_temporary(b, &arguments[1], &callback, &callback_type, m);
                     return (mapped, Type::List(Box::new(Type::String)));
                 }
                 unreachable!("map callback type is not supported by the native fast path")
             }
             if name == "filter" && !ids.contains_key(name) {
-                let (list, list_type) = lower(b, &arguments[0], v, ids, m, l);
+                let (list, list_type) = lower_operand(b, &arguments[0], v, ids, m, l);
                 let (callback, Type::Function(parameters, result)) =
-                    lower(b, &arguments[1], v, ids, m, l)
+                    lower_operand(b, &arguments[1], v, ids, m, l)
                 else {
                     unreachable!()
                 };
-                let callback_type = Type::Function(parameters.clone(), result.clone());
                 if list_type == Type::Bytes
                     && parameters == vec![Type::I32]
                     && *result == Type::Bool
@@ -6605,8 +6558,6 @@ fn lower_inner(
                         vec![AbiParam::new(types::I64)],
                         &[list[0], callback[0], callback[1]],
                     );
-                    release_owned_temporary(b, &arguments[0], &list, &list_type, m);
-                    release_owned_temporary(b, &arguments[1], &callback, &callback_type, m);
                     return (filtered, Type::Bytes);
                 }
                 let Type::List(element) = list_type else {
@@ -6625,14 +6576,6 @@ fn lower_inner(
                         vec![AbiParam::new(types::I64)],
                         &[list[0], callback[0], callback[1]],
                     );
-                    release_owned_temporary(
-                        b,
-                        &arguments[0],
-                        &list,
-                        &Type::List(element.clone()),
-                        m,
-                    );
-                    release_owned_temporary(b, &arguments[1], &callback, &callback_type, m);
                     return (filtered, Type::List(Box::new(Type::I32)));
                 }
                 if *element == Type::I64 && parameters == vec![Type::I64] && *result == Type::Bool {
@@ -6648,14 +6591,6 @@ fn lower_inner(
                         vec![AbiParam::new(types::I64)],
                         &[list[0], callback[0], callback[1]],
                     );
-                    release_owned_temporary(
-                        b,
-                        &arguments[0],
-                        &list,
-                        &Type::List(element.clone()),
-                        m,
-                    );
-                    release_owned_temporary(b, &arguments[1], &callback, &callback_type, m);
                     return (filtered, Type::List(Box::new(Type::I64)));
                 }
                 if *element == Type::String
@@ -6674,14 +6609,6 @@ fn lower_inner(
                         vec![AbiParam::new(types::I64)],
                         &[list[0], callback[0], callback[1]],
                     );
-                    release_owned_temporary(
-                        b,
-                        &arguments[0],
-                        &list,
-                        &Type::List(element.clone()),
-                        m,
-                    );
-                    release_owned_temporary(b, &arguments[1], &callback, &callback_type, m);
                     return (filtered, Type::List(Box::new(Type::String)));
                 }
                 if callback_collection_supported_type(&element, l)
@@ -6706,26 +6633,17 @@ fn lower_inner(
                             widths,
                         ],
                     );
-                    release_owned_temporary(
-                        b,
-                        &arguments[0],
-                        &list,
-                        &Type::List(element.clone()),
-                        m,
-                    );
-                    release_owned_temporary(b, &arguments[1], &callback, &callback_type, m);
                     return (filtered, Type::List(element));
                 }
                 unreachable!("filter callback type is not supported by the native fast path")
             }
             if name == "find" && !ids.contains_key(name) {
-                let (list, list_type) = lower(b, &arguments[0], v, ids, m, l);
+                let (list, list_type) = lower_operand(b, &arguments[0], v, ids, m, l);
                 let (callback, Type::Function(parameters, result)) =
-                    lower(b, &arguments[1], v, ids, m, l)
+                    lower_operand(b, &arguments[1], v, ids, m, l)
                 else {
                     unreachable!()
                 };
-                let callback_type = Type::Function(parameters.clone(), result.clone());
                 if list_type == Type::Bytes
                     && parameters == vec![Type::I32]
                     && *result == Type::Bool
@@ -6742,8 +6660,6 @@ fn lower_inner(
                         vec![AbiParam::new(types::I32)],
                         &[list[0], callback[0], callback[1]],
                     );
-                    release_owned_temporary(b, &arguments[0], &list, &list_type, m);
-                    release_owned_temporary(b, &arguments[1], &callback, &callback_type, m);
                     return (found, Type::I32);
                 }
                 let Type::List(element) = list_type else {
@@ -6762,14 +6678,6 @@ fn lower_inner(
                         vec![AbiParam::new(types::I32)],
                         &[list[0], callback[0], callback[1]],
                     );
-                    release_owned_temporary(
-                        b,
-                        &arguments[0],
-                        &list,
-                        &Type::List(element.clone()),
-                        m,
-                    );
-                    release_owned_temporary(b, &arguments[1], &callback, &callback_type, m);
                     return (found, Type::I32);
                 }
                 if *element == Type::I64 && parameters == vec![Type::I64] && *result == Type::Bool {
@@ -6785,14 +6693,6 @@ fn lower_inner(
                         vec![AbiParam::new(types::I32)],
                         &[list[0], callback[0], callback[1]],
                     );
-                    release_owned_temporary(
-                        b,
-                        &arguments[0],
-                        &list,
-                        &Type::List(element.clone()),
-                        m,
-                    );
-                    release_owned_temporary(b, &arguments[1], &callback, &callback_type, m);
                     return (found, Type::I32);
                 }
                 if *element == Type::String
@@ -6811,14 +6711,6 @@ fn lower_inner(
                         vec![AbiParam::new(types::I32)],
                         &[list[0], callback[0], callback[1]],
                     );
-                    release_owned_temporary(
-                        b,
-                        &arguments[0],
-                        &list,
-                        &Type::List(element.clone()),
-                        m,
-                    );
-                    release_owned_temporary(b, &arguments[1], &callback, &callback_type, m);
                     return (found, Type::I32);
                 }
                 if callback_collection_supported_type(&element, l)
@@ -6843,25 +6735,18 @@ fn lower_inner(
                             widths,
                         ],
                     );
-                    release_owned_temporary(
-                        b,
-                        &arguments[0],
-                        &list,
-                        &Type::List(element.clone()),
-                        m,
-                    );
-                    release_owned_temporary(b, &arguments[1], &callback, &callback_type, m);
                     return (found, Type::I32);
                 }
                 unreachable!("find callback type is not supported by the native fast path")
             }
             if name == "reduce" && !ids.contains_key(name) {
-                let (list, Type::List(element)) = lower(b, &arguments[0], v, ids, m, l) else {
+                let (list, Type::List(element)) = lower_operand(b, &arguments[0], v, ids, m, l)
+                else {
                     unreachable!()
                 };
-                let initial = lower(b, &arguments[1], v, ids, m, l).0[0];
+                let initial = lower_operand(b, &arguments[1], v, ids, m, l).0[0];
                 let (callback, Type::Function(parameters, result)) =
-                    lower(b, &arguments[2], v, ids, m, l)
+                    lower_operand(b, &arguments[2], v, ids, m, l)
                 else {
                     unreachable!()
                 };
@@ -6931,8 +6816,8 @@ fn lower_inner(
                 unreachable!("reduce callback type is not supported by the native fast path")
             }
             if name == "remove" && !ids.contains_key(name) {
-                let (map, _) = lower(b, &arguments[0], v, ids, m, l);
-                let key = lower(b, &arguments[1], v, ids, m, l).0;
+                let (map, _) = lower_operand(b, &arguments[0], v, ids, m, l);
+                let key = lower_operand(b, &arguments[1], v, ids, m, l).0;
                 let result = runtime_call(
                     b,
                     m,
@@ -6948,13 +6833,12 @@ fn lower_inner(
                 return (result, Type::I32);
             }
             if name == "contains" && !ids.contains_key(name) {
-                let (collection, collection_type) = lower(b, &arguments[0], v, ids, m, l);
-                let key = lower(b, &arguments[1], v, ids, m, l).0;
+                let (collection, collection_type) = lower_operand(b, &arguments[0], v, ids, m, l);
+                let key = lower_operand(b, &arguments[1], v, ids, m, l).0;
                 if matches!(collection_type, Type::List(_)) {
                     let Type::List(element) = collection_type else {
                         unreachable!()
                     };
-                    let list_type = Type::List(element.clone());
                     if *element == Type::Bool {
                         let found = runtime_call(
                             b,
@@ -6964,7 +6848,6 @@ fn lower_inner(
                             vec![AbiParam::new(types::I8)],
                             &[collection[0], key[0]],
                         );
-                        release_owned_temporary(b, &arguments[0], &collection, &list_type, m);
                         return (found, Type::Bool);
                     }
                     if *element == Type::I64 {
@@ -6976,7 +6859,6 @@ fn lower_inner(
                             vec![AbiParam::new(types::I8)],
                             &[collection[0], key[0]],
                         );
-                        release_owned_temporary(b, &arguments[0], &collection, &list_type, m);
                         return (found, Type::Bool);
                     }
                     if *element == Type::String {
@@ -6992,7 +6874,6 @@ fn lower_inner(
                             vec![AbiParam::new(types::I8)],
                             &[collection[0], key[0], key[1]],
                         );
-                        release_owned_temporary(b, &arguments[0], &collection, &list_type, m);
                         return (found, Type::Bool);
                     }
                     if matches!(*element, Type::Named(_)) {
@@ -7007,7 +6888,7 @@ fn lower_inner(
                             b.ins().store(MemFlags::new(), value, pointer, offset);
                         }
                         let (offsets, widths, count) = lane_metadata(b, &element, l);
-                        let (_, kinds, _) = managed_lane_metadata(b, &element, l);
+                        let kinds = text_lanes(b, &element, l);
                         let count_value = b.ins().iconst(types::I64, count);
                         let found = runtime_call(
                             b,
@@ -7017,7 +6898,6 @@ fn lower_inner(
                             vec![AbiParam::new(types::I8)],
                             &[collection[0], pointer, count_value, offsets, widths, kinds],
                         );
-                        release_owned_temporary(b, &arguments[0], &collection, &list_type, m);
                         return (found, Type::Bool);
                     }
                     let result = runtime_call(
@@ -7028,7 +6908,6 @@ fn lower_inner(
                         vec![AbiParam::new(types::I8)],
                         &[collection[0], key[0]],
                     );
-                    release_owned_temporary(b, &arguments[0], &collection, &list_type, m);
                     return (result, Type::Bool);
                 }
                 if collection_type == Type::Bytes {
@@ -7040,7 +6919,6 @@ fn lower_inner(
                         vec![AbiParam::new(types::I8)],
                         &[collection[0], key[0]],
                     );
-                    release_owned_temporary(b, &arguments[0], &collection, &collection_type, m);
                     return (found, Type::Bool);
                 }
                 let result = runtime_call(
@@ -7055,7 +6933,6 @@ fn lower_inner(
                     vec![AbiParam::new(types::I8)],
                     &[collection[0], key[0], key[1]],
                 );
-                release_owned_temporary(b, &arguments[0], &collection, &collection_type, m);
                 return (result, Type::Bool);
             }
             let (callee_name, receiver) = if ids.contains_key(name) {
@@ -7065,40 +6942,13 @@ fn lower_inner(
             } else {
                 (name.as_str(), None)
             };
-            let argument_stack_start =
-                IN_FLIGHT_ARGUMENTS.with(|arguments| arguments.borrow().len());
+            let operands = held();
             let mut a = vec![];
-            let mut temporary_arguments = Vec::new();
             if let Some(receiver) = receiver {
-                let expression = Expr::Name(receiver.into());
-                let lowered = lower(b, &expression, v, ids, m, l);
-                let ty = infer_lowered_type(&expression, v, ids, l);
-                retain_call_argument(b, &lowered.0, &ty, m, l);
-                IN_FLIGHT_ARGUMENTS.with(|arguments| {
-                    arguments.borrow_mut().push(InFlightArgument {
-                        lanes: lowered.0.clone(),
-                        ty: ty.clone(),
-                        owned_temporary: false,
-                    })
-                });
-                a.extend(lowered.0);
+                a.extend(lower_part(b, &Expr::Name(receiver.into()), v, ids, m, l).0);
             }
-            for x in arguments {
-                let lowered = lower(b, x, v, ids, m, l);
-                let ty = lowered.1.clone();
-                retain_call_argument(b, &lowered.0, &ty, m, l);
-                let owned_temporary = projection_is_owned(x);
-                IN_FLIGHT_ARGUMENTS.with(|arguments| {
-                    arguments.borrow_mut().push(InFlightArgument {
-                        lanes: lowered.0.clone(),
-                        ty: ty.clone(),
-                        owned_temporary,
-                    })
-                });
-                if owned_temporary {
-                    temporary_arguments.push((lowered.0.clone(), ty));
-                }
-                a.extend(lowered.0)
+            for argument in arguments {
+                a.extend(lower_part(b, argument, v, ids, m, l).0);
             }
             if callee_name != "main" {
                 a.insert(0, b.ins().iconst(types::I64, 0));
@@ -7132,16 +6982,12 @@ fn lower_inner(
             } else {
                 b.inst_results(call).to_vec()
             };
-            for (lowered, ty) in temporary_arguments {
-                release_managed_with_layouts(b, &lowered, &ty, m, l);
-            }
-            IN_FLIGHT_ARGUMENTS
-                .with(|arguments| arguments.borrow_mut().truncate(argument_stack_start));
+            take_held(operands);
             (values, result_type.clone())
         }
         Expr::Compare(a, operator, c) => {
-            let (left, ty) = lower(b, a, v, ids, m, l);
-            let right = lower(b, c, v, ids, m, l).0;
+            let (left, ty) = lower_operand(b, a, v, ids, m, l);
+            let right = lower_operand(b, c, v, ids, m, l).0;
             if matches!(ty, Type::Named(_)) {
                 let fields = left.into_iter().zip(right);
                 let mut equal = b.ins().iconst(types::I8, 1);
@@ -7200,9 +7046,9 @@ fn lower_inner(
             (vec![b.ins().icmp(cc, x, y)], Type::Bool)
         }
         Expr::Binary(a, o, c, span) => {
-            let (left, ty) = lower(b, a, v, ids, m, l);
+            let (left, ty) = lower_operand(b, a, v, ids, m, l);
             if ty == Type::String && *o == '+' {
-                let right = lower(b, c, v, ids, m, l).0;
+                let right = lower_operand(b, c, v, ids, m, l).0;
                 let ptr_slot = b.create_sized_stack_slot(StackSlotData::new(
                     StackSlotKind::ExplicitSlot,
                     8,
@@ -7341,23 +7187,8 @@ const NEVER_RAISE: &[&str] = &[
     "xenith_echo",
     "xenith_error_abort_if_pending",
     "xenith_error_catch",
-    "xenith_error_clear",
-    "xenith_error_forget",
-    "xenith_error_message",
-    "xenith_error_message_len",
-    "xenith_error_code",
-    "xenith_error_code_len",
-    "xenith_error_name",
-    "xenith_error_name_len",
-    "xenith_error_hint",
-    "xenith_error_hint_len",
-    "xenith_error_function",
-    "xenith_error_function_len",
-    "xenith_error_offset_value",
-    "xenith_error_line_value",
-    "xenith_error_column_value",
-    "xenith_error_file",
-    "xenith_error_file_len",
+    "xenith_set_descriptor",
+    "xenith_return_texts",
 ];
 
 fn runtime_call(
@@ -7435,67 +7266,26 @@ fn callback_collection_supported_type(ty: &Type, layouts: &HashMap<String, Struc
             .all(|lane| *lane == types::I8 || *lane == types::I32 || *lane == types::I64)
 }
 
-fn managed_lane_kinds(ty: &Type, layouts: &HashMap<String, StructLayout>) -> Vec<i64> {
-    match ty {
-        Type::I32 | Type::I64 | Type::Bool => vec![0],
-        Type::String => vec![1, 0],
-        Type::Bytes | Type::List(_) | Type::Map(_, _) => vec![2],
-        Type::Function(_, _) => vec![2, 0],
-        Type::Tuple(elements) => elements
-            .iter()
-            .flat_map(|element| managed_lane_kinds(element, layouts))
-            .collect(),
-        Type::Named(name) => layouts[name]
-            .fields
-            .iter()
-            .flat_map(|(_, field)| managed_lane_kinds(field, layouts))
-            .collect(),
-        Type::Float | Type::Null | Type::Generic(_) => vec![0],
-    }
-}
-
-fn managed_descriptor_supported(ty: &Type, layouts: &HashMap<String, StructLayout>) -> bool {
-    let kinds = managed_lane_kinds(ty, layouts);
-    !kinds.is_empty()
-        && kinds.len() <= 8
-        && kinds.iter().any(|kind| *kind == 1 || *kind == 2)
-        && kinds
-            .iter()
-            .all(|kind| *kind == 0 || *kind == 1 || *kind == 2)
-}
-
-fn managed_lane_metadata(
+/// An array with a 1 for each lane that is the pointer of a text, and 0 for the others.
+fn text_lanes(
     b: &mut FunctionBuilder,
     ty: &Type,
     layouts: &HashMap<String, StructLayout>,
-) -> (Value, Value, i64) {
-    let (_, lanes) = return_layout(ty, layouts);
-    let kinds = managed_lane_kinds(ty, layouts);
-    let count = lanes.len() as i64;
-    let offsets = b.create_sized_stack_slot(StackSlotData::new(
-        StackSlotKind::ExplicitSlot,
-        (count.max(1) * 8) as u32,
-        3,
-    ));
-    let kind_slot = b.create_sized_stack_slot(StackSlotData::new(
-        StackSlotKind::ExplicitSlot,
-        (count.max(1) * 8) as u32,
-        3,
-    ));
-    for (index, (_, offset)) in lanes.iter().enumerate() {
-        let position = (index * 8) as i32;
-        let offset_ptr = b.ins().stack_addr(types::I64, offsets, position);
-        let offset_value = b.ins().iconst(types::I64, *offset as i64);
-        b.ins().store(MemFlags::new(), offset_value, offset_ptr, 0);
-        let kind_ptr = b.ins().stack_addr(types::I64, kind_slot, position);
-        let kind_value = b.ins().iconst(types::I64, kinds[index]);
-        b.ins().store(MemFlags::new(), kind_value, kind_ptr, 0);
+) -> Value {
+    let count = flat(ty, layouts).len();
+    let mut kinds = vec![0; count];
+    for reference in references(ty, layouts) {
+        if let Reference::Text(lane) = reference {
+            kinds[lane] = 1;
+        }
     }
-    (
-        b.ins().stack_addr(types::I64, offsets, 0),
-        b.ins().stack_addr(types::I64, kind_slot, 0),
-        count,
-    )
+    let slot = StackSlotData::new(StackSlotKind::ExplicitSlot, count.max(1) as u32 * 8, 3);
+    let slot = b.create_sized_stack_slot(slot);
+    for (lane, kind) in kinds.into_iter().enumerate() {
+        let kind = b.ins().iconst(types::I64, kind);
+        b.ins().stack_store(kind, slot, lane as i32 * 8);
+    }
+    b.ins().stack_addr(types::I64, slot, 0)
 }
 
 /// Where an expression starts, if it or its leftmost operand says so.
@@ -7523,10 +7313,14 @@ fn lower_index_assignment(
     if let Some(span) = expression_span(base).or_else(|| expression_span(index)) {
         locate_errors(span);
     }
-    let (raw, collection_type) = lower(b, base, values, ids, m, layouts);
-    let index = lower(b, index, values, ids, m, layouts).0;
+    let operands = held();
+    let (raw, collection_type) = lower_operand(b, base, values, ids, m, layouts);
+    let index = lower_operand(b, index, values, ids, m, layouts).0;
     if let Type::Map(_, element_type) = &collection_type {
         let lowered_value = lower_binding(b, value, Some(element_type), values, ids, m, layouts);
+        if is_owned(value) {
+            hold(&lowered_value, layouts);
+        }
         let (width, lanes) = return_layout(element_type, layouts);
         let buffer =
             b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, width, 3));
@@ -7536,24 +7330,16 @@ fn lower_index_assignment(
         for (item, (_, offset)) in lowered_value.0.iter().copied().zip(lanes.iter()) {
             b.ins().store(MemFlags::new(), item, pointer, *offset);
         }
+        let descriptor = type_descriptor(b, m, element_type, layouts);
         let _ = runtime_call(
             b,
             m,
             "xenith_map_assign",
-            vec![AbiParam::new(types::I64); 4],
+            vec![AbiParam::new(types::I64); 5],
             vec![],
-            &[raw[0], index[0], index[1], pointer],
+            &[raw[0], index[0], index[1], pointer, descriptor],
         );
-        release_owned_temporary_with_layouts(b, base, &raw, &collection_type, m, layouts);
-        let (lowered, ty) = &lowered_value;
-        if managed_descriptor_supported(element_type, layouts)
-            && !holds_untracked(element_type, layouts)
-        {
-            release_owned_temporary_with_layouts(b, value, lowered, ty, m, layouts);
-        } else {
-            // The map doesn't track all that this value holds, so that has to stay alive.
-            emit_retain_borrowed_with_layouts(b, value, lowered, ty, m, layouts);
-        }
+        release_operands(b, operands, m, layouts);
         return;
     }
     let (element_type, pointer) = match collection_type.clone() {
@@ -7575,80 +7361,34 @@ fn lower_index_assignment(
         let byte = lowered_value.0[0];
         let narrowed = b.ins().ireduce(types::I8, byte);
         b.ins().store(MemFlags::new(), narrowed, pointer, 0);
+        release_operands(b, operands, m, layouts);
         return;
     }
     let (_, lanes) = return_layout(&element_type, layouts);
-    store_in_collection(
-        b,
-        value,
-        &lowered_value,
-        raw[0],
-        pointer,
-        &lanes,
-        values,
-        m,
-        layouts,
-    );
+    store_in_collection(b, value, &lowered_value, pointer, &lanes, m, layouts);
+    release_operands(b, operands, m, layouts);
 }
 
-/// Stores a value in an element of a list or map, or in part of one, at the offsets in
-/// `lanes`. The collection gets its own copies of strings and its own references.
+/// Replaces the value in an element of a list or map, or in part of one, at the offsets
+/// in `lanes`.
 fn store_in_collection(
     b: &mut FunctionBuilder,
     value: &Expr,
     (lowered, ty): &(Vec<Value>, Type),
-    collection: Value,
     pointer: Value,
     lanes: &[(ClifType, i32)],
-    values: &Values,
     m: &mut ObjectModule,
     layouts: &HashMap<String, StructLayout>,
 ) {
-    let raises = unchecked_raises();
-    let kinds = managed_lane_kinds(ty, layouts);
-    // Collections don't track what functions and enums hold, so those only need to
-    // keep it alive.
-    let tracked = !holds_untracked(ty, layouts) && kinds.len() == lowered.len();
-    if !tracked {
-        emit_retain_borrowed_with_layouts(b, value, lowered, ty, m, layouts);
+    emit_retain_borrowed(b, value, lowered, ty, m, layouts);
+    let old: Vec<Value> = lanes
+        .iter()
+        .map(|(ty, offset)| b.ins().load(*ty, MemFlags::new(), pointer, *offset))
+        .collect();
+    for (item, (_, offset)) in lowered.iter().zip(lanes) {
+        b.ins().store(MemFlags::new(), *item, pointer, *offset);
     }
-    for (lane, (item, (_, offset))) in lowered.iter().zip(lanes).enumerate() {
-        match kinds.get(lane) {
-            Some(2) if tracked => {
-                let slot = b.ins().iadd_imm(pointer, i64::from(*offset));
-                let _ = runtime_call(
-                    b,
-                    m,
-                    "xenith_replace_reference",
-                    vec![AbiParam::new(types::I64); 3],
-                    vec![],
-                    &[collection, slot, *item],
-                );
-            }
-            _ => {
-                b.ins().store(MemFlags::new(), *item, pointer, *offset);
-            }
-        }
-    }
-    if tracked {
-        release_owned_temporary_with_layouts(b, value, lowered, ty, m, layouts);
-    }
-    emit_needed_error_check(b, values, raises, m, layouts);
-}
-
-fn holds_untracked(ty: &Type, layouts: &HashMap<String, StructLayout>) -> bool {
-    match ty {
-        Type::Function(_, _) => true,
-        Type::Tuple(elements) => elements.iter().any(|ty| holds_untracked(ty, layouts)),
-        Type::Named(name) => {
-            layouts[name].variants.is_some()
-                || layouts[name]
-                    .fields
-                    .iter()
-                    .any(|(_, ty)| holds_untracked(ty, layouts))
-        }
-        _ => false,
-    }
+    emit_release_one(b, &old, ty, m, layouts);
 }
 
 /// Splits a place into what comes before its last fields, and those fields:
@@ -7705,10 +7445,9 @@ fn lower_field_assignment(
     if let Expr::Name(name) = base {
         let (mut lanes, ty) = values[name].clone();
         let (range, field_type) = field_lanes(&ty, &fields, layouts);
-        let (lowered, _) =
-            lower_binding(b, value, Some(&field_type), values, ids, m, layouts);
-        emit_retain_borrowed_with_layouts(b, value, &lowered, &field_type, m, layouts);
-        emit_release_one_with_layouts(b, &lanes[range.clone()], &field_type, m, layouts);
+        let (lowered, _) = lower_binding(b, value, Some(&field_type), values, ids, m, layouts);
+        emit_retain_borrowed(b, value, &lowered, &field_type, m, layouts);
+        emit_release_one(b, &lanes[range.clone()], &field_type, m, layouts);
         lanes[range].copy_from_slice(&lowered);
         return Some((name.clone(), lanes));
     }
@@ -7720,8 +7459,9 @@ fn lower_field_assignment(
     else {
         unreachable!("the parser only accepts places")
     };
-    let (raw, collection_type) = lower(b, collection, values, ids, m, layouts);
-    let index = lower(b, index, values, ids, m, layouts).0;
+    let operands = held();
+    let (raw, collection_type) = lower_operand(b, collection, values, ids, m, layouts);
+    let index = lower_operand(b, index, values, ids, m, layouts).0;
     let (Type::List(element) | Type::Map(_, element)) = &collection_type else {
         unreachable!("checked place")
     };
@@ -7744,17 +7484,8 @@ fn lower_field_assignment(
         emit_needed_error_check(b, values, raises, m, layouts);
         pointer
     };
-    store_in_collection(
-        b,
-        value,
-        &lowered,
-        raw[0],
-        pointer,
-        &lanes[range],
-        values,
-        m,
-        layouts,
-    );
+    store_in_collection(b, value, &lowered, pointer, &lanes[range], m, layouts);
+    release_operands(b, operands, m, layouts);
     None
 }
 
@@ -7789,18 +7520,7 @@ fn lower_binding(
                 vec![AbiParam::new(types::I64)],
                 &[zero, width],
             );
-            if managed_descriptor_supported(element, layouts) {
-                let (offsets, kinds, count) = managed_lane_metadata(b, element, layouts);
-                let count_value = b.ins().iconst(types::I64, count);
-                let _ = runtime_call(
-                    b,
-                    m,
-                    "xenith_list_set_managed_descriptor",
-                    vec![AbiParam::new(types::I64); 4],
-                    vec![],
-                    &[raw[0], count_value, offsets, kinds],
-                );
-            }
+            describe_elements(b, m, raw[0], element, layouts);
             (raw, Type::List(element.clone()))
         }
         (Some(Type::Map(key, value_type)), Expr::Map(pairs, _)) if pairs.is_empty() => {
@@ -7816,19 +7536,7 @@ fn lower_binding(
                 vec![AbiParam::new(types::I64)],
                 &[zero, width],
             );
-            // Its values are tracked from the first one that is added.
-            if managed_descriptor_supported(value_type, layouts) {
-                let (offsets, kinds, count) = managed_lane_metadata(b, value_type, layouts);
-                let count_value = b.ins().iconst(types::I64, count);
-                let _ = runtime_call(
-                    b,
-                    m,
-                    "xenith_map_set_managed_descriptor",
-                    vec![AbiParam::new(types::I64); 4],
-                    vec![],
-                    &[raw[0], count_value, offsets, kinds],
-                );
-            }
+            describe_elements(b, m, raw[0], value_type, layouts);
             (raw, Type::Map(key.clone(), value_type.clone()))
         }
         _ => lower(b, value, values, ids, m, layouts),
@@ -7837,6 +7545,9 @@ fn lower_binding(
 
 // `XenithList` in runtime.rs: its length comes first and its elements at this offset.
 const LIST_DATA: i64 = 32;
+
+// The size of `XenithRcHeader` in runtime.rs, which comes before every text.
+const TEXT_HEADER: i64 = 32;
 
 fn list_length(b: &mut FunctionBuilder, list: Value) -> Value {
     b.ins().load(types::I64, MemFlags::trusted(), list, 0)

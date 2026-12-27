@@ -196,8 +196,8 @@ fn compiles_native_closure_captures_with_arc_cleanup() {
     let object_bytes = std::fs::read(&object).unwrap();
     assert!(
         object_bytes
-            .windows(b"xenith_closure_set_mask".len())
-            .any(|window| window == b"xenith_closure_set_mask")
+            .windows(b"xenith_closure_set_descriptor".len())
+            .any(|window| window == b"xenith_closure_set_descriptor")
     );
     let executable = dir.path().join("main");
     link_host(&object, &executable).unwrap();
