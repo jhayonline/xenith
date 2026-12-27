@@ -119,6 +119,29 @@ that, build with a `cc` in `PATH` that adds `-fsanitize=address`, and a new
 `mut` parameters exist only up to code generation, where `mutation.rs` turns them into
 return values. Before that, `shadow.rs` gives variables that hide others their own names.
 
+## Tasks, the network and TLS
+
+`src/native/tasks.c` is part of the runtime; `runtime.rs` puts it between its own two halves.
+
+- Each task has a stack of its own, and `xenith_switch_stacks`, in assembly for arm64 and
+  x86-64, goes from one to another. Only one runs at a time, on the program's own thread.
+  The current error belongs to a task, so a switch saves and restores it.
+- Whatever waits calls `xenith_wait_socket`, `xenith_sleep` or `xenith_blocking`. Without
+  other tasks these just block. Otherwise the scheduler runs another task, and sleeps in
+  `kqueue` or `epoll` when none can go on.
+- `xenith_blocking` gives a call that can only block to a helper thread. That call must not
+  touch the runtime, which has no locks.
+- Host functions may let other tasks run, so they must not keep pointers into something
+  that another task could change or free.
+- The runtime opens the TLS library with `dlopen` when a program first uses it, so programs
+  don't depend on it. `xenith_secure` has the TLS state of a connection by its number.
+
+`tests/native_tasks.rs` covers this. AddressSanitizer is told about every switch.
+
+Most host functions are in the table `check::host_functions`. The C function for `name` is
+`xenith_name`; integers are passed as `int64_t`, and it writes the parts of its result to
+`out`, also after an error.
+
 ## Libraries
 
 A program without `main` that exports functions from its main file builds as a shared
