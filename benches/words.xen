@@ -1,0 +1,17 @@
+# Native compiler benchmark: counting 2,000,000 words, of which 5,000 are different.
+function main() -> i32 {
+    let mut counts: map<string, i32> = {};
+
+    for (i in range(0, 2000000)) {
+        let word = "word{i - i / 5000 * 5000}";
+        if (contains(counts, word)) {
+            counts[word] = counts[word] + 1;
+        } else {
+            counts[word] = 1;
+        }
+    }
+
+    let sample = counts["word42"];
+    echo("{len(counts)} {sample}");
+    return 0;
+}

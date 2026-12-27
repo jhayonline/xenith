@@ -13,5 +13,6 @@ time target/host/debug/loop_bench
 ```
 
 In place of `counting_loop.xen`, use `fib.xen` to measure recursive calls,
-`floats.xen` for floating-point arithmetic, or `bodies.xen` for structs in a list. Build first and time the executable separately so compilation time is
+`floats.xen` for floating-point arithmetic, `bodies.xen` for structs in a list, or
+`words.xen` for a map that grows. Build first and time the executable separately so compilation time is
 not included in the program measurement.
