@@ -98,6 +98,7 @@ fn emit_object_on_this_thread(program: &TypedProgram, output: &Path) -> Result<(
     );
     ERROR_SOURCES.with(|sources| sources.borrow_mut().clear());
     ERROR_SITES.with(|sites| sites.borrow_mut().clear());
+    NEVER_FAIL.with(|functions| functions.borrow_mut().clear());
     DESCRIPTORS.with(|descriptors| descriptors.borrow_mut().clear());
     CLOSURES.with(|closures| closures.take());
     let all_functions = &program.0.functions;
@@ -135,7 +136,7 @@ fn emit_object_on_this_thread(program: &TypedProgram, output: &Path) -> Result<(
     }
     ERROR_FUNCTIONS.with(|functions| functions.replace(error_functions));
     INLINED.with(|functions| functions.replace(inlined));
-    for f in all_functions {
+    for f in callees_first(all_functions) {
         if let Some(number) = external_numbers.get(&f.name) {
             let result = &original_results[&f.name];
             emit_external(&mut module, f, *number, result, &ids, &program.2)?;
@@ -711,6 +712,7 @@ fn emit(
                 inlined: None,
             })
         });
+        CAN_FAIL.with(|can| can.set(false));
         UNCHECKED_RAISES.with(|raises| raises.set(0));
         INLINING.with(|inlining| inlining.replace((vec![f.name.clone()], 0)));
         let mut at = usize::from(return_area.is_some());
@@ -908,6 +910,9 @@ fn emit(
         FUNCTION_EXIT.with(|exit| exit.borrow_mut().take());
         b.finalize();
     }
+    if !CAN_FAIL.with(|can| can.get()) {
+        NEVER_FAIL.with(|functions| functions.borrow_mut().insert(f.name.clone()));
+    }
     checks::remove_known(&mut c.func);
     m.define_function(id, &mut c)
         .map_err(|e| NativeError::not_implemented(format!("{e}\n{}", c.func.display())))?;
@@ -933,6 +938,12 @@ thread_local! {
     /// The `XenithErrorFunction`s of all functions, by name.
     static ERROR_FUNCTIONS: std::cell::RefCell<HashMap<String, DataId>> =
         std::cell::RefCell::new(HashMap::new());
+    /// The functions compiled so far that never leave an error behind. Their callers
+    /// don't check for one.
+    static NEVER_FAIL: std::cell::RefCell<HashSet<String>> =
+        std::cell::RefCell::new(HashSet::new());
+    /// Whether the function being lowered can raise an error.
+    static CAN_FAIL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The source offset that an error raised by the code being lowered has.
     static ERROR_OFFSET: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// How many operations that can raise were lowered without a check after them.
@@ -949,6 +960,7 @@ fn locate_errors(span: Span) {
 }
 
 fn note_raise() {
+    CAN_FAIL.with(|can| can.set(true));
     UNCHECKED_RAISES.with(|raises| raises.set(raises.get() + 1));
 }
 
@@ -1234,6 +1246,49 @@ fn weight(statements: &[Stmt]) -> usize {
         };
     });
     weight
+}
+
+/// The functions in an order where, as far as possible, each comes after those it calls.
+fn callees_first(functions: &[Function]) -> Vec<&Function> {
+    let positions: HashMap<&str, usize> = functions
+        .iter()
+        .enumerate()
+        .map(|(position, function)| (function.name.as_str(), position))
+        .collect();
+    let calls = |function: &Function| {
+        let mut callees = Vec::new();
+        visit_expressions(&function.body, &mut |expression| {
+            if let Expr::Call { name, .. } = expression {
+                let method = name.split_once("__").map(|(_, method)| method);
+                let callee = positions
+                    .get(name.as_str())
+                    .or_else(|| positions.get(method?));
+                callees.extend(callee);
+            }
+        });
+        callees
+    };
+    let mut order = Vec::new();
+    let mut started = vec![false; functions.len()];
+    for first in 0..functions.len() {
+        if std::mem::replace(&mut started[first], true) {
+            continue;
+        }
+        let mut path = vec![(first, calls(&functions[first]))];
+        while let Some((position, callees)) = path.last_mut() {
+            match callees.pop() {
+                Some(callee) if !std::mem::replace(&mut started[callee], true) => {
+                    path.push((callee, calls(&functions[callee])));
+                }
+                Some(_) => {}
+                None => {
+                    order.push(&functions[*position]);
+                    path.pop();
+                }
+            }
+        }
+    }
+    order
 }
 
 /// The function to put in the place of a call, if there is one.
@@ -6972,7 +7027,14 @@ fn lower_inner(
             };
             let callee = m.declare_func_in_func(ids[callee_name].0, b.func);
             let call = b.ins().call(callee, &a);
-            note_raise();
+            if !NEVER_FAIL.with(|functions| functions.borrow().contains(callee_name)) {
+                let could = CAN_FAIL.with(|can| can.get());
+                note_raise();
+                // Calling itself is no reason for a function to fail.
+                if INLINING.with(|inlining| inlining.borrow().0[0] == callee_name) {
+                    CAN_FAIL.with(|can| can.set(could));
+                }
+            }
             let values = if let Some(return_buffer) = return_buffer {
                 return_layout(result_type, l)
                     .1
