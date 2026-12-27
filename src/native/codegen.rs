@@ -7188,6 +7188,8 @@ const NEVER_RAISE: &[&str] = &[
     "xenith_error_abort_if_pending",
     "xenith_error_catch",
     "xenith_set_descriptor",
+    "xenith_format_i64",
+    "xenith_format_f64",
     "xenith_return_texts",
 ];
 
