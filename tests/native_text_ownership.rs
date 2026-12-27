@@ -459,3 +459,69 @@ function main() -> i32 {
          0 ran 1\n\none\n"
     );
 }
+
+#[test]
+fn variables_that_keep_their_value() {
+    let output = run(r#"
+struct User {
+    name: string,
+    tags: list<string>
+}
+function longer(a: User, b: User) -> User { return len(a.name) > len(b.name) ? a : b; }
+function longest(a: User, b: User, c: User) -> User { return longer(a, longer(b, c)); }
+function other(a: User, b: User) -> User {
+    if (len(a.tags) > 1) return b;
+
+    let made = User { name: a.name + b.name, tags: a.tags };
+    return len(made.name) > 8 ? made : a;
+}
+function named(a: User, b: User) -> User {
+    if (a.name == b.name) panic("both are {a.name}");
+
+    return len(a.name) > len(b.name) ? a : b;
+}
+function make(name: string) -> User { return User { name: name + "!", tags: [name + "?"] }; }
+
+function main() -> i32 {
+    let mut users: list<User> = [];
+    for (i in range(0, 5)) {
+        let zeros = i == 3 ? "000" : "0";
+        users = append(users, make("u{i}{zeros}"));
+    }
+
+    let mut best = users[0];
+    for (round in range(0, 3)) {
+        for (user in users) best = longer(user, best);
+        for (user in users) best = len(user.name) > len(best.name) ? user : best;
+    }
+    echo("{best.name} {best.tags[0]}");
+
+    best = best;
+    best = longest(users[1], best, users[2]);
+    best = true ? best : users[0];
+    best = false ? best : longer(users[4], users[0]);
+    echo("{best.name} {best.tags[0]}");
+
+    for (user in users) best = other(user, best);
+    echo("{best.name} {best.tags[0]}");
+
+    try {
+        for (user in users) best = named(user, best);
+        best = named(best, best);
+    } catch (error) {
+        echo(error.message);
+    }
+    let none: list<User> = [];
+    users = none;
+    echo("{best.name} {best.tags[0]}");
+
+    let mut word = "a{len(users)}";
+    for (i in range(0, 4)) word = i == 2 ? word + "b" : word;
+    word = len(word) > 2 ? word : "none";
+    echo(word);
+
+    return 0;
+}
+"#);
+    assert_eq!(output, "u3000! u3000?\nu00! u00?\nu40!u3000!u20! u40?\nboth are u40!u3000!u20!\nu40!u3000!u20! u40?\na0b\n");
+}

@@ -423,6 +423,7 @@ fn emit_external(
             return_area,
             result: f.result.clone(),
             inlined: None,
+            replaces: None,
         })
     });
     let slot = |b: &mut FunctionBuilder, size: u32| {
@@ -727,6 +728,7 @@ fn emit(
                 return_area,
                 result: f.result.clone(),
                 inlined: None,
+                replaces: None,
             })
         });
         CAN_FAIL.with(|can| can.set(false));
@@ -869,11 +871,7 @@ fn emit(
                     vals.insert(name.clone(), v);
                 }
                 Stmt::Assign { name, value, .. } => {
-                    let v = lower(&mut b, value, &vals, ids, m, l);
-                    emit_retain_borrowed(&mut b, value, &v.0, &v.1, m, l);
-                    if let Some((old, old_ty)) = vals.get(name) {
-                        emit_release_one(&mut b, old, old_ty, m, l);
-                    }
+                    let v = lower_replacement(&mut b, value, &vals[name], &vals, ids, m, l);
                     vals.insert(name.clone(), v);
                 }
                 Stmt::IndexAssign { base, index, value } => {
@@ -1407,6 +1405,7 @@ fn lower_inlined(
     name: &str,
     function: &Inlined,
     arguments: &[&Expr],
+    replaces: Option<&(Vec<Value>, Type)>,
     values: &Values,
     ids: &HashMap<String, (FuncId, Type)>,
     m: &mut ObjectModule,
@@ -1438,6 +1437,7 @@ fn lower_inlined(
         return_area: None,
         result: function.result.clone(),
         inlined: Some(InlinedExit { returned, raised, raises: false }),
+        replaces: replaces.cloned(),
     };
     let outer_exit = FUNCTION_EXIT.with(|current| current.replace(Some(exit)));
     let outer_targets = TRY_TARGETS.with(|targets| targets.take());
@@ -1875,6 +1875,68 @@ fn release_operands(
     }
 }
 
+/// Lowers the new value of a variable, and releases `old`, the one it had. Where the
+/// variable keeps its value, as in `best = better(user, best)`, nothing is counted.
+fn lower_replacement(
+    b: &mut FunctionBuilder,
+    value: &Expr,
+    old: &(Vec<Value>, Type),
+    values: &Values,
+    ids: &HashMap<String, (FuncId, Type)>,
+    m: &mut ObjectModule,
+    layouts: &HashMap<String, StructLayout>,
+) -> (Vec<Value>, Type) {
+    let is_counted = !references(&old.1, layouts).is_empty();
+    match unlocated(value) {
+        Expr::Conditional { condition, then, otherwise } if is_counted => {
+            let condition = lower_condition(b, condition, values, ids, m, layouts);
+            let [yes, no, merge] = std::array::from_fn(|_| b.create_block());
+            for lane in flat(&old.1, layouts) {
+                b.append_block_param(merge, lane);
+            }
+            b.ins().brif(condition, yes, &[], no, &[]);
+            for (block, branch) in [(yes, then), (no, otherwise)] {
+                b.switch_to_block(block);
+                b.seal_block(block);
+                let lanes = lower_replacement(b, branch, old, values, ids, m, layouts).0;
+                b.ins().jump(merge, &lanes);
+            }
+            b.switch_to_block(merge);
+            b.seal_block(merge);
+            return (b.block_params(merge).to_vec(), old.1.clone());
+        }
+        Expr::Call { name, arguments, .. }
+            if is_counted
+                && ids.contains_key(name)
+                && !values.contains_key(name)
+                && arguments.iter().all(is_variable) =>
+        {
+            if let Some(function) = inlined_callee(name) {
+                let arguments: Vec<&Expr> = arguments.iter().collect();
+                let lanes = lower_inlined(
+                    b, name, &function, &arguments, Some(old), values, ids, m, layouts,
+                );
+                return (lanes, old.1.clone());
+            }
+        }
+        _ => {}
+    }
+    let raises = unchecked_raises();
+    let lowered = lower(b, value, values, ids, m, layouts);
+    if lowered.0 == old.0 && !is_owned(value) {
+        return lowered;
+    }
+    emit_retain_borrowed(b, value, &lowered.0, &lowered.1, m, layouts);
+    // The variable still has the old value if this leaves with an error.
+    if unchecked_raises() != raises {
+        emit_error_check(b, values, Some((&lowered.0, &lowered.1)), m, layouts);
+        UNCHECKED_RAISES.with(|unchecked| unchecked.set(raises));
+    }
+    emit_release_one(b, &old.0, &old.1, m, layouts);
+    lowered
+}
+
+
 fn assigned_names(statements: &[Stmt], values: &Values) -> Vec<String> {
     assigned_names_in_scope(statements, values, &HashSet::new())
 }
@@ -2048,6 +2110,8 @@ struct FunctionExit {
     result: Type,
     /// Set while a call is replaced by the body of the function.
     inlined: Option<InlinedExit>,
+    /// The value of the variable that the inlined function's result is assigned to.
+    replaces: Option<(Vec<Value>, Type)>,
 }
 
 /// Where the body of an inlined function goes instead of returning.
@@ -2227,8 +2291,14 @@ fn emit_return_checked(
     layouts: &HashMap<String, StructLayout>,
     return_area: Option<Value>,
 ) {
-    let (returned, ty) = lower(b, expression, values, ids, m, layouts);
-    emit_retain_borrowed(b, expression, &returned, &ty, m, layouts);
+    let replaces = FUNCTION_EXIT.with(|exit| exit.borrow().as_ref()?.replaces.clone());
+    let (returned, ty) = if let Some(old) = &replaces {
+        lower_replacement(b, expression, old, values, ids, m, layouts)
+    } else {
+        let lowered = lower(b, expression, values, ids, m, layouts);
+        emit_retain_borrowed(b, expression, &lowered.0, &lowered.1, m, layouts);
+        lowered
+    };
     if unchecked_raises() > 0 {
         emit_error_check(b, values, Some((&returned, &ty)), m, layouts);
         UNCHECKED_RAISES.with(|raises| raises.set(0));
@@ -2469,11 +2539,8 @@ fn lower_branch(
                 values.insert(name.clone(), lowered);
             }
             Stmt::Assign { name, value, .. } => {
-                let lowered = lower(b, value, values, ids, m, layouts);
-                emit_retain_borrowed(b, value, &lowered.0, &lowered.1, m, layouts);
-                if let Some((old, old_ty)) = values.get(name) {
-                    emit_release_one(b, old, old_ty, m, layouts);
-                }
+                let lowered =
+                    lower_replacement(b, value, &values[name], values, ids, m, layouts);
                 if !shadowed.contains(name) {
                     record_assignment(loops, name, &lowered.0);
                 }
@@ -7104,7 +7171,7 @@ fn lower_inner(
             let arguments: Vec<&Expr> = receiver.iter().chain(arguments).collect();
             if let Some(function) = inlined_callee(callee_name) {
                 let result =
-                    lower_inlined(b, callee_name, &function, &arguments, v, ids, m, l);
+                    lower_inlined(b, callee_name, &function, &arguments, None, v, ids, m, l);
                 return (result, function.result.clone());
             }
             let operands = held();
