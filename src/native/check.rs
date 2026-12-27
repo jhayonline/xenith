@@ -1761,20 +1761,7 @@ fn layouts(program: &Program, errors: &mut Vec<Diagnostic>) -> HashMap<String, S
             .iter()
             .map(|variant| (variant.name.clone(), variant.payload.clone()))
             .collect();
-        let max_payload_lanes = enumeration
-            .variants
-            .iter()
-            .map(|variant| {
-                variant
-                    .payload
-                    .iter()
-                    .map(|ty| abi_lanes(ty, &layouts))
-                    .sum()
-            })
-            .max()
-            .unwrap_or(0);
-        let mut fields = vec![("__tag".into(), Type::I32)];
-        fields.extend((0..max_payload_lanes).map(|index| (format!("__payload{index}"), Type::I64)));
+        let fields = vec![("__tag".into(), Type::I32)];
         if layouts
             .insert(
                 enumeration.name.clone(),
@@ -1822,15 +1809,7 @@ fn layouts(program: &Program, errors: &mut Vec<Diagnostic>) -> HashMap<String, S
                     )
                 })
                 .collect();
-            let max_payload_lanes = variants
-                .iter()
-                .map(|(_, payload)| payload.iter().map(|ty| abi_lanes(ty, &layouts)).sum())
-                .max()
-                .unwrap_or(0);
-            let mut fields = vec![("__tag".into(), Type::I32)];
-            fields.extend(
-                (0..max_payload_lanes).map(|index| (format!("__payload{index}"), Type::I64)),
-            );
+            let fields = vec![("__tag".into(), Type::I32)];
             layouts.insert(
                 name,
                 StructLayout {
@@ -1839,6 +1818,16 @@ fn layouts(program: &Program, errors: &mut Vec<Diagnostic>) -> HashMap<String, S
                 },
             );
         }
+    }
+    // An enum has room for its largest payload, which can hold any of the other types.
+    let sizes: Vec<_> = layouts
+        .iter()
+        .filter(|(_, layout)| layout.variants.is_some())
+        .map(|(name, _)| (name.clone(), abi_lanes(&Type::Named(name.clone()), &layouts)))
+        .collect();
+    for (name, lanes) in sizes {
+        let payload = (0..lanes - 1).map(|index| (format!("__payload{index}"), Type::I64));
+        layouts.get_mut(&name).unwrap().fields.extend(payload);
     }
     let mut states = HashMap::new();
     for name in layouts.keys().cloned().collect::<Vec<_>>() {
@@ -1883,11 +1872,19 @@ fn abi_lanes_within(ty: &Type, layouts: &HashMap<String, StructLayout>, visiting
                 return 1;
             };
             visiting.push(name.clone());
-            let lanes = layout
-                .fields
-                .iter()
-                .map(|(_, field)| abi_lanes_within(field, layouts, visiting))
-                .sum();
+            let lanes = match &layout.variants {
+                Some(variants) => {
+                    let payloads = variants.iter().map(|(_, payload)| {
+                        let types = payload.iter();
+                        types.map(|ty| abi_lanes_within(ty, layouts, visiting)).sum()
+                    });
+                    1 + payloads.max().unwrap_or(0)
+                }
+                None => {
+                    let fields = layout.fields.iter();
+                    fields.map(|(_, ty)| abi_lanes_within(ty, layouts, visiting)).sum()
+                }
+            };
             visiting.pop();
             lanes
         }
@@ -1904,7 +1901,11 @@ fn validate_layout(
     match states.get(name) {
         Some(1) => {
             errors.push(Diagnostic {
-                message: "recursive struct layout".into(),
+                message: if layouts[name].variants.is_some() {
+                    format!("enum `{name}` contains itself: keep the inner value in a list")
+                } else {
+                    "recursive struct layout".into()
+                },
                 span: None,
             });
             return;
@@ -1923,6 +1924,14 @@ fn validate_layout(
                     span: None,
                 });
             }
+        }
+    }
+    let variants = layouts[name].variants.iter().flatten();
+    for ty in variants.flat_map(|(_, payload)| payload) {
+        if let Type::Named(payload_type) = ty
+            && layouts.contains_key(payload_type)
+        {
+            validate_layout(payload_type, layouts, states, errors);
         }
     }
     states.insert(name.into(), 2);

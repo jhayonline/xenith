@@ -233,3 +233,48 @@ function main() -> i32 {
     assert_eq!(String::from_utf8_lossy(&output.stdout), "found 3\n");
     assert_eq!(output.status.code(), Some(42));
 }
+
+#[test]
+fn an_enum_has_room_for_a_struct_with_an_optional_value() {
+    let source = r#"
+struct Person {
+    name: string,
+    age: Option<string>,
+    size: i32
+}
+enum Event {
+    Quit,
+    Joined(Person)
+}
+
+function size(event: Event) -> i32 {
+    return match (event) {
+        Joined(person) => person.size
+        Quit => 0
+    };
+}
+
+function main() -> i32 {
+    return size(Joined(Person { name: "ann", age: Some("4"), size: 42 }));
+}
+"#;
+    let program = parse(Path::new("src/main.xen"), source).unwrap();
+    let typed = check(&program).unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let object = directory.path().join("main.o");
+    let executable = directory.path().join("main");
+    emit_object(&typed, &object).unwrap();
+    link_host(&object, &executable).unwrap();
+    assert_eq!(Command::new(executable).status().unwrap().code(), Some(42));
+}
+
+#[test]
+fn an_enum_that_contains_itself_is_an_error() {
+    let source = "enum Tree { Leaf, Node(Tree) } function main() -> i32 { return 0; }";
+    let program = parse(Path::new("src/main.xen"), source).unwrap();
+    let errors = check(&program).unwrap_err();
+    assert_eq!(
+        errors[0].message,
+        "enum `Tree` contains itself: keep the inner value in a list"
+    );
+}
