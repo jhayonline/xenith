@@ -525,3 +525,175 @@ function main() -> i32 {
 "#);
     assert_eq!(output, "u3000! u3000?\nu00! u00?\nu40!u3000!u20! u40?\nboth are u40!u3000!u20!\nu40!u3000!u20! u40?\na0b\n");
 }
+
+/// Appending in place, loops that borrow their list, and empty lists that are constants.
+#[test]
+fn lists_that_grow_and_are_shared() {
+    let output = run(r#"
+struct Node {
+    name: string,
+    children: list<Node>
+}
+struct Bag {
+    items: list<string>,
+    label: string
+}
+
+function make(depth: i32, name: string) -> Node {
+    if (depth == 0) return Node { name: "leaf {name}", children: [] };
+
+    return Node {
+        name: name,
+        children: [make(depth - 1, "{name}l"), make(depth - 1, "{name}r")]
+    };
+}
+function count(node: Node) -> i32 {
+    let mut total = 1;
+    for (child in node.children) total += count(child);
+
+    return total;
+}
+function find(node: Node, name: string) -> string {
+    if (node.name == name) return node.name;
+
+    for (child in node.children) {
+        let found = find(child, name);
+        if (found != "") return found;
+    }
+
+    return "";
+}
+
+# These two call each other, and one replaces elements.
+function even(items: list<string>, n: i32) -> i32 {
+    if (n == 0) return 0;
+
+    return odd(items, n - 1);
+}
+function odd(items: list<string>, n: i32) -> i32 {
+    let mut own = items;
+    own[0] = "replaced {n}";
+    if (n == 0) return 1;
+
+    return even(own, n - 1);
+}
+
+function risky(n: i32) -> string {
+    if (n == 3) panic("no {n}");
+
+    return "text {n}";
+}
+function collect(limit: i32) -> list<string> {
+    let mut items: list<string> = [];
+    for (i in range(0, limit)) items = append(items, risky(i));
+
+    return items;
+}
+function first_long(bag: Bag) -> string {
+    for (item in bag.items) {
+        if (len(item) > 6) return item;
+    }
+
+    return "none";
+}
+
+function main() -> i32 {
+    let tree = make(4, "t");
+    let leaf = find(tree, "leaf tlrlr");
+    let missing = find(tree, "x");
+    echo("{count(tree)} {leaf} [{missing}]");
+
+    # Both start as the same empty list.
+    let mut a: list<string> = [];
+    let mut b: list<string> = [];
+    for (i in range(0, 20)) {
+        a = append(a, "a{i}");
+        if (i == 9) b = a;
+    }
+    b = append(b, "end");
+    let kept = b;
+    b = append(b, "after");
+    echo("{len(a)} {len(b)} {len(kept)} {a[10]} {b[10]} {b[11]} {kept[10]}");
+
+    # Appending a variable, a part of one, and an element of the same list.
+    let name = "name {len(a)}";
+    let bag = Bag { items: [name, "longer {name}"], label: name };
+    for (i in range(0, 12)) {
+        a = append(a, name);
+        a = append(a, bag.label);
+        a = append(a, bag.items[1]);
+        a = append(a, a[i]);
+    }
+    echo("{len(a)} {a[20]} {a[21]} {a[22]} {a[23]} {a[67]} {first_long(bag)}");
+
+    # The loop goes over the list as it was.
+    let mut grown = ["x", "y {name}"];
+    for (item in grown) grown = append(grown, "{item}!");
+    echo("{len(grown)} {grown[2]} {grown[3]}");
+
+    let mut words = ["p{len(a)}", "q{len(a)}"];
+    let mut seen = "";
+    for (word in words) {
+        words[1] = "changed {word}";
+        seen = "{seen}{word} ";
+    }
+    echo("{seen}{words[1]}");
+
+    let mut changing = ["m{len(a)}", "n{len(a)}"];
+    let mut result = 0;
+    for (item in changing) result = result + even(changing, 3) + len(item);
+    echo("{result} {changing[0]}");
+
+    let mut box = Bag { items: ["i {name}", "j {name}"], label: "" };
+    for (item in box.items) box = Bag { items: [item], label: "{box.label}{item}" };
+    echo("{box.label} {len(box.items)}");
+
+    let mut partial: list<string> = ["start {name}"];
+    try {
+        for (i in range(0, 5)) partial = append(partial, risky(i));
+    } catch (error) {
+        echo("caught {error.message} with {len(partial)}");
+    }
+    try {
+        for (item in partial) {
+            let pair = [item, risky(3)];
+            echo(pair[0]);
+        }
+    } catch (error) {
+        echo("caught {error.message}");
+    }
+    try {
+        echo("{len(collect(3))} {len(collect(5))}");
+    } catch (error) {
+        echo("caught {error.message}");
+    }
+
+    let mut nested: list<list<string>> = [];
+    for (i in range(0, 10)) {
+        let mut inner: list<string> = [];
+        for (j in range(0, i)) inner = append(inner, "{i}-{j}");
+        nested = append(nested, inner);
+    }
+    let mut total = 0;
+    for (row in nested) {
+        for (cell in row) total += len(cell);
+    }
+    echo("{total} {nested[9][8]} {len(nested[0])}");
+    return 0;
+}
+"#);
+    let expected = [
+        "31 leaf tlrlr []",
+        "20 12 11 a10 end after end",
+        "68 name 20 name 20 longer name 20 a0 a11 name 20",
+        "4 x! y name 20!",
+        "p68 changed p68 changed changed p68",
+        "8 replaced 0",
+        "i name 20j name 20 1",
+        "caught no 3 with 4",
+        "caught no 3",
+        "caught no 3",
+        "135 9-8 0",
+    ];
+    assert_eq!(output.lines().collect::<Vec<_>>(), expected);
+}
