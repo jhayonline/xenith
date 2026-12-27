@@ -559,8 +559,8 @@ function main() -> i32 {
     let bytes = fs::read(object).unwrap();
     assert!(
         bytes
-            .windows(b"xenith_release".len())
-            .any(|window| window == b"xenith_release")
+            .windows(b"xenith_free".len())
+            .any(|window| window == b"xenith_free")
     );
     assert_eq!(Command::new(executable).status().unwrap().code(), Some(0));
 }
@@ -626,8 +626,8 @@ function main() -> i32 {
     let bytes = fs::read(object).unwrap();
     assert!(
         bytes
-            .windows(b"xenith_release".len())
-            .any(|window| window == b"xenith_release")
+            .windows(b"xenith_free".len())
+            .any(|window| window == b"xenith_free")
     );
 }
 
@@ -651,8 +651,8 @@ function main() -> i32 {
     let bytes = fs::read(object).unwrap();
     assert!(
         bytes
-            .windows(b"xenith_release".len())
-            .any(|window| window == b"xenith_release")
+            .windows(b"xenith_free".len())
+            .any(|window| window == b"xenith_free")
     );
 }
 
@@ -751,7 +751,7 @@ function main() -> i32 {
         .unwrap();
     assert!(dump.status.success());
     let text = String::from_utf8_lossy(&dump.stdout);
-    assert!(text.matches("xenith_release").count() >= 2, "{text}");
+    assert!(text.matches("xenith_free").count() >= 2, "{text}");
 }
 
 #[test]

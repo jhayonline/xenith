@@ -3682,6 +3682,7 @@ fn lower_inner(
             let (width, lanes) = return_layout(&element_type, l);
             let length = b.ins().iconst(types::I64, elements.len() as i64);
             let width_value = b.ins().iconst(types::I64, width as i64);
+            let raises = unchecked_raises();
             let raw = runtime_call(
                 b,
                 m,
@@ -3690,26 +3691,23 @@ fn lower_inner(
                 vec![AbiParam::new(types::I64)],
                 &[length, width_value],
             )[0];
+            // Without memory there is no list, and nowhere to put the elements.
+            emit_error_check(b, v, None, m, l);
+            UNCHECKED_RAISES.with(|unchecked| unchecked.set(raises));
             let list = Type::List(Box::new(element_type.clone()));
-            describe_elements(b, m, raw, &element_type, l);
+            if !references(&element_type, l).is_empty() {
+                let descriptor = type_descriptor(b, m, &element_type, l);
+                b.ins().store(own_flags(), descriptor, raw, 16 - TEXT_HEADER as i32);
+            }
             let operands = held();
             hold(&(vec![raw], list.clone()), l);
-            for (offset, element) in elements.iter().enumerate() {
-                let offset_value = b.ins().iconst(types::I64, offset as i64);
-                let pointer = runtime_call(
-                    b,
-                    m,
-                    "xenith_list_at",
-                    vec![AbiParam::new(types::I64), AbiParam::new(types::I64)],
-                    vec![AbiParam::new(types::I64)],
-                    &[raw, offset_value],
-                )[0];
+            for (position, element) in elements.iter().enumerate() {
+                let start = LIST_DATA as i32 + position as i32 * width as i32;
                 let values = lower(b, element, v, ids, m, l).0;
                 let element_type_ref = infer_lowered_type(element, v, ids, l);
                 emit_retain_borrowed(b, element, &values, &element_type_ref, m, l);
                 for (value, (_, field_offset)) in values.into_iter().zip(lanes.iter()) {
-                    b.ins()
-                        .store(MemFlags::new(), value, pointer, *field_offset);
+                    b.ins().store(MemFlags::new(), value, raw, start + *field_offset);
                 }
             }
             take_held(operands);
