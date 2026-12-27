@@ -61,6 +61,27 @@ Work that succeeds shouldn't pay for errors:
 - `for` over `range(...)` counts without making the list, and `items =
   append(items, value)` grows the list in place if nothing else uses it.
 
+### Speed
+
+- A call to a small function is replaced by its body (`lower_inlined`): a `return` jumps
+  to the code after the call, and an error to the caller's error exit. `INLINE_WEIGHT`
+  and its siblings say what is small. A function that calls itself is inlined into itself
+  once.
+- Functions are compiled after those they call. Callers don't check for an error after a
+  function that can't leave one (`NEVER_FAIL`).
+- `checks.rs` goes over each function before Cranelift does. It removes checks that an
+  earlier one already made, bounds checks of a loop over `len(items)`, overflow checks of
+  numbers that were compared before, and loads that nothing uses. It relies on lists only
+  changing length in `append`, which gives the program a new pointer value.
+- Counting a reference is done in place (`adjust_reference`). After an error it is a call,
+  to keep that code small.
+- A loop variable borrows its element from the list if nothing in the loop can replace
+  elements (`keeps_elements`), and so do the parameters of an inlined function.
+- The runtime reuses freed blocks of up to 512 bytes. Build it with `-DXENITH_NO_POOLS` to
+  have each one come from `malloc`, as with AddressSanitizer.
+- Counts, pools and the current error have no locks. A host may call a library from
+  several threads, but only one at a time.
+
 ### Ownership
 
 Texts, lists, maps and closures are reference-counted. A `XenithRcHeader` comes right
