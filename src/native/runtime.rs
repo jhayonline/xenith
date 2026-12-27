@@ -58,6 +58,7 @@ const SOURCE: &str = concat!(
 #include <spawn.h>
 #include <sys/wait.h>
 #include <signal.h>
+#include <dlfcn.h>
 #include <errno.h>
 #if defined(__linux__)
 #include <sys/epoll.h>
@@ -1321,6 +1322,8 @@ pub fn host_link_args() -> Vec<String> {
     // using --as-needed from dropping the library.
     if cfg!(target_os = "linux") {
         args.push("-Wl,--no-as-needed".into());
+        // Before glibc 2.34, `dlopen` was in a library of its own.
+        args.push("-ldl".into());
     }
     args.push("-lsqlite3".into());
     args

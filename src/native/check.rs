@@ -1983,6 +1983,13 @@ fn host_functions() -> Vec<(&'static str, Vec<Type>, Type)> {
         ("host_task_pause", vec![], Type::Null),
         ("host_task_workers", vec![Type::I32], Type::I32),
         ("host_task_processors", vec![], Type::I32),
+        ("host_tls_server", vec![Type::String, Type::String], Type::Tuple(vec![Type::I64, Type::String])),
+        ("host_tls_secure", vec![Type::I64, Type::I64], Type::String),
+        (
+            "host_tls_connect",
+            vec![Type::String, Type::String, Type::String],
+            Type::Tuple(vec![Type::I64, Type::String]),
+        ),
         ("host_bytes_slice", vec![Type::Bytes, Type::I32, Type::I32], Type::Bytes),
     ]
 }

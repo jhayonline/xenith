@@ -1031,6 +1031,7 @@ pub(super) const STANDARD_MODULES: &[(&str, &str)] = &[
     ("task", "running several things at a time"),
     ("text", "splitting, searching and changing text"),
     ("time", "clocks and sleeping"),
+    ("tls", "secure connections, for HTTPS"),
 ];
 
 /// The declarations of a standard module.
@@ -1244,6 +1245,14 @@ fn standard_native_source(name: &str) -> Option<&'static str> {
              export function pause() -> null { return host_task_pause(); }\n\
              export function workers(count: i32) -> i32 { return host_task_workers(count); }\n\
              export function processors() -> i32 { return host_task_processors(); }",
+        ),
+        "tls" => Some(
+            "export struct TlsError { code: string, message: string, help: string }\n\
+             grab { Outcome } from \"std::outcome\";\n\
+             export function server(certificate: string, key: string) -> Outcome<i64, TlsError> { let result = host_tls_server(certificate, key); let problem = result[1]; if (len(problem) == 0) return Outcome<i64, TlsError>::Pass(result[0]); return Outcome<i64, TlsError>::Fail(TlsError { code: \"XEN-TLS\", message: problem, help: \"give the paths of a PEM certificate chain and its private key\" }); }\n\
+             export function secure(server: i64, connection: i64) -> Outcome<null, TlsError> { let problem = host_tls_secure(server, connection); if (len(problem) == 0) return Outcome<null, TlsError>::Pass(null); return Outcome<null, TlsError>::Fail(TlsError { code: \"XEN-TLS\", message: problem, help: \"close the connection: the client may not use TLS, or not trust the certificate\" }); }\n\
+             export function connect(address: string, host: string) -> Outcome<i64, TlsError> { let result = host_tls_connect(address, host, \"\"); let problem = result[1]; if (len(problem) == 0) return Outcome<i64, TlsError>::Pass(result[0]); return Outcome<i64, TlsError>::Fail(TlsError { code: \"XEN-TLS\", message: problem, help: \"check the host name, and that the server has a certificate for it\" }); }\n\
+             export function connect_trusting(address: string, host: string, certificates: string) -> Outcome<i64, TlsError> { let result = host_tls_connect(address, host, certificates); let problem = result[1]; if (len(problem) == 0) return Outcome<i64, TlsError>::Pass(result[0]); return Outcome<i64, TlsError>::Fail(TlsError { code: \"XEN-TLS\", message: problem, help: \"check the host name, and that the file has the certificate that signed the server's\" }); }",
         ),
         "net" => Some(
             "export function bind(address: string, backlog: i64) -> i64 { return tcp_bind(address, backlog); }\n\

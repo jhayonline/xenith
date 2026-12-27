@@ -1,4 +1,4 @@
-// Tasks and the network. Part of the runtime: `runtime.rs` puts this file between its
+// Tasks, the network and TLS. Part of the runtime: `runtime.rs` puts this file between its
 // own two halves.
 //
 // A task is a function with a stack of its own. Only one runs at any time, so nothing here
@@ -512,12 +512,148 @@ static int xenith_sqlite_open(const char *path, sqlite3 **database) {
 }
 static int xenith_sqlite_close(sqlite3 *database) { xenith_sqlite_wait(database); return sqlite3_close(database); }
 
-// --- TCP ---
+// --- TLS ---
+
+// The library is loaded when a program first uses TLS, so that others don't need it. macOS
+// has LibreSSL, and stops programs that load it without a version.
+#define XENITH_TLS_FUNCTIONS(F) \
+    F(const void *, TLS_server_method, (void)) \
+    F(const void *, TLS_client_method, (void)) \
+    F(void *, SSL_CTX_new, (const void *)) \
+    F(void, SSL_CTX_free, (void *)) \
+    F(long, SSL_CTX_ctrl, (void *, int, long, void *)) \
+    F(int, SSL_CTX_use_certificate_chain_file, (void *, const char *)) \
+    F(int, SSL_CTX_use_PrivateKey_file, (void *, const char *, int)) \
+    F(int, SSL_CTX_check_private_key, (const void *)) \
+    F(int, SSL_CTX_set_default_verify_paths, (void *)) \
+    F(int, SSL_CTX_load_verify_locations, (void *, const char *, const char *)) \
+    F(void, SSL_CTX_set_verify, (void *, int, void *)) \
+    F(void *, SSL_new, (void *)) \
+    F(void, SSL_free, (void *)) \
+    F(int, SSL_set_fd, (void *, int)) \
+    F(long, SSL_ctrl, (void *, int, long, void *)) \
+    F(void *, SSL_get0_param, (void *)) \
+    F(int, X509_VERIFY_PARAM_set1_host, (void *, const char *, size_t)) \
+    F(int, X509_VERIFY_PARAM_set1_ip_asc, (void *, const char *)) \
+    F(int, SSL_accept, (void *)) \
+    F(int, SSL_connect, (void *)) \
+    F(int, SSL_read, (void *, void *, int)) \
+    F(int, SSL_write, (void *, const void *, int)) \
+    F(int, SSL_shutdown, (void *)) \
+    F(int, SSL_get_error, (const void *, int)) \
+    F(long, SSL_get_verify_result, (const void *)) \
+    F(const char *, X509_verify_cert_error_string, (long)) \
+    F(unsigned long, ERR_get_error, (void)) \
+    F(void, ERR_error_string_n, (unsigned long, char *, size_t)) \
+    F(void, ERR_clear_error, (void))
+#define XENITH_TLS_FIELD(result, name, parameters) result (*name) parameters;
+static struct { XENITH_TLS_FUNCTIONS(XENITH_TLS_FIELD) } xenith_tls;
+static int xenith_tls_loaded;
+static int xenith_tls_load(void) {
+    if (xenith_tls_loaded) return 1;
+    static const char *const libraries[] = {
+#if defined(__APPLE__)
+        "/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib", "/usr/local/opt/openssl@3/lib/libssl.3.dylib", "/usr/lib/libssl.48.dylib", "/usr/lib/libssl.46.dylib",
+#else
+        "libssl.so.3", "libssl.so.1.1", "libssl.so.60", "libssl.so.59",
+#endif
+    };
+    for (size_t i = 0; i < sizeof(libraries) / sizeof(*libraries); i++) {
+        void *library = dlopen(libraries[i], RTLD_NOW | RTLD_LOCAL);
+        if (!library) continue;
+        int complete = 1;
+#define XENITH_TLS_LOAD(result, name, parameters) if (!(*(void **)&xenith_tls.name = dlsym(library, #name))) complete = 0;
+        XENITH_TLS_FUNCTIONS(XENITH_TLS_LOAD)
+        if (!complete) { dlclose(library); continue; }
+        // The library writes to sockets that the other side may have closed. Other programs
+        // that this one starts don't inherit a handler, as they would SIG_IGN.
+        struct sigaction before; if (!sigaction(SIGPIPE, NULL, &before) && before.sa_handler == SIG_DFL) signal(SIGPIPE, xenith_ignore_signal);
+        return xenith_tls_loaded = 1;
+    }
+    return 0;
+}
+
+// The TLS of each connection that has it, by its number.
+static void **xenith_secure;
+static int64_t xenith_secure_room;
+static void *xenith_secure_of(int64_t connection) { return connection >= 0 && connection < xenith_secure_room ? xenith_secure[connection] : NULL; }
 
 // How long a connection may take to read or write, as `timeout` set it.
 static int64_t xenith_socket_limit(int fd, int writes) { struct timeval limit = {0, 0}; socklen_t size = sizeof(limit); if (getsockopt(fd, SOL_SOCKET, writes ? SO_SNDTIMEO : SO_RCVTIMEO, &limit, &size) || (!limit.tv_sec && !limit.tv_usec)) return -1; return (int64_t)limit.tv_sec * 1000 + (limit.tv_usec + 999) / 1000; }
 
 static const char xenith_timed_out[] = "the TCP connection took too long", xenith_closed_here[] = "the TCP connection was closed by another task";
+// After a call to the library that gave `result`: waits for what it needs to go on, and
+// gives NULL, or says what is wrong. An end of the connection is an empty text.
+static const char *xenith_tls_wait(void *secure, int fd, int result) {
+    static char message[256];
+    int system = errno, reason = xenith_tls.SSL_get_error(secure, result);
+    if (reason == 2 || reason == 3) {
+        int writes = reason == 3, waited = xenith_wait_socket(fd, writes, xenith_socket_limit(fd, writes));
+        return waited > 0 ? NULL : waited ? xenith_closed_here : xenith_timed_out;
+    }
+    if (reason == 6) return "";
+    long trust = xenith_tls.SSL_get_verify_result(secure);
+    unsigned long code = xenith_tls.ERR_get_error();
+    if (trust) snprintf(message, sizeof(message), "the certificate is not trusted: %s", xenith_tls.X509_verify_cert_error_string(trust));
+    else if (code) { char detail[200]; xenith_tls.ERR_error_string_n(code, detail, sizeof(detail)); const char *last = strrchr(detail, ':'); snprintf(message, sizeof(message), "TLS failed: %s", last && last[1] ? last + 1 : detail); }
+    else snprintf(message, sizeof(message), "TLS failed: %s", result < 0 && system ? strerror(system) : "the other side ended the connection");
+    return message;
+}
+static const char *xenith_tls_start(void *context, int fd, const char *host) {
+    if (fd >= xenith_secure_room) {
+        int64_t room = xenith_secure_room ? xenith_secure_room : 64; while (room <= fd) room *= 2;
+        void **grown = realloc(xenith_secure, (size_t)room * sizeof(*grown)); if (!grown) return "no memory left for a TLS connection";
+        memset(grown + xenith_secure_room, 0, (size_t)(room - xenith_secure_room) * sizeof(*grown)); xenith_secure = grown; xenith_secure_room = room;
+    }
+    if (xenith_secure[fd]) return "the connection has TLS already";
+    fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
+    void *secure = xenith_tls.SSL_new(context);
+    if (!secure || !xenith_tls.SSL_set_fd(secure, fd)) { if (secure) xenith_tls.SSL_free(secure); return "unable to prepare the TLS connection"; }
+    if (host) {
+        void *rules = xenith_tls.SSL_get0_param(secure);
+        // A name is sent along, so that a server with several certificates knows which one to use.
+        if (!xenith_tls.X509_VERIFY_PARAM_set1_ip_asc(rules, host) && (!xenith_tls.X509_VERIFY_PARAM_set1_host(rules, host, strlen(host)) || !xenith_tls.SSL_ctrl(secure, 55, 0, (void *)host))) { xenith_tls.SSL_free(secure); return "the host name is invalid"; }
+    }
+    const char *problem = NULL;
+    for (;;) {
+        xenith_tls.ERR_clear_error(); errno = 0;
+        int result = host ? xenith_tls.SSL_connect(secure) : xenith_tls.SSL_accept(secure);
+        if (result == 1) break;
+        if ((problem = xenith_tls_wait(secure, fd, result))) { xenith_tls.SSL_free(secure); return *problem ? problem : "the other side ended the connection"; }
+    }
+    xenith_secure[fd] = secure;
+    return NULL;
+}
+static char *xenith_path_of(const unsigned char *text, int64_t length) { char *path = malloc((size_t)length + 1); if (!path) { xenith_allocation_failure(); return NULL; } memcpy(path, text, (size_t)length); path[length] = 0; return path; }
+static void *xenith_tls_context(int server) {
+    void *context = xenith_tls.SSL_CTX_new(server ? xenith_tls.TLS_server_method() : xenith_tls.TLS_client_method());
+    // TLS 1.2 is the oldest that is still safe. The others allow a write to be done in parts,
+    // and free the buffers of connections that wait.
+    if (context) { xenith_tls.SSL_CTX_ctrl(context, 123, 0x0303, NULL); xenith_tls.SSL_CTX_ctrl(context, 33, 1 | 2 | 16, NULL); }
+    return context;
+}
+static const char xenith_no_tls[] = "no TLS library was found: install OpenSSL 3";
+void xenith_host_tls_server(const unsigned char *certificate, int64_t certificate_length, const unsigned char *key, int64_t key_length, int64_t *out) {
+    out[0] = 0; xenith_host_text(out + 1, NULL, 0);
+    if (!xenith_tls_load()) { xenith_host_text(out + 1, xenith_no_tls, sizeof(xenith_no_tls) - 1); return; }
+    char *certificate_path = xenith_path_of(certificate, certificate_length), *key_path = xenith_path_of(key, key_length);
+    const char *problem = NULL; void *context = certificate_path && key_path ? xenith_tls_context(1) : NULL;
+    if (!context) problem = "unable to prepare TLS";
+    else if (xenith_tls.SSL_CTX_use_certificate_chain_file(context, certificate_path) != 1) problem = "unable to read the certificate file";
+    else if (xenith_tls.SSL_CTX_use_PrivateKey_file(context, key_path, 1) != 1) problem = "unable to use the key file: it is missing, not a key, or for another certificate";
+    else if (xenith_tls.SSL_CTX_check_private_key(context) != 1) problem = "the key is not the one for the certificate";
+    free(certificate_path); free(key_path); xenith_tls.ERR_clear_error();
+    if (problem) { if (context) xenith_tls.SSL_CTX_free(context); xenith_host_text(out + 1, problem, (int64_t)strlen(problem)); return; }
+    out[0] = (int64_t)(intptr_t)context;
+}
+void xenith_host_tls_secure(int64_t server, int64_t connection, int64_t *out) {
+    xenith_host_text(out, NULL, 0);
+    const char *problem = !server || connection < 0 ? "the TLS server or the connection is invalid" : xenith_tls_start((void *)(intptr_t)server, (int)connection, NULL);
+    if (problem) xenith_host_text(out, problem, (int64_t)strlen(problem));
+}
+
+// --- TCP ---
+
 typedef struct { const char *host, *service; struct addrinfo hints, *result; int status; } XenithLookup;
 static void xenith_lookup(void *raw) { XenithLookup *lookup = raw; lookup->status = getaddrinfo(lookup->host, lookup->service, &lookup->hints, &lookup->result); }
 static int xenith_tcp_parse_endpoint(const unsigned char *address, int64_t length, struct sockaddr_storage *out, socklen_t *out_len) {
@@ -580,6 +716,16 @@ void xenith_tcp_read(int64_t connection, int64_t maximum, void **out, unsigned c
     if (!buffer) { xenith_allocation_failure(); return; }
     int fd = (int)connection; int64_t received = 0; const char *problem = NULL;
     for (;;) {
+        // Another task may have closed the connection while this one waited.
+        void *secure = xenith_secure_of(connection);
+        if (secure) {
+            xenith_tls.ERR_clear_error(); errno = 0;
+            int count = xenith_tls.SSL_read(secure, buffer, (int)maximum);
+            if (count > 0) { received = count; break; }
+            problem = xenith_tls_wait(secure, fd, count);
+            if (problem) { if (!*problem) problem = NULL; break; }
+            continue;
+        }
         received = recv(fd, buffer, (size_t)maximum, 0);
         if (received >= 0) break;
         if (errno == EINTR) continue;
@@ -597,7 +743,15 @@ void xenith_tcp_write(int64_t connection, void *raw, unsigned char **error, int6
     if (connection < 0 || !bytes || bytes->length < 0) { xenith_fs_error("invalid TCP payload", error, error_len); return; }
     int fd = (int)connection; int64_t sent = 0; const char *problem = NULL;
     while (sent < bytes->length) {
-        int64_t left = bytes->length - sent;
+        int64_t left = bytes->length - sent; void *secure = xenith_secure_of(connection);
+        if (secure) {
+            xenith_tls.ERR_clear_error(); errno = 0;
+            int count = xenith_tls.SSL_write(secure, bytes->data + sent, left > 1 << 30 ? 1 << 30 : (int)left);
+            if (count > 0) { sent += count; continue; }
+            problem = xenith_tls_wait(secure, fd, count);
+            if (problem) { if (!*problem) problem = "the other side ended the connection"; break; }
+            continue;
+        }
         ssize_t count = send(fd, bytes->data + sent, (size_t)left, XENITH_SEND_FLAGS);
         if (count >= 0) { sent += count; continue; }
         if (errno == EINTR) continue;
@@ -610,6 +764,9 @@ void xenith_tcp_write(int64_t connection, void *raw, unsigned char **error, int6
 void xenith_tcp_close(int64_t connection) {
     if (connection < 0) return;
     xenith_wake_socket((int)connection, 1, 1, -1);
+    void *secure = xenith_secure_of(connection);
+    // Says that this was all, without waiting for an answer.
+    if (secure) { xenith_secure[connection] = NULL; xenith_tls.ERR_clear_error(); xenith_tls.SSL_shutdown(secure); xenith_tls.SSL_free(secure); xenith_tls.ERR_clear_error(); }
     close((int)connection);
 }
 int64_t xenith_tcp_connect(const unsigned char *address, int64_t length) {
@@ -623,4 +780,24 @@ int64_t xenith_tcp_connect(const unsigned char *address, int64_t length) {
     if (failed) { close(fd); xenith_raise("unable to connect TCP socket", "XEN300", "TCP Error"); return -1; }
     xenith_socket_hurry(fd);
     return (int64_t)fd;
+}
+void xenith_host_tls_connect(const unsigned char *address, int64_t address_length, const unsigned char *host, int64_t host_length, const unsigned char *trusted, int64_t trusted_length, int64_t *out) {
+    static void *system;
+    out[0] = -1; xenith_host_text(out + 1, NULL, 0);
+    if (!xenith_tls_load()) { xenith_host_text(out + 1, xenith_no_tls, sizeof(xenith_no_tls) - 1); return; }
+    char *name = xenith_path_of(host, host_length), *path = xenith_path_of(trusted, trusted_length); void *context = NULL; const char *problem = NULL;
+    if (!name || !path) { free(name); free(path); return; }
+    if (!trusted_length && system) context = system;
+    else if ((context = xenith_tls_context(0))) {
+        xenith_tls.SSL_CTX_set_verify(context, 1, NULL);
+        if (!trusted_length) { xenith_tls.SSL_CTX_set_default_verify_paths(context); system = context; }
+        else if (xenith_tls.SSL_CTX_load_verify_locations(context, path, NULL) != 1) problem = "unable to read the file of trusted certificates";
+    } else problem = "unable to prepare TLS";
+    int64_t fd = problem ? -1 : xenith_tcp_connect(address, address_length);
+    if (fd >= 0 && (problem = xenith_tls_start(context, (int)fd, name))) { xenith_tcp_close(fd); fd = -1; }
+    // The connections that use it keep it for as long as they need it.
+    if (context && context != system) xenith_tls.SSL_CTX_free(context);
+    xenith_tls.ERR_clear_error(); free(name); free(path);
+    if (problem) xenith_host_text(out + 1, problem, (int64_t)strlen(problem));
+    out[0] = fd;
 }
