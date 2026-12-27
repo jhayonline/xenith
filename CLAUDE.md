@@ -1,7 +1,7 @@
 # Xenith
 
-Xenith is a strictly typed compiled language for small CLI tools and
-data-oriented programs. The native compiler is the only execution path.
+Xenith is a blazingly fast, memory-safe, strictly typed, general-purpose
+language. The native compiler is the only execution path.
 
 ## Layout
 

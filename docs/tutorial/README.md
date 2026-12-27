@@ -1,8 +1,8 @@
 # Xenith Guide
 
-Xenith is a strictly typed compiled language aimed at small CLI tools and
-programs that transform or inspect structured data. `xenith check` reports
-errors before code generation; `xenith build` creates a native executable.
+Xenith is a blazingly fast, memory-safe, strictly typed, general-purpose
+language. `xenith check` reports errors before code generation; `xenith build`
+creates a native executable.
 
 ## A small program
 
