@@ -319,6 +319,81 @@ function main() -> i32 {
     );
 }
 
+/// After a question that was sent, a read waits for the answer right away.
+#[test]
+fn reads_after_writes_wait_for_the_answer() {
+    prints(
+        r#"
+grab { spawn, wait_all } from "std::task";
+grab { sleep_millis } from "std::time";
+grab { bind, accept, connect, read, write, close, timeout, local_address } from "std::net";
+
+function answer(served: i64) -> null {
+    while (true) {
+        let question = read(served, 100i64);
+        if (len(question) == 0) return;
+        if (question[0] == 115) sleep_millis(200i64);
+        write(served, question);
+    }
+}
+
+function ask(client: i64, question: string) -> string {
+    try {
+        write(client, bytes(question));
+        return "{len(read(client, 100i64))}";
+    } catch (error) {
+        return error.message;
+    }
+}
+
+function talk(address: string, right: list<i32>) -> null {
+    let mut count = right;
+    let client = connect(address);
+    for (i in range(0, 20)) if (ask(client, "hello") == "5") count[0] += 1;
+    close(client);
+}
+
+function main() -> i32 {
+    let listener = bind("127.0.0.1:0", 1024i64);
+    let address = local_address(listener);
+    spawn(fn() -> null {
+        for (i in range(0, 92)) {
+            let served = accept(listener);
+            spawn(fn() -> null {
+                answer(served);
+                close(served);
+            });
+        }
+    });
+
+    let client = connect(address);
+    echo(ask(client, "one") + " " + ask(client, "four"));
+    timeout(client, 50i64, 50i64);
+    echo(ask(client, "slow"));
+    sleep_millis(250i64);
+    echo("{len(read(client, 100i64))}");
+    timeout(client, 0i64, 0i64);
+    echo(ask(client, "slow"));
+    close(client);
+
+    # The next one may get the same number, and has no limit.
+    let next = connect(address);
+    echo(ask(next, "a") + " " + ask(next, "slow"));
+    close(next);
+
+    let right = [0];
+    for (i in range(0, 90)) spawn(fn() -> null => talk(address, right));
+    wait_all();
+    echo("{right[0]}");
+    close(listener);
+
+    return 0;
+}
+"#,
+        "3 4\nthe TCP connection took too long\n4\n4\n1 4\n1800\n",
+    );
+}
+
 #[test]
 fn databases_and_programs_let_tasks_run() {
     prints(
