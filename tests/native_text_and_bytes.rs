@@ -62,8 +62,37 @@ function main() -> i32 {
 "#;
     assert_eq!(
         output(source).0,
-        "12 104 0\ntext hello wörld\ntext hello wörld!{name}\nXEN-TEXT the bytes are not UTF-8 text\nXEN-TEXT the bytes are not UTF-8 text\ntext \ntext abc\nat 6\n"
+        "12 104 0\ntext hello wörld\ntext hello wörld!wörld\nXEN-TEXT the bytes are not UTF-8 text\nXEN-TEXT the bytes are not UTF-8 text\ntext \ntext abc\nat 6\n"
     );
+}
+
+#[test]
+fn bytes_of_a_text_in_quotes_are_those_of_the_text() {
+    let source = r#"
+grab { from_bytes } from "std::text";
+
+function show(data: bytes) -> null {
+    echo(match from_bytes(data) {
+        Pass(text) => "{len(data)} {text}"
+        Fail(error) => error.message
+    });
+}
+
+function main() -> i32 {
+    let i = 5;
+
+    show(bytes("m{i}"));
+    show(bytes("{i}{i + 1}"));
+    show(bytes("{{\"a\":{i}}}"));
+    show(bytes("{{i}}"));
+    show(bytes(raw("{i}\n")));
+    show(bytes("a\tb"));
+    show("m{i}".bytes());
+
+    return 0;
+}
+"#;
+    assert_eq!(output(source).0, "2 m5\n2 56\n7 {\"a\":5}\n3 {i}\n5 {i}\\n\n3 a\tb\n2 m5\n");
 }
 
 #[test]

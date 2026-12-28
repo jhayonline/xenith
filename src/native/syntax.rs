@@ -2361,29 +2361,16 @@ impl Parser {
             }
             self.need(")")?;
             Ok(Expr::String(value[1..value.len() - 1].to_owned()))
-        } else if s == "bytes"
-            && self.tokens.get(self.i).map(String::as_str) == Some("(")
-            && self.tokens.get(self.i + 1).is_some_and(|value| value.starts_with('"'))
-            && self.tokens.get(self.i + 2).map(String::as_str) == Some(")")
-        {
-            // A literal of bytes. Any other value is converted when the program runs.
-            self.need("(")?;
-            let value = self.take().expect("peeked");
-            let literal = self.previous_location();
-            let mut data = String::new();
-            let mut characters = value[1..value.len() - 1].chars();
-            while let Some(character) = characters.next() {
-                if character != '\\' {
-                    data.push(character);
-                    continue;
-                }
-                match characters.next().and_then(escaped_character) {
-                    Some(character) => data.push(character),
-                    None => return Err(vec![Diagnostic::at("unsupported string escape", literal)]),
-                }
+        } else if s == "bytes" && self.peek() == Some("(") {
+            let call = self.call(s, Vec::new())?;
+            // A text without values in it becomes bytes here, and others when the program runs.
+            if let Expr::Call { arguments, span, .. } = &call
+                && let [argument] = arguments.as_slice()
+                && let Expr::String(text) = unlocated(argument)
+            {
+                return Ok(Expr::Bytes(text.clone(), *span));
             }
-            self.need(")")?;
-            Ok(Expr::Bytes(data, self.previous_location()))
+            Ok(call)
         } else if self.tokens.get(self.i).map(String::as_str) == Some("(") {
             self.call(s, Vec::new())
         } else {
