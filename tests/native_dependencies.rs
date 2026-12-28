@@ -394,3 +394,64 @@ function main() -> i32 {
         "15\n15\n20\n8 3 -100\n8\n"
     );
 }
+
+/// The packages of a project lie next to each other, and one uses another.
+#[test]
+fn a_dependency_with_a_version_is_a_package_that_ace_fetched() {
+    let directory = tempfile::tempdir().unwrap();
+    let project = directory.path().join("shop");
+    let main = "grab { title } from \"page\";\nfunction main() -> i32 { echo(title(\"shop\")); return 0; }\n";
+    let manifest = |name: &str, dependencies: &str| {
+        format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2028\"\n\n[dependencies]\n{dependencies}\n")
+    };
+    package(&project, "shop", &[], &[("main.xen", main)]);
+    fs::write(project.join("xenith.toml"), manifest("shop", "page = \"1.0\"")).unwrap();
+
+    let missing = xenith(&project, &["check"]);
+    let missing = String::from_utf8_lossy(&missing.stderr);
+    assert!(missing.contains("the package `page` isn't here yet: run `ace build`"), "{missing}");
+
+    let packages = project.join(".ace/packages");
+    let page = "grab { loud } from \"words\";\nexport function title(name: string) -> string { return loud(name); }\n";
+    package(&packages.join("page"), "page", &[], &[("lib.xen", page)]);
+    let words = "{ git = \"https://example.com/words\", version = \"2.1\" }";
+    fs::write(packages.join("page/xenith.toml"), manifest("page", &format!("words = {words}"))).unwrap();
+    let words = "export function loud(text: string) -> string { return text + \"!\"; }\n";
+    package(&packages.join("words"), "words", &[], &[("lib.xen", words)]);
+
+    let output = build_and_run(&project, "shop");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "shop!\n");
+}
+
+#[test]
+fn a_dependency_needs_a_version_or_a_path() {
+    let directory = tempfile::tempdir().unwrap();
+    package(directory.path(), "shop", &[], &[("main.xen", "grab { a } from \"page\";\nfunction main() -> i32 { return 0; }\n")]);
+    let manifest = fs::read_to_string(directory.path().join("xenith.toml")).unwrap();
+    fs::write(directory.path().join("xenith.toml"), manifest + "\n[dependencies]\npage = 1\n").unwrap();
+    let output = xenith(directory.path(), &["check"]);
+    let error = String::from_utf8_lossy(&output.stderr);
+    assert!(error.contains("dependency `page`") && error.contains("needs a version or a path"), "{error}");
+}
+
+#[test]
+fn a_program_can_become_another_one() {
+    let directory = tempfile::tempdir().unwrap();
+    let main = r#"
+grab { become } from "std::process";
+
+function main() -> i32 {
+    echo("before");
+    let failed = become("no-such-program-here", ["now"]);
+    echo(failed.code);
+
+    become("sh", ["-c", "echo \"$1\"; exit 7", "sh", "two words"]);
+    echo("never");
+    return 0;
+}
+"#;
+    package(&directory.path().join("app"), "app", &[], &[("main.xen", main)]);
+    let output = build_and_run(&directory.path().join("app"), "app");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "before\nXEN-PROCESS\ntwo words\n");
+    assert_eq!(output.status.code(), Some(7));
+}
