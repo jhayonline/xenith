@@ -6290,11 +6290,11 @@ fn encoder_source(ty: &Type, layouts: &HashMap<String, StructLayout>) -> String 
         Type::Null => "    return \"null\";".to_string(),
         Type::String => "    return json_escape(__value);".to_string(),
         Type::List(element) => format!(
-            "    let mut __out: string = \"[\";\n    let mut __first: bool = true;\n    for (__item in __value) {{\n        if (__first) {{ __first = false; }} else {{ __out = __out + \",\"; }}\n        __out = __out + {}(__item);\n    }}\n    return __out + \"]\";",
+            "    let mut __out: string = \"[\";\n    for (__item in __value) __out = __out + (len(__out) == 1 ? \"\" : \",\") + {}(__item);\n    __out = __out + \"]\";\n    return __out;",
             encoder_name(element)
         ),
         Type::Map(_, value) => format!(
-            "    let mut __out: string = \"{{{{\";\n    let mut __first: bool = true;\n    for (__key in __value) {{\n        if (__first) {{ __first = false; }} else {{ __out = __out + \",\"; }}\n        __out = __out + json_escape(__key) + \":\" + {}(__value[__key]);\n    }}\n    return __out + \"}}}}\";",
+            "    let mut __out: string = \"{{{{\";\n    for (__key in __value) __out = __out + (len(__out) == 1 ? \"\" : \",\") + json_escape(__key) + \":\" + {}(__value[__key]);\n    __out = __out + \"}}}}\";\n    return __out;",
             encoder_name(value)
         ),
         Type::Tuple(items) => {
@@ -6330,34 +6330,55 @@ fn encoder_source(ty: &Type, layouts: &HashMap<String, StructLayout>) -> String 
                     format!("    return match __value {{\n{}\n    }};", arms.join("\n"))
                 }
                 (None, _) => {
-                    let mut lines = vec![
-                        "    let mut __out: string = \"{{\";".to_string(),
-                        "    let mut __first: bool = true;".to_string(),
-                    ];
-                    let in_json = |field: &str| !names::is_constant_field(type_name, field);
-                    for (field, field_type) in layout.fields.iter().filter(|(field, _)| in_json(field)) {
-                        let separator = "if (__first) { __first = false; } else { __out = __out + \",\"; }";
+                    // Fields next to each other are written together. A comma comes before
+                    // each but the first, which is only unknown after optional ones.
+                    let fields = layout.fields.iter().filter(|(field, _)| !names::is_constant_field(type_name, field));
+                    let mut lines = Vec::new();
+                    let mut pieces = vec!["\"{{\"".to_string()];
+                    let mut comma = Some("");
+                    let write = |pieces: &mut Vec<String>, lines: &mut Vec<String>| {
+                        let start = if lines.is_empty() { "let mut __out: string = " } else { "__out = __out + " };
+                        if !pieces.is_empty() {
+                            lines.push(format!("    {start}{};", pieces.join(" + ")));
+                            pieces.clear();
+                        }
+                    };
+                    for (field, field_type) in fields {
+                        let key = match comma {
+                            Some(comma) => format!("\"{comma}\\\"{field}\\\":\""),
+                            None => format!("(len(__out) == 1 ? \"\" : \",\") + \"\\\"{field}\\\":\""),
+                        };
                         match optional_payload(field_type, layouts) {
                             // An unset optional field is left out.
                             Some(inner) => {
                                 lines.push(format!(
+                                write(&mut pieces, &mut lines);
                                     "    let __json_{field}: string = match __value.{field} {{\n        Some(__inner) => {}(__inner)\n        None => \"\"\n    }};",
                                     encoder_name(inner)
                                 ));
                                 lines.push(format!(
-                                    "    if (len(__json_{field}) > 0) {{\n        {separator}\n        __out = __out + \"\\\"{field}\\\":\" + __json_{field};\n    }}"
+                                    "    if (len(__json_{field}) > 0) __out = __out + {key} + __json_{field};"
                                 ));
                             }
+                                if comma == Some("") {
+                                    comma = None;
+                                }
                             None => {
-                                lines.push(format!("    {separator}"));
-                                lines.push(format!(
-                                    "    __out = __out + \"\\\"{field}\\\":\" + {}(__value.{field});",
-                                    encoder_name(field_type)
-                                ));
+                                if comma.is_none() {
+                                    write(&mut pieces, &mut lines);
+                                }
+                                pieces.push(format!("{key} + {}(__value.{field})", encoder_name(field_type)));
+                                comma = Some(",");
                             }
                         }
                     }
-                    lines.push("    return __out + \"}}\";".to_string());
+                    pieces.push("\"}}\"".to_string());
+                    if lines.is_empty() {
+                        lines.push(format!("    return {};", pieces.join(" + ")));
+                    } else {
+                        write(&mut pieces, &mut lines);
+                        lines.push("    return __out;".to_string());
+                    }
                     lines.join("\n")
                 }
             }

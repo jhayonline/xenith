@@ -142,6 +142,53 @@ fn the_names_until_0_8_9_still_work() {
     assert_eq!(output, "[1,2]\n");
 }
 
+#[test]
+fn optional_fields_get_commas_only_between_them() {
+    let output = run(r#"
+struct Four {
+    a: Option<i32> = None,
+    b: Option<i32> = None,
+    c: i32 = 3,
+    d: Option<string> = None
+}
+
+struct Loose {
+    a: Option<i32> = None,
+    b: Option<string> = None
+}
+
+struct Nothing {}
+
+struct Holder {
+    empty: Nothing,
+    loose: list<Loose>,
+    counts: map<string, i32>,
+    last: bool
+}
+
+function main() -> i32 {
+    echo(serialize(Four {}) + serialize(Four { a: Some(1) }) + serialize(Four { b: Some(2), d: Some("x") }));
+    echo(serialize(Holder {
+        empty: Nothing {},
+        loose: [Loose {}, Loose { a: Some(1) }, Loose { b: Some("") }, Loose { a: Some(1), b: Some("2") }],
+        counts: { "one": 1, "t\"wo": 2 },
+        last: true
+    }));
+
+    return 0;
+}
+"#);
+    // A terminal gets it on several lines, but this isn't one.
+    let compact: String = output.split_whitespace().collect();
+    assert_eq!(
+        compact,
+        concat!(
+            r#"{"c":3}{"a":1,"c":3}{"b":2,"c":3,"d":"x"}"#,
+            r#"{"empty":{},"loose":[{},{"a":1},{"b":""},{"a":1,"b":"2"}],"counts":{"one":1,"t\"wo":2},"last":true}"#
+        )
+    );
+}
+
 /// Each of these takes six bytes, more than any other character.
 #[test]
 fn a_text_of_control_characters_fits() {
