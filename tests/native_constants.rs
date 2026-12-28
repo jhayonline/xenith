@@ -220,3 +220,27 @@ fn a_module_checked_on_its_own_keeps_constants_made_of_earlier_ones() {
         .collect();
     assert!(messages.is_empty(), "{messages:?}");
 }
+
+#[test]
+fn a_constant_can_be_joined_with_a_list() {
+    let output = run(&[(
+        "main.xen",
+        r#"
+const FIRST: list<string> = ["a", "b"];
+const SIDES: list<Option<i32>> = [Some(1), None];
+
+function joined(more: list<string>) -> list<string> {
+    return FIRST + more;
+}
+
+function main() -> i32 {
+    let c = ["c"];
+    let both = joined(c) + FIRST;
+    for (text in both) echo(text);
+    echo("{len(c + FIRST)} {len(FIRST + FIRST)} {len(SIDES + [Some(3)])} {len(FIRST)}");
+    return 0;
+}
+"#,
+    )]);
+    assert_eq!(output, "a\nb\nc\na\nb\n3 4 3 2\n");
+}

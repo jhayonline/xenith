@@ -514,19 +514,6 @@ fn check_with_stats(
                         {
                             *name = await_all_name(result);
                         }
-                        if let Some(element) = concats.get(&address)
-                            && let Expr::Binary(left, _, right, span) = expression
-                        {
-                            let left = std::mem::replace(&mut **left, Expr::Null);
-                            let right = std::mem::replace(&mut **right, Expr::Null);
-                            *expression = Expr::Call {
-                                name: concat_name(element),
-                                method: false,
-                                type_arguments: Vec::new(),
-                                arguments: vec![left, right],
-                                span: *span,
-                            };
-                        }
                     });
                 }
             }
@@ -552,7 +539,11 @@ fn check_with_stats(
     if errors.is_empty() {
         for function in &mut program.functions {
             visit_exprs_post_mut(&mut function.body, &mut |expression| {
-                apply_rewrite(expression, &rewrites, &defaults)
+                apply_rewrite(expression, &rewrites, &defaults);
+                // This moves both sides, so it comes after what is known by their addresses.
+                if let Some(element) = concats.get(&(expression as *const Expr as usize)) {
+                    call_concat(expression, element);
+                }
             });
         }
         Ok((
@@ -580,6 +571,21 @@ fn check_with_stats(
                 .then_with(|| left.diagnostic.message.cmp(&right.diagnostic.message))
         });
         Err(located)
+    }
+}
+
+/// Turn `left + right` of two lists into a call of the helper that joins them.
+fn call_concat(expression: &mut Expr, element: &Type) {
+    if let Expr::Binary(left, _, right, span) = expression {
+        let left = std::mem::replace(&mut **left, Expr::Null);
+        let right = std::mem::replace(&mut **right, Expr::Null);
+        *expression = Expr::Call {
+            name: concat_name(element),
+            method: false,
+            type_arguments: Vec::new(),
+            arguments: vec![left, right],
+            span: *span,
+        };
     }
 }
 
