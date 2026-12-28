@@ -118,6 +118,13 @@ let combo: string = mods + "+" + key;
 let binds: list<Bind> = movement() + workspaces();
 ```
 
+In `raw("...")` every character stands for itself, so a backslash or a brace needs
+nothing before it. Use it for patterns and paths. It ends at the next `"`:
+
+```xenith
+let code = raw("^[A-Z]{3}-\d+$");
+```
+
 `range(start, end)` is the list of integers from `start` up to, not including,
 `end`, which makes counting loops short:
 
