@@ -156,6 +156,16 @@ struct General {
 let general: General = General { gaps_in: 4 };
 ```
 
+End a literal with `..Default::default()` to show the reader that the other fields have
+their defaults. It changes nothing else: a field without a default still has to be written.
+
+```xenith
+let general = General {
+    gaps_in: 4,
+    ..Default::default()
+};
+```
+
 Where a struct is expected, such as a field, an argument, a list element or an
 annotated `let`, leave its name out and write only the braces. Fields left out
 take their defaults, and `{}` takes them all. The parts of a list, tuple or map
