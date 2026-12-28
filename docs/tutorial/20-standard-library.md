@@ -124,7 +124,8 @@ function main() -> i32 {
   `bind_float`, `bind_string`, `bind_bool`, or `bind_null`. `step` returns true
   for a row and false when the statement is done. Read result columns by
   0-based index with `column_i64`, `column_float`, `column_string`, and
-  `column_is_null`; use `reset` to reuse a statement and `finalize` when done.
+  `column_is_null`, and their number and names with `column_count` and
+  `column_name`; use `reset` to reuse a statement and `finalize` when done.
   Create schemas with SQL. Database failures, including SQL execution and
   transaction failures, raise catchable errors. Bind user-provided values
   instead of interpolating them into SQL.

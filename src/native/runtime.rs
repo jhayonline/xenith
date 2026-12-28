@@ -31,6 +31,7 @@ const SOURCE: &str = concat!(
 #pragma weak sqlite3_column_text
 #pragma weak sqlite3_column_bytes
 #pragma weak sqlite3_column_count
+#pragma weak sqlite3_column_name
 #pragma weak sqlite3_column_type
 #pragma weak sqlite3_finalize
 #pragma weak sqlite3_reset
@@ -732,6 +733,7 @@ typedef struct { unsigned char bytes[128]; } XenithIndirectResult;
 // The functions of `check::host_functions`. Each lane of a result is 8 bytes. All of them are
 // written, also when there is an error.
 static void xenith_host_text(int64_t *out, const void *data, int64_t length) { unsigned char *text; xenith_text(data, length, &text, &out[1]); out[0] = (int64_t)(intptr_t)text; }
+void xenith_host_db_column_name(int64_t raw,int64_t column,int64_t *out) { xenith_host_text(out,NULL,0);if(!raw||!sqlite3_column_name||column<0||column>=sqlite3_column_count((sqlite3_stmt *)(intptr_t)raw)){xenith_db_statement_error();return;}const char *name=sqlite3_column_name((sqlite3_stmt *)(intptr_t)raw,(int)column);if(name)xenith_host_text(out,name,(int64_t)strlen(name)); }
 "#,
     include_str!("tasks.c"),
     include_str!("crypto.c"),

@@ -142,7 +142,7 @@ fn std_db_no_longer_exports_framework_helpers() {
 fn std_db_prepared_statements_bind_and_read_real_task_data() {
     let directory = tempfile::tempdir().unwrap();
     let source = r#"
-grab { open, execute, prepare, bind_i64, bind_string, bind_bool, bind_null, bind_float, step, column_i64, column_float, column_string, column_is_null, column_count, reset, finalize, close } from "std::db";
+grab { open, execute, prepare, bind_i64, bind_string, bind_bool, bind_null, bind_float, step, column_i64, column_float, column_string, column_is_null, column_count, column_name, reset, finalize, close } from "std::db";
 function main() -> i32 {
     let database: i64 = open(":memory:");
     execute(database, "CREATE TABLE tasks (id INTEGER PRIMARY KEY, title TEXT NOT NULL, done INTEGER NOT NULL, note TEXT, estimate REAL)");
@@ -165,6 +165,7 @@ function main() -> i32 {
     let query: i64 = prepare(database, "SELECT id, title, done, note, estimate FROM tasks WHERE done = ?1 ORDER BY id");
     bind_bool(query, 1, true);
     if (column_count(query) != 5) { return 4; }
+    if (column_name(query, 1) != "title") { return 40; }
     if (!step(query)) { return 5; }
     if (column_i64(query, 0) != 1i64) { return 6; }
     if (column_string(query, 1) != "Write O'Reilly notes; DROP TABLE tasks;--") { return 7; }

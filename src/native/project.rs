@@ -421,6 +421,7 @@ fn standard_native_source(name: &str) -> Option<&'static str> {
              export function column_float(statement: i64, column: i32) -> float { return db_column_float(statement, column); }\n\
              export function column_string(statement: i64, column: i32) -> string { return db_column_string(statement, column); }\n\
              export function column_is_null(statement: i64, column: i32) -> bool { return db_column_is_null(statement, column); }\n\
+             export function column_name(statement: i64, column: i32) -> string { return host_db_column_name(statement, column); }\n\
              export function column_count(statement: i64) -> i32 { return db_column_count(statement); }\n\
              export function reset(statement: i64) -> null { return db_reset(statement); }\n\
              export function finalize(statement: i64) -> null { return db_finalize(statement); }\n\
