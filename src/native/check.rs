@@ -141,7 +141,7 @@ fn check_with_stats(
     ANONYMOUS_STRUCTS.with(|structs| structs.borrow_mut().clear());
     LIST_CONCATS.with(|concats| concats.borrow_mut().clear());
     TYPE_CALLS.with(|calls| calls.borrow_mut().clear());
-    FLAT_MAPS.with(|calls| calls.borrow_mut().clear());
+    LIST_CALLS.with(|calls| calls.borrow_mut().clear());
     AWAITED_LISTS.with(|calls| calls.borrow_mut().clear());
     DEFAULTED_FIELDS.with(|fields| fields.borrow_mut().clear());
     CONSTANTS.with(|constants| constants.borrow_mut().clear());
@@ -433,10 +433,10 @@ fn check_with_stats(
     let decode_calls = JSON_DECODE_CALLS.with(|calls| std::mem::take(&mut *calls.borrow_mut()));
     let fields_calls = FIELDS_DECODE_CALLS.with(|calls| std::mem::take(&mut *calls.borrow_mut()));
     let concats = LIST_CONCATS.with(|concats| std::mem::take(&mut *concats.borrow_mut()));
-    let flat_maps = FLAT_MAPS.with(|calls| std::mem::take(&mut *calls.borrow_mut()));
+    let list_calls = LIST_CALLS.with(|calls| std::mem::take(&mut *calls.borrow_mut()));
     let awaited_lists = AWAITED_LISTS.with(|calls| std::mem::take(&mut *calls.borrow_mut()));
     let generates = [&encode_calls, &decode_calls, &fields_calls, &concats].iter().any(|calls| !calls.is_empty());
-    if errors.is_empty() && (generates || !flat_maps.is_empty() || !awaited_lists.is_empty()) {
+    if errors.is_empty() && (generates || !list_calls.is_empty() || !awaited_lists.is_empty()) {
         let mut types = Vec::new();
         for ty in encode_calls.values() {
             encoder_types(ty, &layouts, true, &mut types);
@@ -478,11 +478,11 @@ fn check_with_stats(
                 source.push_str(&concat_source(element));
             }
         }
-        let mut flat_map_types: Vec<&(Type, Type)> = Vec::new();
-        for types in flat_maps.values() {
-            if !flat_map_types.contains(&types) {
-                flat_map_types.push(types);
-                source.push_str(&flat_map_source(&types.0, &types.1));
+        let mut list_loops: Vec<&ListCall> = Vec::new();
+        for call in list_calls.values() {
+            if !list_loops.contains(&call) {
+                list_loops.push(call);
+                source.push_str(&call.source());
             }
         }
         let mut awaited_types: Vec<&Type> = Vec::new();
@@ -532,10 +532,10 @@ fn check_with_stats(
                             *name = fields_decoder_name(ty);
                             type_arguments.clear();
                         }
-                        if let (Some((element, result)), Expr::Call { name, .. }) =
-                            (flat_maps.get(&address), &mut *expression)
+                        if let (Some(call), Expr::Call { name, .. }) =
+                            (list_calls.get(&address), &mut *expression)
                         {
-                            *name = flat_map_name(element, result);
+                            *name = call.name();
                         }
                         if let (Some(result), Expr::Call { name, .. }) =
                             (awaited_lists.get(&address), &mut *expression)
@@ -4151,11 +4151,7 @@ fn expr(
                     (Some(Type::List(element)), Some(Type::Function(parameters, result)))
                         if parameters.len() == 1 && parameters[0] == *element && matches!(&*result, Type::List(_)) =>
                     {
-                        FLAT_MAPS.with(|calls| {
-                            calls
-                                .borrow_mut()
-                                .insert(expression as *const Expr as usize, ((*element).clone(), (*result).clone()))
-                        });
+                        remember_list_call(expression, "flat_map", &element, &result);
                         Some(*result)
                     }
                     (Some(Type::List(element)), Some(Type::Function(_, _))) => {
@@ -4217,7 +4213,7 @@ fn expr(
                             || (matches!(&*result, Type::Named(_))
                                 && map_collection_supported(&result, layouts)))
                     {
-                        errors.push(Diagnostic { message: "map supports callback-compatible list elements mapped to i32, i64, string, a task, or a supported struct or enum".into(), span: None });
+                        remember_list_call(expression, "map", &element, &result);
                     }
                     return Some(Type::List(result));
                 }
@@ -4261,10 +4257,11 @@ fn expr(
                         || !callback_collection_supported(&element, layouts)
                     {
                         errors.push(Diagnostic {
-                            message:
-                                "filter requires a predicate for a callback-compatible list element"
-                                    .into(),
-                            span: None,
+                            message: format!(
+                                "filter callback must take `{}` and return `bool`",
+                                super::analyzer::display_type(&element)
+                            ),
+                            span: expression_span(&arguments[1]),
                         });
                     }
                     return Some(Type::List(element));
@@ -4299,6 +4296,8 @@ fn expr(
                         message: "find on bytes expects an i32 -> bool predicate".into(),
                         span: None,
                     });
+                    } else if !callback_collection_supported(&element, layouts) {
+                        remember_list_call(expression, "filter", &element, &result);
                     return Some(Type::I32);
                 }
                 if let (Some(Type::List(element)), Some(Type::Function(parameters, result))) =
@@ -4309,10 +4308,11 @@ fn expr(
                         || !callback_collection_supported(&element, layouts)
                     {
                         errors.push(Diagnostic {
-                            message:
-                                "find requires a predicate for a callback-compatible list element"
-                                    .into(),
-                            span: None,
+                            message: format!(
+                                "find callback must take `{}` and return `bool`",
+                                super::analyzer::display_type(&element)
+                            ),
+                            span: expression_span(&arguments[1]),
                         });
                     }
                     return Some(Type::I32);
@@ -4344,6 +4344,8 @@ fn expr(
                         || *element != initial
                         || parameters != vec![initial.clone(), initial.clone()]
                         || *result != initial
+                    } else if !callback_collection_supported(&element, layouts) {
+                        remember_list_call(expression, "find", &element, &result);
                     {
                         errors.push(Diagnostic { message: "reduce requires a list and matching bool, i32, or i64 accumulator callback types".into(), span: None });
                     }
@@ -5295,9 +5297,8 @@ thread_local! {
     /// literal may leave them out.
     static DEFAULTED_FIELDS: std::cell::RefCell<HashMap<String, HashSet<String>>> =
         std::cell::RefCell::new(HashMap::new());
-    /// `flat_map` calls, by node address, with the input element type and
-    /// the callback's result list type.
-    static FLAT_MAPS: std::cell::RefCell<HashMap<usize, (Type, Type)>> =
+    /// Calls such as `flat_map` that become a loop in Xenith, by node address.
+    static LIST_CALLS: std::cell::RefCell<HashMap<usize, ListCall>> =
         std::cell::RefCell::new(HashMap::new());
     /// `list + list` operations, by node address, with the element type.
     static LIST_CONCATS: std::cell::RefCell<HashMap<usize, Type>> =
@@ -6508,19 +6509,47 @@ fn apply_rewrite(expression: &mut Expr, rewrites: &Rewrites, defaults: &HashMap<
     }
 }
 
-fn flat_map_name(element: &Type, result: &Type) -> String {
-    format!("__flat_map_{}_{}", type_key(element), type_key(result))
+/// A call with a callback for each item of a list, which is written as a loop in Xenith.
+/// `map`, `filter` and `find` are this for types that the runtime has no quicker way for.
+#[derive(PartialEq)]
+struct ListCall {
+    function: &'static str,
+    element: Type,
+    /// What the callback gives.
+    result: Type,
 }
 
-/// `flat_map(items, callback)` in Xenith: each item's list, joined.
-fn flat_map_source(element: &Type, result: &Type) -> String {
-    let items = format!("list<{}>", type_source(element));
-    let list = type_source(result);
-    format!(
-        "function {}(__items: {items}, __callback: fn({}) -> {list}) -> {list} {{\n    let mut __out: {list} = [];\n    for (__item in __items) {{\n        for (__part in __callback(__item)) {{\n            __out = append(__out, __part);\n        }}\n    }}\n    return __out;\n}}\n",
-        flat_map_name(element, result),
-        type_source(element),
-    )
+fn remember_list_call(expression: &Expr, function: &'static str, element: &Type, result: &Type) {
+    let call = ListCall { function, element: element.clone(), result: result.clone() };
+    LIST_CALLS.with(|calls| calls.borrow_mut().insert(expression as *const Expr as usize, call));
+}
+
+impl ListCall {
+    fn name(&self) -> String {
+        format!("__{}_{}_{}", self.function, type_key(&self.element), type_key(&self.result))
+    }
+
+    fn source(&self) -> String {
+        let element = type_source(&self.element);
+        let result = type_source(&self.result);
+        let (made, start, step, end) = match self.function {
+            "flat_map" => (
+                result.clone(),
+                "[]",
+                "for (__part in __callback(__item)) {\n            __out = append(__out, __part);\n        }",
+                "__out",
+            ),
+            "map" => (format!("list<{result}>"), "[]", "__out = append(__out, __callback(__item));", "__out"),
+            "filter" => {
+                (format!("list<{element}>"), "[]", "if (__callback(__item)) __out = append(__out, __item);", "__out")
+            }
+            _ => ("i32".into(), "0", "if (__callback(__item)) return __out;\n        __out = __out + 1;", "-1"),
+        };
+        format!(
+            "function {}(__items: list<{element}>, __callback: fn({element}) -> {result}) -> {made} {{\n    let mut __out: {made} = {start};\n    for (__item in __items) {{\n        {step}\n    }}\n    return {end};\n}}\n",
+            self.name(),
+        )
+    }
 }
 
 fn await_all_name(result: &Type) -> String {
