@@ -122,6 +122,31 @@ static int xenith_scrypt(const unsigned char *password, size_t password_length, 
     return fits;
 }
 
+// SHA-1 is broken for signatures. Old protocols, such as WebSocket, still ask for it.
+void xenith_host_crypto_sha1(void *raw, int64_t *out) {
+    XenithList *data = raw; uint32_t state[5] = {0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476, 0xc3d2e1f0};
+    int64_t length = data->length, blocks = (length + 8) / 64 + 1; unsigned char result[20];
+    for (int64_t at = 0; at < blocks; at++) {
+        unsigned char block[64]; int64_t start = at * 64, left = length - start; uint32_t w[80], v[5];
+        if (left >= 64) memcpy(block, data->data + start, 64);
+        else {
+            memset(block, 0, 64); if (left > 0) memcpy(block, data->data + start, (size_t)left);
+            if (left >= 0) block[left] = 0x80;
+            if (at == blocks - 1) for (int i = 0; i < 8; i++) block[56 + i] = (unsigned char)((uint64_t)length * 8 >> (56 - i * 8));
+        }
+        for (int i = 0; i < 16; i++) w[i] = (uint32_t)block[i * 4] << 24 | (uint32_t)block[i * 4 + 1] << 16 | (uint32_t)block[i * 4 + 2] << 8 | block[i * 4 + 3];
+        for (int i = 16; i < 80; i++) w[i] = xenith_rotate_left(w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16], 1);
+        memcpy(v, state, sizeof(v));
+        for (int i = 0; i < 80; i++) {
+            uint32_t mixed = i < 20 ? ((v[1] & v[2]) | (~v[1] & v[3])) + 0x5a827999 : i < 40 ? (v[1] ^ v[2] ^ v[3]) + 0x6ed9eba1 : i < 60 ? ((v[1] & v[2]) | (v[1] & v[3]) | (v[2] & v[3])) + 0x8f1bbcdc : (v[1] ^ v[2] ^ v[3]) + 0xca62c1d6;
+            uint32_t next = xenith_rotate_left(v[0], 5) + mixed + v[4] + w[i];
+            v[4] = v[3]; v[3] = v[2]; v[2] = xenith_rotate_left(v[1], 30); v[1] = v[0]; v[0] = next;
+        }
+        for (int i = 0; i < 5; i++) state[i] += v[i];
+    }
+    for (int i = 0; i < 20; i++) result[i] = (unsigned char)(state[i / 4] >> (24 - i % 4 * 8));
+    out[0] = (int64_t)(intptr_t)xenith_bytes_new(result, 20);
+}
 static int xenith_same(const unsigned char *left, const unsigned char *right, int64_t length) { volatile unsigned char different = 0; for (int64_t i = 0; i < length; i++) different |= left[i] ^ right[i]; return !different; }
 void xenith_host_crypto_sha256(void *raw, int64_t *out) { XenithList *data = raw; XenithSha256 hash; unsigned char result[32]; xenith_sha256_begin(&hash); xenith_sha256_add(&hash, data->data, (size_t)data->length); xenith_sha256_end(&hash, result); out[0] = (int64_t)(intptr_t)xenith_bytes_new(result, 32); }
 void xenith_host_crypto_hmac_sha256(void *raw_key, void *raw, int64_t *out) { XenithList *key = raw_key, *data = raw; XenithHmac hmac; unsigned char result[32]; xenith_hmac_begin(&hmac, key->data, (size_t)key->length); xenith_sha256_add(&hmac.inner, data->data, (size_t)data->length); xenith_hmac_end(&hmac, result); out[0] = (int64_t)(intptr_t)xenith_bytes_new(result, 32); }

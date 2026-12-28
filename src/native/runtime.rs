@@ -710,6 +710,7 @@ static void xenith_host_text(int64_t *out, const void *data, int64_t length) { u
 "#,
     include_str!("tasks.c"),
     include_str!("crypto.c"),
+    include_str!("compress.c"),
     r#"void xenith_tcp_timeout(int64_t connection, int64_t read_ms, int64_t write_ms, unsigned char **error, int64_t *error_len) { *error = xenith_empty_text; *error_len = 0; if (connection < 0 || read_ms < 0 || write_ms < 0) { xenith_fs_error("TCP timeouts must be non-negative", error, error_len); return; } struct timeval read_timeout = {read_ms / 1000, (read_ms % 1000) * 1000}; struct timeval write_timeout = {write_ms / 1000, (write_ms % 1000) * 1000}; if (setsockopt((int)connection, SOL_SOCKET, SO_RCVTIMEO, &read_timeout, sizeof(read_timeout)) < 0 || setsockopt((int)connection, SOL_SOCKET, SO_SNDTIMEO, &write_timeout, sizeof(write_timeout)) < 0) xenith_fs_error("unable to set TCP timeouts", error, error_len); }
 static void xenith_tcp_address_text(const struct sockaddr_in *endpoint, unsigned char **out, int64_t *out_len) { char host[INET_ADDRSTRLEN]; char buffer[INET_ADDRSTRLEN + 8]; if (!inet_ntop(AF_INET, &endpoint->sin_addr, host, sizeof(host))) { xenith_raise("unable to format TCP address", "XEN300", "TCP Error"); return; } int written = snprintf(buffer, sizeof(buffer), "%s:%d", host, (int)ntohs(endpoint->sin_port)); if (written <= 0 || written >= (int)sizeof(buffer)) { xenith_raise("unable to format TCP address", "XEN300", "TCP Error"); return; } xenith_text(buffer, written, out, out_len); }
 static void xenith_tcp_storage_text(const struct sockaddr_storage *endpoint, unsigned char **out, int64_t *out_len) { char host[INET6_ADDRSTRLEN]; char buffer[INET6_ADDRSTRLEN + 16]; uint16_t port = 0; const void *address = NULL; if (endpoint->ss_family == AF_INET) { const struct sockaddr_in *ipv4 = (const struct sockaddr_in *)endpoint; address = &ipv4->sin_addr; port = ntohs(ipv4->sin_port); } else if (endpoint->ss_family == AF_INET6) { const struct sockaddr_in6 *ipv6 = (const struct sockaddr_in6 *)endpoint; address = &ipv6->sin6_addr; port = ntohs(ipv6->sin6_port); } else { xenith_raise("unable to format TCP address", "XEN300", "TCP Error"); return; } if (!inet_ntop(endpoint->ss_family, address, host, sizeof(host))) { xenith_raise("unable to format TCP address", "XEN300", "TCP Error"); return; } int written = endpoint->ss_family == AF_INET6 ? snprintf(buffer, sizeof(buffer), "[%s]:%u", host, (unsigned)port) : snprintf(buffer, sizeof(buffer), "%s:%u", host, (unsigned)port); if (written <= 0 || written >= (int)sizeof(buffer)) { xenith_raise("unable to format TCP address", "XEN300", "TCP Error"); return; } xenith_text(buffer, written, out, out_len); }
@@ -1233,6 +1234,19 @@ void xenith_host_bytes_add(void *left, void *right, int64_t *out) {
     if (xenith_error_pending()) return;
     memcpy(bytes->data, a->data, (size_t)a->length); memcpy(bytes->data + a->length, b->data, (size_t)b->length);
 }
+void xenith_host_bytes_join(void *raw, int64_t *out) {
+    XenithList *parts = raw; int64_t length = 0;
+    for (int64_t i = 0; i < parts->length; i++) { XenithList *part; memcpy(&part, parts->data + i * parts->width, 8); length += part->length; }
+    XenithList *bytes = xenith_list_new(length, 1); out[0] = (int64_t)(intptr_t)bytes; if (xenith_error_pending()) return;
+    int64_t used = 0;
+    for (int64_t i = 0; i < parts->length; i++) { XenithList *part; memcpy(&part, parts->data + i * parts->width, 8); memcpy(bytes->data + used, part->data, (size_t)part->length); used += part->length; }
+}
+void xenith_host_bytes_xor(void *raw, void *raw_key, int64_t *out) {
+    XenithList *data = raw, *key = raw_key;
+    if (!key->length) { out[0] = (int64_t)(intptr_t)&xenith_error_list; xenith_raise("the key has no bytes", "XEN300", "Bytes Error"); return; }
+    XenithList *bytes = xenith_list_new(data->length, 1); out[0] = (int64_t)(intptr_t)bytes; if (xenith_error_pending()) return;
+    for (int64_t i = 0, at = 0; i < data->length; i++) { bytes->data[i] = data->data[i] ^ key->data[at]; if (++at == key->length) at = 0; }
+}
 void xenith_host_bytes_from_list(void *raw, int64_t *out) {
     XenithList *values = raw, *bytes = xenith_list_new(values->length, 1);
     out[0] = (int64_t)(intptr_t)bytes;
@@ -1241,6 +1255,31 @@ void xenith_host_bytes_from_list(void *raw, int64_t *out) {
 }
 void xenith_host_bytes_index_of(void *raw, void *raw_part, int64_t start, int64_t *out) { XenithList *bytes = raw, *part = raw_part; out[0] = xenith_index_of(bytes->data, bytes->length, part->data, part->length, start); }
 void xenith_host_bytes_slice(void *raw, int64_t start, int64_t end, int64_t *out) { XenithList *bytes = raw; int fits = xenith_range_fits(start, end, bytes->length); out[0] = (int64_t)(intptr_t)(fits ? xenith_bytes_new(bytes->data + start, end - start) : (void *)&xenith_error_list); }
+// Up to `length` bytes from a place in a file. Fewer if it ends before that.
+void xenith_host_fs_read_part(const unsigned char *path, int64_t path_length, int64_t start, int64_t length, int64_t *out) {
+    out[0] = (int64_t)(intptr_t)&xenith_error_list; out[1] = (int64_t)(intptr_t)xenith_empty_text; out[2] = 0;
+    char *name = xenith_fs_path(path, path_length); if (!name) return;
+    const char *problem = start < 0 || length < 0 || length > INT32_MAX ? "the part of the file is invalid" : NULL;
+    int fd = problem ? -1 : open(name, O_RDONLY | O_CLOEXEC); free(name);
+    if (!problem && fd < 0) problem = "unable to open file";
+    XenithList *data = NULL; int64_t used = 0;
+    if (!problem) {
+        // Not more memory than the file has bytes, where that is known.
+        struct stat info; if (!fstat(fd, &info) && S_ISREG(info.st_mode)) { int64_t left = (int64_t)info.st_size - start; if (left < 0) left = 0; if (length > left) length = left; }
+        data = xenith_list_new(length, 1); if (xenith_error_pending()) { close(fd); return; }
+        while (used < length) {
+            ssize_t count = pread(fd, data->data + used, (size_t)(length - used), (off_t)(start + used));
+            if (count < 0 && errno == EINTR) continue;
+            if (count < 0) problem = "unable to read file";
+            if (count <= 0) break;
+            used += count;
+        }
+        data->length = used;
+    }
+    if (fd >= 0) close(fd);
+    out[0] = (int64_t)(intptr_t)(data ? data : xenith_list_new(0, 1));
+    if (problem) xenith_host_text(out + 1, problem, (int64_t)strlen(problem));
+}
 // When a file last changed, in milliseconds since 1970.
 void xenith_host_fs_modified(const unsigned char *path, int64_t length, int64_t *out) {
     out[0] = 0; out[1] = (int64_t)(intptr_t)xenith_empty_text; out[2] = 0;

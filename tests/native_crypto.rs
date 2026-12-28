@@ -1,4 +1,4 @@
-//! `std::crypto`, base64 in `std::bytes`, and `modified` in `std::fs`.
+//! `std::crypto`, `std::compress`, base64 in `std::bytes`, and parts and times of files.
 
 use std::{fs, path::Path, process::Command};
 use xenith::native::{
@@ -231,4 +231,133 @@ function main() -> i32 {
     return 0;
 }"#;
     assert_eq!(lines(source), ["true", "XEN-FS unable to stat path"]);
+}
+
+#[test]
+fn sha1_matches_the_published_values() {
+    let source = format!(
+        r#"grab {{ sha1 }} from "std::crypto";
+{HELPERS}
+function main() -> i32 {{
+    echo(hex(sha1(bytes(""))));
+    echo(hex(sha1(bytes("abc"))));
+    echo(hex(sha1(bytes("abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"))));
+    echo(hex(sha1(many("a", 1000000))));
+    for (length in [55, 56, 63, 64, 65, 119, 120]) echo(hex(sha1(many("a", length))));
+    return 0;
+}}"#
+    );
+    assert_eq!(
+        lines(&source),
+        [
+            "da39a3ee5e6b4b0d3255bfef95601890afd80709",
+            "a9993e364706816aba3e25717850c26c9cd0d89d",
+            "84983e441c3bd26ebaae4aa1f95129e5e54670f1",
+            "34aa973cd4c4daa4f61eeb2bdbad27316534016f",
+            "c1c8bbdc22796e28c0e15163d20899b65621d65a",
+            "c2db330f6083854c99d4b5bfb6e8f29f201be699",
+            "03f09f5b158a7a8cdad920bddc29b81c18a551f5",
+            "0098ba824b5c16427bd7a1122a5a442a25ec644d",
+            "11655326c708d70319be2610e8a57d9a5b959d3b",
+            "ee971065aaa017e0632a8ca6c77bb3bf8b1dfc56",
+            "f34c1488385346a55709ba056ddd08280dd4c6d6",
+        ]
+    );
+}
+
+#[test]
+fn bytes_are_joined_and_mixed_with_a_key() {
+    let source = format!(
+        r#"grab {{ join as join_bytes, xor, from_list }} from "std::bytes";
+{HELPERS}
+function main() -> i32 {{
+    let none: list<bytes> = [];
+    echo("[{{hex(join_bytes(none))}}] {{hex(join_bytes([bytes("ab"), bytes(""), bytes("c")]))}}");
+    let key = from_list([1, 2, 255]);
+    let mixed = xor(bytes("abcd"), key);
+    echo("{{hex(mixed)}} {{hex(xor(mixed, key))}}");
+    try {{
+        xor(mixed, bytes(""));
+    }} catch (error) {{
+        echo(error.message);
+    }}
+    return 0;
+}}"#
+    )
+    .replace(r#"{hex(join_bytes([bytes("ab"), bytes(""), bytes("c")]))}"#, "{hex(three)}")
+    .replace("    let none:", "    let three = join_bytes([bytes(\"ab\"), bytes(\"\"), bytes(\"c\")]);\n    let none:");
+    assert_eq!(lines(&source), ["[] 616263", "60609c65 61626364", "the key has no bytes"]);
+}
+
+#[test]
+fn data_is_compressed_and_back() {
+    let source = format!(
+        r#"grab {{ gzip, gunzip }} from "std::compress";
+grab {{ from_bytes }} from "std::text";
+grab {{ slice as cut, from_list }} from "std::bytes";
+grab {{ spawn, wait_all }} from "std::task";
+{HELPERS}
+function packed(data: bytes) -> bytes {{
+    return match gzip(data) {{
+        Pass(done) => done
+        Fail(error) => bytes("")
+    }};
+}}
+function shown(data: bytes, limit: i64) -> string {{
+    return match gunzip(data, limit) {{
+        Pass(done) => "{{len(done)}} bytes"
+        Fail(error) => "{{error.code}} {{error.message}}"
+    }};
+}}
+function main() -> i32 {{
+    let large = many("abcdefgh", 100000);
+    let small = packed(large);
+    echo("{{len(small) < 5000}} {{shown(small, 800000i64)}}");
+    echo(shown(small, 799999i64));
+    echo(shown(packed(bytes("")), 0i64));
+    echo(shown(cut(small, 0, len(small) - 9), 800000i64));
+    echo(shown(bytes("not gzip at all"), 100i64));
+    echo(shown(small + bytes("x"), 800000i64));
+    spawn(fn() -> null {{ echo(shown(packed(large), 800000i64)); }});
+    spawn(fn() -> null {{ echo("others go on"); }});
+    wait_all();
+    return 0;
+}}"#
+    );
+    assert_eq!(
+        lines(&source),
+        [
+            "true 800000 bytes",
+            "XEN-COMPRESS the data is larger than the limit",
+            "0 bytes",
+            "XEN-COMPRESS the data ends too early",
+            "XEN-COMPRESS the data isn't gzip, or is damaged",
+            "XEN-COMPRESS there is something after the end of the data",
+            "others go on",
+            "800000 bytes",
+        ]
+    );
+}
+
+#[test]
+fn a_part_of_a_file_is_read() {
+    let source = r#"grab { read_part, write } from "std::fs";
+grab { from_bytes } from "std::text";
+function shown(path: string, start: i64, length: i64) -> string {
+    return match read_part(path, start, length) {
+        Pass(data) => match from_bytes(data) {
+            Pass(text) => "[{text}]"
+            Fail(error) => "no text"
+        }
+        Fail(error) => error.message
+    };
+}
+function main() -> i32 {
+    write("file.txt", "0123456789");
+    echo(shown("file.txt", 0i64, 3i64) + shown("file.txt", 8i64, 100i64) + shown("file.txt", 10i64, 5i64) + shown("file.txt", 99i64, 5i64) + shown("file.txt", 2i64, 0i64));
+    echo(shown("file.txt", -1i64, 3i64));
+    echo(shown("missing.txt", 0i64, 3i64));
+    return 0;
+}"#;
+    assert_eq!(lines(source), ["[012][89][][][]", "the part of the file is invalid", "unable to open file"]);
 }

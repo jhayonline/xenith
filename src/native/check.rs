@@ -2268,6 +2268,7 @@ fn host_functions() -> Vec<(&'static str, Vec<Type>, Type)> {
         ("host_task_wait", vec![Type::I64], Type::Null),
         ("host_task_wait_all", vec![], Type::Null),
         ("host_task_pause", vec![], Type::Null),
+        ("host_task_wait_for_stop", vec![], Type::Null),
         ("host_task_workers", vec![Type::I32], Type::I32),
         ("host_task_processors", vec![], Type::I32),
         ("host_tls_server", vec![Type::String, Type::String], Type::Tuple(vec![Type::I64, Type::String])),
@@ -2284,11 +2285,25 @@ fn host_functions() -> Vec<(&'static str, Vec<Type>, Type)> {
             vec![Type::String, Type::Bool],
             Type::Tuple(vec![Type::Bytes, Type::Bool]),
         ),
+        ("host_bytes_join", vec![list(Type::Bytes)], Type::Bytes),
+        ("host_bytes_xor", vec![Type::Bytes, Type::Bytes], Type::Bytes),
+        ("host_compress_gzip", vec![Type::Bytes], Type::Tuple(vec![Type::Bytes, Type::String])),
+        (
+            "host_compress_gunzip",
+            vec![Type::Bytes, Type::I64],
+            Type::Tuple(vec![Type::Bytes, Type::String]),
+        ),
+        ("host_crypto_sha1", vec![Type::Bytes], Type::Bytes),
         ("host_crypto_sha256", vec![Type::Bytes], Type::Bytes),
         ("host_crypto_hmac_sha256", vec![Type::Bytes, Type::Bytes], Type::Bytes),
         ("host_crypto_same", vec![Type::Bytes, Type::Bytes], Type::Bool),
         ("host_crypto_hash_password", vec![Type::String], Type::String),
         ("host_crypto_check_password", vec![Type::String, Type::String], Type::Bool),
+        (
+            "host_fs_read_part",
+            vec![Type::String, Type::I64, Type::I64],
+            Type::Tuple(vec![Type::Bytes, Type::String]),
+        ),
         ("host_fs_modified", vec![Type::String], Type::Tuple(vec![Type::I64, Type::String])),
     ]
 }

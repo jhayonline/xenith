@@ -289,6 +289,7 @@ impl Loader<'_> {
 pub(super) const STANDARD_MODULES: &[(&str, &str)] = &[
     ("bytes", "building, searching and cutting bytes"),
     ("cli", "command line options"),
+    ("compress", "gzip, as browsers and other programs use it"),
     ("config", "KEY=VALUE configuration files"),
     ("crypto", "hashes, signatures and passwords"),
     ("db", "SQLite database access"),
@@ -368,6 +369,7 @@ fn standard_native_source(name: &str) -> Option<&'static str> {
              export function is_file(path: string) -> bool { return fs_is_file(path); }\n\
              export function is_dir(path: string) -> bool { return fs_is_dir(path); }\n\
              export function size(path: string) -> Outcome<i64, FsError> { let result: tuple<i64, string> = fs_size(path); if (len(result[1]) != 0) { return Outcome<i64, FsError>::Fail(FsError { code: \"XEN-FS\", message: result[1], help: \"check that the path exists and its size can be read\" }); } return Outcome<i64, FsError>::Pass(result[0]); }\n\
+             export function read_part(path: string, start: i64, length: i64) -> Outcome<bytes, FsError> { let result: tuple<bytes, string> = host_fs_read_part(path, start, length); if (len(result[1]) != 0) { return Outcome<bytes, FsError>::Fail(FsError { code: \"XEN-FS\", message: result[1], help: \"check that the path exists and is readable\" }); } return Outcome<bytes, FsError>::Pass(result[0]); }\n\
              export function modified(path: string) -> Outcome<i64, FsError> { let result: tuple<i64, string> = host_fs_modified(path); if (len(result[1]) != 0) { return Outcome<i64, FsError>::Fail(FsError { code: \"XEN-FS\", message: result[1], help: \"check that the path exists\" }); } return Outcome<i64, FsError>::Pass(result[0]); }\n\
              export function list_dir(path: string) -> Outcome<list<string>, FsError> { let result: tuple<list<string>, string> = fs_list(path); if (len(result[1]) != 0) { return Outcome<list<string>, FsError>::Fail(FsError { code: \"XEN-FS\", message: result[1], help: \"check that the path is a readable directory\" }); } return Outcome<list<string>, FsError>::Pass(result[0]); }\n\
              export function create_dir(path: string) -> Outcome<null, FsError> { let error: string = fs_create_dir(path); if (len(error) != 0) { return Outcome<null, FsError>::Fail(FsError { code: \"XEN-FS\", message: error, help: \"check that the parent directory exists and is writable\" }); } return Outcome<null, FsError>::Pass(null); }\n\
@@ -486,8 +488,15 @@ fn standard_native_source(name: &str) -> Option<&'static str> {
             "export function integer(minimum: i64, maximum: i64) -> i64 { return random_integer(minimum, maximum); }\n\
              export function byte_array(length: i64) -> bytes { return random_bytes(length); }",
         ),
+        "compress" => Some(
+            "export struct CompressError { code: string, message: string, help: string }\n\
+             grab { Outcome } from \"std::outcome\";\n\
+             export function gzip(data: bytes) -> Outcome<bytes, CompressError> { let result: tuple<bytes, string> = host_compress_gzip(data); if (len(result[1]) != 0) { return Outcome<bytes, CompressError>::Fail(CompressError { code: \"XEN-COMPRESS\", message: result[1], help: \"check that zlib is installed\" }); } return Outcome<bytes, CompressError>::Pass(result[0]); }\n\
+             export function gunzip(data: bytes, limit: i64) -> Outcome<bytes, CompressError> { let result: tuple<bytes, string> = host_compress_gunzip(data, limit); if (len(result[1]) != 0) { return Outcome<bytes, CompressError>::Fail(CompressError { code: \"XEN-COMPRESS\", message: result[1], help: \"check that the data is whole gzip data within the limit\" }); } return Outcome<bytes, CompressError>::Pass(result[0]); }",
+        ),
         "crypto" => Some(
-            "export function sha256(data: bytes) -> bytes { return host_crypto_sha256(data); }\n\
+            "export function sha1(data: bytes) -> bytes { return host_crypto_sha1(data); }\n\
+             export function sha256(data: bytes) -> bytes { return host_crypto_sha256(data); }\n\
              export function hmac_sha256(key: bytes, data: bytes) -> bytes { return host_crypto_hmac_sha256(key, data); }\n\
              export function same(left: bytes, right: bytes) -> bool { return host_crypto_same(left, right); }\n\
              export function hash_password(password: string) -> string { return host_crypto_hash_password(password); }\n\
@@ -517,6 +526,8 @@ fn standard_native_source(name: &str) -> Option<&'static str> {
              export function slice(data: bytes, start: i32, end: i32) -> bytes { return host_bytes_slice(data, start, end); }\n\
              export function index_of(data: bytes, part: bytes) -> Option<i32> { let index = host_bytes_index_of(data, part, 0); if (index < 0) return None; return Some(index); }\n\
              export function index_of_from(data: bytes, part: bytes, start: i32) -> Option<i32> { let index = host_bytes_index_of(data, part, start); if (index < 0) return None; return Some(index); }\n\
+             export function join(parts: list<bytes>) -> bytes { return host_bytes_join(parts); }\n\
+             export function xor(data: bytes, key: bytes) -> bytes { return host_bytes_xor(data, key); }\n\
              export function to_base64(data: bytes) -> string { return host_bytes_to_base64(data, false); }\n\
              export function from_base64(text: string) -> Option<bytes> { let result: tuple<bytes, bool> = host_bytes_from_base64(text, false); if (!result[1]) return None; return Some(result[0]); }\n\
              export function to_base64url(data: bytes) -> string { return host_bytes_to_base64(data, true); }\n\
@@ -527,6 +538,7 @@ fn standard_native_source(name: &str) -> Option<&'static str> {
              export function wait(task: i64) -> null { return host_task_wait(task); }\n\
              export function wait_all() -> null { return host_task_wait_all(); }\n\
              export function pause() -> null { return host_task_pause(); }\n\
+             export function wait_for_stop() -> null { return host_task_wait_for_stop(); }\n\
              export function workers(count: i32) -> i32 { return host_task_workers(count); }\n\
              export function processors() -> i32 { return host_task_processors(); }",
         ),
