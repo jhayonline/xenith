@@ -493,6 +493,13 @@ impl WorkspaceIndex {
         {
             return visible;
         }
+        // `function Point::length(point: Point)` is called as `point.length()` too.
+        if let Type::Named(ty) = receiver
+            && let Some((owner, function, false)) = self.function_of_type(module, ty, name)
+            && self.takes(owner, function, module, receiver)
+        {
+            return Some((owner, function));
+        }
         self.type_owners(module, receiver)
             .into_iter()
             .find_map(|owner| {
@@ -516,7 +523,9 @@ impl WorkspaceIndex {
         );
         for owner in self.type_owners(module, receiver) {
             let functions = owner.program.iter().flat_map(|program| &program.functions);
-            names.extend(functions.filter(|item| item.exported).map(|item| item.name.clone()));
+            names.extend(functions.filter(|item| item.exported || owner.path == module.path).map(|item| {
+                item.name.rsplit("::").next().unwrap_or(&item.name).to_owned()
+            }));
         }
         names.sort();
         names.dedup();
@@ -727,6 +736,18 @@ impl WorkspaceIndex {
             return Vec::new();
         };
         let mut items = Vec::new();
+        // Standard modules have no file, so they aren't among the modules.
+        let standard = module.imports.iter().find_map(|import| {
+            let binding = import.names.iter().find(|binding| binding.local == ty)?;
+            Some((super::project::standard_module(import.path.strip_prefix("std::")?)?, &binding.original))
+        });
+        if let Some((program, name)) = standard {
+            for function in program.functions.iter().filter(|item| item.exported) {
+                if let Some(member) = function.name.strip_prefix(name.as_str()).and_then(|rest| rest.strip_prefix("::")) {
+                    items.push((member.to_owned(), function_detail(function), CompletionItemKind::FUNCTION));
+                }
+            }
+        }
         if let Some((owner, name)) = self.declared_type(module, ty)
             && let Some(program) = &owner.program
         {
@@ -4072,7 +4093,7 @@ mod tests {
     #[test]
     fn members_of_a_type_are_known() {
         let orm = "export type Key<T> = T;\nexport type BelongsTo<T> = T::Key;\nexport struct Select<T> {\n    limit: i32\n}\nexport struct Condition<T> {\n    sql: string\n}\nexport function find<T>() -> Select<T> { return Select<T> { limit: 1 }; }\nexport function filter<T>(query: Select<T>, condition: Condition<T>) -> Select<T> { return query; }\nexport function eq<T, V>(field: Field<T, V>, value: V) -> Condition<T> { return Condition<T> { sql: field.name }; }\nexport async function all<T>(query: Select<T>) -> list<T> { return []; }\n";
-        let main = "grab { Key, BelongsTo } from \"orm\";\nstruct User {\n    id: Key<i64>,\n    name: string\n}\nstruct Post {\n    user_id: BelongsTo<User>\n}\nfunction User::new(name: string) -> User { return User { id: 1, name: name }; }\nfunction main() -> i32 {\n    let query = User::find().filter(User::name.eq(\"Ama\"));\n    User::new(\"Ama\").name.len();\n    let post = Post { user_id: 1 };\n    echo(post.user_id);\n    return 0;\n}\n";
+        let main = "grab { Key, BelongsTo } from \"orm\";\ngrab { Uuid } from \"std::uuid\";\nstruct User {\n    id: Key<i64>,\n    name: string\n}\nstruct Post {\n    user_id: BelongsTo<User>\n}\nfunction User::new(name: string) -> User { return User { id: 1, name: name }; }\nfunction main() -> i32 {\n    let query = User::find().filter(User::name.eq(\"Ama\"));\n    User::new(\"Ama\").name.len();\n    let post = Post { user_id: 1 };\n    echo(post.user_id);\n    return 0;\n}\n";
         let root = tempfile::tempdir().unwrap();
         fs::write(root.path().join("xenith.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2028\"\n").unwrap();
         fs::create_dir_all(root.path().join("src")).unwrap();
@@ -4097,6 +4118,9 @@ mod tests {
         let names: Vec<_> = members.iter().map(|(name, _, _)| name.as_str()).collect();
         assert_eq!(names, ["find", "id", "name", "new"]);
         assert_eq!(members[1].1, "Field<User, i64>");
+        let members = index.type_members(&path, "Uuid");
+        let names: Vec<_> = members.iter().map(|(name, _, _)| name.as_str()).collect();
+        assert_eq!(names, ["from_text", "new", "to_text"]);
         let offered = |receiver: &str, before: &str| -> Vec<(String, String)> {
             let offset = main.find(before).unwrap() + before.len();
             let items = index.completion_symbols(&path, Some(receiver), offset);
