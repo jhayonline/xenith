@@ -243,9 +243,27 @@ void xenith_format_i64(int64_t value, unsigned char *buffer, int64_t *out_len) {
     memcpy(buffer + length, digits + at, (size_t)(20 - at));
     *out_len = length + 20 - at;
 }
+// A number with at most two digits after the point, such as a price, without snprintf. Other
+// numbers give 0. 15 digits are never ambiguous: if the closest double to the written number
+// is this one, those are its digits. At least one digit follows the point.
+static int xenith_format_short(double value, unsigned char *buffer, int64_t *out_len) {
+    double size = fabs(value);
+    if (!(size >= 0.01 && size < 1e12)) return 0;
+    int64_t hundredths = llround(size * 100);
+    if ((double)hundredths / 100 != size) return 0;
+    int64_t length = 0;
+    if (value < 0) buffer[length++] = '-';
+    int64_t digits;
+    xenith_format_i64(hundredths / 100, buffer + length, &digits);
+    length += digits;
+    buffer[length++] = '.'; buffer[length++] = (unsigned char)('0' + hundredths / 10 % 10);
+    if (hundredths % 10) buffer[length++] = (unsigned char)('0' + hundredths % 10);
+    *out_len = length;
+    return 1;
+}
 // The shortest text that reads back as the same double, with ".0" on whole numbers so the text still reads as a float. The buffer holds 32 bytes.
 // 15 digits give any number that has at most that many as it was written, without zeros at the end. Only the very smallest have fewer correct digits.
-void xenith_format_f64(double value, unsigned char *buffer, int64_t *out_len) { char text[32]; int length = 0; if (isnan(value)) length = snprintf(text, sizeof(text), "nan"); else if (isinf(value)) length = snprintf(text, sizeof(text), value < 0 ? "-inf" : "inf"); else { for (int precision = fabs(value) < 1e-290 ? 1 : 15; precision <= 17; precision++) { length = snprintf(text, sizeof(text), "%.*g", precision, value); if (strtod(text, NULL) == value) break; } if (strchr(text, 'e') && fabs(value) >= 1 && fabs(value) < 1e15) length = snprintf(text, sizeof(text), "%.0f", value); if (length > 0 && length < 29 && !strpbrk(text, ".e")) { memcpy(text + length, ".0", 3); length += 2; } } if (length < 0) length = 0; if (length > 31) length = 31; memcpy(buffer, text, (size_t)length); *out_len = length; }
+void xenith_format_f64(double value, unsigned char *buffer, int64_t *out_len) { if (xenith_format_short(value, buffer, out_len)) return; char text[32]; int length = 0; if (isnan(value)) length = snprintf(text, sizeof(text), "nan"); else if (isinf(value)) length = snprintf(text, sizeof(text), value < 0 ? "-inf" : "inf"); else { for (int precision = fabs(value) < 1e-290 ? 1 : 15; precision <= 17; precision++) { length = snprintf(text, sizeof(text), "%.*g", precision, value); if (strtod(text, NULL) == value) break; } if (strchr(text, 'e') && fabs(value) >= 1 && fabs(value) < 1e15) length = snprintf(text, sizeof(text), "%.0f", value); if (length > 0 && length < 29 && !strpbrk(text, ".e")) { memcpy(text + length, ".0", 3); length += 2; } } if (length < 0) length = 0; if (length > 31) length = 31; memcpy(buffer, text, (size_t)length); *out_len = length; }
 int32_t xenith_i32_checked(int64_t value) { if (value < INT32_MIN || value > INT32_MAX) { const unsigned char message[] = "integer overflow"; const unsigned char code[] = "XEN017"; const unsigned char name[] = "Integer Overflow"; xenith_error_raise(message, sizeof(message) - 1, code, sizeof(code) - 1, name, sizeof(name) - 1); return 0; } return (int32_t)value; }
 void xenith_raise_overflow(void) { xenith_raise("integer overflow", "XEN017", "Integer Overflow"); }
 void xenith_raise_division_by_zero(void) { xenith_raise("cannot divide by zero", "XEN003", "Division by Zero"); }
