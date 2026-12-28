@@ -802,7 +802,7 @@ void *xenith_tcp_ready(int64_t poller, int64_t maximum, int64_t timeout_ms) { if
 static void xenith_json_ws(const unsigned char *text, int64_t length, int64_t *cursor) { while (*cursor < length && (text[*cursor] == ' ' || text[*cursor] == '\t' || text[*cursor] == '\r' || text[*cursor] == '\n')) (*cursor)++; }
 static int xenith_json_string_token(const unsigned char *text, int64_t length, int64_t *cursor) {
     if (*cursor >= length || text[(*cursor)++] != '"') return 0;
-    while (*cursor < length) {
+    while ((*cursor = xenith_json_plain_until(text, length, *cursor)) < length) {
         unsigned char c = text[(*cursor)++];
         if (c == '"') return 1;
         if (c < 0x20) return 0;
@@ -856,6 +856,20 @@ static int xenith_json_value(const unsigned char *text, int64_t length, int64_t 
                 if (text[*cursor] == '-') (*cursor)++;
                 if (*cursor >= length) goto invalid;
                 if (text[*cursor] == '0') (*cursor)++;
+// Where the first `"`, backslash or control character is from `at` on, or `length`. It looks
+// at eight bytes at once: in each byte of `found`, the highest bit tells if it is one. Only
+// bytes after a real one can be wrong.
+static int64_t xenith_json_plain_until(const unsigned char *text, int64_t length, int64_t at) {
+    const uint64_t ones = 0x0101010101010101, high = 0x8080808080808080;
+    for (uint64_t word; length - at >= 8; at += 8) {
+        memcpy(&word, text + at, 8);
+        uint64_t quote = word ^ ones * '"', slash = word ^ ones * '\\';
+        uint64_t found = (((quote - ones) & ~quote) | ((slash - ones) & ~slash) | ((word - ones * 0x20) & ~word)) & high;
+        if (found) break;
+    }
+    while (at < length && text[at] >= 0x20 && text[at] != '"' && text[at] != '\\') at++;
+    return at;
+}
                 else {
                     if (text[*cursor] < '1' || text[*cursor] > '9') goto invalid;
                     while (*cursor < length && text[*cursor] >= '0' && text[*cursor] <= '9') (*cursor)++;
@@ -1071,7 +1085,16 @@ void xenith_json_bool(const unsigned char *value, int64_t value_len, int8_t *out
     xenith_json_ws(value, value_len, &cursor);
     if (cursor != value_len) { *out = 0; xenith_fs_error("JSON value is not a bool", error, error_len); }
 }
-void xenith_json_escape(const unsigned char *value, int64_t value_len, unsigned char **out, int64_t *out_len) { *out = xenith_empty_text; *out_len = 0; if (value_len < 0 || value_len > (INT64_MAX - 3) / 6) { xenith_allocation_failure(); return; } int64_t capacity = value_len * 6 + 3; unsigned char *result = xenith_text_alloc(capacity); if (!result) { xenith_allocation_failure(); return; } int64_t cursor = 0; result[cursor++] = '"'; for (int64_t i = 0; i < value_len; i++) { unsigned char c = value[i]; if (c == '"' || c == '\\') { result[cursor++] = '\\'; result[cursor++] = c; } else if (c == '\b' || c == '\f' || c == '\n' || c == '\r' || c == '\t') { result[cursor++] = '\\'; result[cursor++] = c == '\b' ? 'b' : c == '\f' ? 'f' : c == '\n' ? 'n' : c == '\r' ? 'r' : 't'; } else if (c < 0x20) { snprintf((char *)result + cursor, 7, "\\u%04x", c); cursor += 6; } else result[cursor++] = c; } result[cursor++] = '"'; result[cursor] = 0; *out = result; *out_len = cursor; }
+void xenith_json_escape(const unsigned char *value, int64_t value_len, unsigned char **out, int64_t *out_len) { *out = xenith_empty_text; *out_len = 0; if (value_len < 0 || value_len > (INT64_MAX - 3) / 6) { xenith_allocation_failure(); return; }
+    // Most texts have nothing to escape.
+    if (xenith_json_plain_until(value, value_len, 0) == value_len) {
+        unsigned char *quoted = xenith_text_alloc(value_len + 2);
+        if (!quoted) return;
+        quoted[0] = '"'; memcpy(quoted + 1, value, (size_t)value_len); quoted[value_len + 1] = '"';
+        *out = quoted; *out_len = value_len + 2;
+        return;
+    }
+    int64_t capacity = value_len * 6 + 3; unsigned char *result = xenith_text_alloc(capacity); if (!result) { xenith_allocation_failure(); return; } int64_t cursor = 0; result[cursor++] = '"'; for (int64_t i = 0; i < value_len; i++) { unsigned char c = value[i]; if (c == '"' || c == '\\') { result[cursor++] = '\\'; result[cursor++] = c; } else if (c == '\b' || c == '\f' || c == '\n' || c == '\r' || c == '\t') { result[cursor++] = '\\'; result[cursor++] = c == '\b' ? 'b' : c == '\f' ? 'f' : c == '\n' ? 'n' : c == '\r' ? 'r' : 't'; } else if (c < 0x20) { snprintf((char *)result + cursor, 7, "\\u%04x", c); cursor += 6; } else result[cursor++] = c; } result[cursor++] = '"'; result[cursor] = 0; *out = result; *out_len = cursor; }
 static void xenith_json_result_error(const char *message, unsigned char **error, int64_t *error_len) { xenith_fs_error(message, error, error_len); }
 static void xenith_json_result_text(const char *text, unsigned char **out, int64_t *out_len) { xenith_fs_error(text, out, out_len); }
 void xenith_json_object_new(unsigned char **out, int64_t *out_len) { xenith_json_result_text("{}", out, out_len); }
@@ -1698,8 +1721,9 @@ void xenith_host_json_field(const unsigned char *text, int64_t length, void *raw
     for (int64_t key = at + 1; key < end; key = xenith_json_node(raw, key + 1)->next) {
         const XenithJsonNode *node = xenith_json_node(raw, key); const unsigned char *start = text + node->start;
         int64_t size = (int64_t)node->end - node->start;
-        int same = size - 2 == name_length && !memcmp(start + 1, name, (size_t)name_length);
-        if (same || (size - 2 > name_length && memchr(start, '\\', (size_t)size) && xenith_json_key_matches(text, node->start, node->end, name, name_length))) out[0] = node[1].kind == 'F' && node[1].next == key + 2 ? -1 : key + 1;
+        // Most keys are another one of the same length, or are longer and have no escapes.
+        int same = size - 2 == name_length && (!name_length || start[1] == name[0]) && !memcmp(start + 1, name, (size_t)name_length);
+        if (same || (size - 2 > name_length && xenith_json_plain_until(text, node->end, node->start + 1) != node->end - 1 && xenith_json_key_matches(text, node->start, node->end, name, name_length))) out[0] = node[1].kind == 'F' && node[1].next == key + 2 ? -1 : key + 1;
     }
     if (out[0] >= 0 || !needed) return;
     char path[200], message[512]; size_t used = xenith_json_path(text, raw, at, path, sizeof(path));
