@@ -290,3 +290,53 @@ fn a_type_that_is_missing_is_shown_at_the_call() {
     let errors = error("function none<T>() -> i32 { return 0; }\nfunction main() -> i32 {\n    return none();\n}\n");
     assert!(errors.contains("main.xen:3:12: "), "{errors}");
 }
+
+/// `Fields<T, V>` has the names of the fields of `T`, which the compiler checks.
+const LIMITS: &str = r#"grab { Fields } from "std::types";
+export type Limits<T> = Fields<T, i64>;
+export function limit<T>(value: T, limits: Limits<T>) -> string {
+    let mut shown = "";
+    for (name, most in limits.values) shown += "{name}={most} ";
+    return shown + serialize(value);
+}
+"#;
+
+#[test]
+fn values_for_the_fields_of_a_struct_have_their_names() {
+    let output = run(&[
+        ("limits.xen", LIMITS),
+        ("main.xen", r#"grab { limit, Limits } from "limits";
+struct User { name: string, age: i32 = 3 }
+struct Box<T> { item: T }
+function User::limits() -> Limits<User> { return { age: 9 }; }
+function name() -> i64 { return 7; }
+function main() -> i32 {
+    let user = User { name: "a" };
+    let age = 5i64;
+    echo(user.limit({ name: 1, age: age }));
+    echo(user.limit({ name: name() }));
+    echo(user.limit(User::limits()));
+    echo(user.limit({}));
+    echo(Box<i32> { item: 1 }.limit({ item: 2 }));
+    return 0;
+}
+"#),
+    ]);
+    let user = r#"{"name":"a","age":3}"#;
+    assert_eq!(output, format!("age=5 name=1 {user}\nname=7 {user}\nage=9 {user}\n{user}\nitem=2 {{\"item\":1}}\n"));
+}
+
+#[test]
+fn mistakes_in_values_for_fields_are_found() {
+    let error = |literal: &str| {
+        let main = format!("grab {{ limit }} from \"limits\";\nstruct User {{ name: string }}\nfunction main() -> i32 {{\n    User {{ name: \"a\" }}.limit({literal});\n    return 0;\n}}\n");
+        let (_directory, output) = build(&[("limits.xen", LIMITS), ("main.xen", &main)]);
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+    let misspelled = error("{ nam: 1 }");
+    assert!(misspelled.contains("unknown field `nam` of `User`: did you mean `name`?"), "{misspelled}");
+    assert!(misspelled.contains("main.xen:4:"), "{misspelled}");
+    assert!(error("{ name: 1, name: 2 }").contains("duplicate field `name`"));
+    let other = error("{ name: \"x\" }");
+    assert!(other.contains("the value for `name` has to be `i64`, but is `string`"), "{other}");
+}
