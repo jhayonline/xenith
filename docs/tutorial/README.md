@@ -182,7 +182,15 @@ let config: Config = {
 ```
 
 Braces are a map wherever a map is expected, and everywhere the context does
-not ask for a struct.
+not ask for a struct. How a key is written always says what it is:
+
+```xenith
+let point: Point = { x: 1, y: 2 };      # without quotes: a field of a struct
+let ages = { "Ama": 30, "Kofi": 28 };   # in quotes: a key of a map
+let one = { (name): 30 };               # in parentheses: the value of a variable
+```
+
+`{ name: 30 }` as a map is an error, so a variable is never used as a key by mistake.
 
 A misspelled field or variant is a compile error that names the closest one:
 ``unknown field `gaps_ot` of `General`: did you mean `gaps_out`? ``.
