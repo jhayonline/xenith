@@ -1,3 +1,4 @@
+use super::generics::{self, Templates};
 use super::names;
 use super::syntax::*;
 use std::collections::{HashMap, HashSet};
@@ -163,7 +164,8 @@ fn check_with_stats(
         program
     };
     let mut layout_errors = Vec::new();
-    let layouts = layouts(program, &mut layout_errors);
+    let mut layouts = layouts(program, &mut layout_errors);
+    TEMPLATES.with(|templates| *templates.borrow_mut() = Templates::of(program));
     let mut program = match monomorphize(program, &layouts) {
         Ok(program) => program,
         Err(errors) => {
@@ -176,6 +178,8 @@ fn check_with_stats(
                 .collect());
         }
     };
+    complete_layouts(&mut program, &mut layouts);
+    finish_layouts(&mut layouts, &mut layout_errors);
     STARTED.with(|started| {
         *started.borrow_mut() = program
             .functions
@@ -680,35 +684,6 @@ fn function_environment(function: &Function) -> HashMap<String, Type> {
     parameters.chain([(RESULT.to_owned(), function.result.clone())]).collect()
 }
 
-fn substitute_type(ty: &Type, substitutions: &HashMap<String, Type>) -> Type {
-    match ty {
-        Type::Generic(name) => substitutions
-            .get(name)
-            .cloned()
-            .unwrap_or_else(|| ty.clone()),
-        Type::List(inner) => Type::List(Box::new(substitute_type(inner, substitutions))),
-        Type::Task(inner) => Type::Task(Box::new(substitute_type(inner, substitutions))),
-        Type::Map(key, value) => Type::Map(
-            Box::new(substitute_type(key, substitutions)),
-            Box::new(substitute_type(value, substitutions)),
-        ),
-        Type::Tuple(items) => Type::Tuple(
-            items
-                .iter()
-                .map(|t| substitute_type(t, substitutions))
-                .collect(),
-        ),
-        Type::Function(params, result) => Type::Function(
-            params
-                .iter()
-                .map(|t| substitute_type(t, substitutions))
-                .collect(),
-            Box::new(substitute_type(result, substitutions)),
-        ),
-        _ => ty.clone(),
-    }
-}
-
 fn unify_generic(pattern: &Type, actual: &Type, substitutions: &mut HashMap<String, Type>) -> bool {
     match pattern {
         Type::Generic(name) => match substitutions.get(name) {
@@ -733,6 +708,16 @@ fn unify_generic(pattern: &Type, actual: &Type, substitutions: &mut HashMap<Stri
         Type::Function(params, result) => {
             matches!(actual, Type::Function(actual_params, actual_result) if params.len() == actual_params.len() && params.iter().zip(actual_params).all(|(a,b)| unify_generic(a,b,substitutions)) && unify_result(result, actual_result, substitutions))
         }
+        Type::Named(name) => match (generics::parts(name), actual) {
+            (Some((base, arguments)), Type::Named(actual_name)) => {
+                generics::parts(actual_name).is_some_and(|(actual_base, given)| {
+                    base == actual_base
+                        && arguments.len() == given.len()
+                        && arguments.iter().zip(&given).all(|(a, b)| unify_generic(a, b, substitutions))
+                })
+            }
+            _ => pattern == actual,
+        },
         _ => pattern == actual,
     }
 }
@@ -766,7 +751,16 @@ fn type_key(ty: &Type) -> String {
         Type::Null => "null".into(),
         Type::String => "string".into(),
         Type::Bytes => "bytes".into(),
-        Type::Named(n) | Type::Generic(n) => format!("n{}_{n}", n.len()),
+        Type::Named(n) | Type::Generic(n) if !n.contains('<') => format!("n{}_{n}", n.len()),
+        // It becomes a part of the names of functions, which have none of these characters.
+        Type::Named(n) | Type::Generic(n) => {
+            let letters = n.chars().map(|letter| match letter {
+                '<' | '>' | ',' | ' ' | '(' | ')' | '-' => format!("_{:x}", u32::from(letter)),
+                letter => letter.to_string(),
+            });
+            let name: String = letters.collect();
+            format!("g{}_{name}", name.len())
+        }
         Type::List(t) => {
             let key = type_key(t);
             format!("l{}_{}", key.len(), key)
@@ -913,6 +907,8 @@ fn has_managed_enum_payload(ty: &Type, layouts: &HashMap<String, StructLayout>) 
 
 thread_local! {
     /// The fields of structs, while the types of generic functions are worked out.
+    /// The generic types of the program that is being checked.
+    static TEMPLATES: std::cell::RefCell<Templates> = std::cell::RefCell::default();
     static INFERENCE_LAYOUTS: std::cell::RefCell<HashMap<String, StructLayout>> =
         std::cell::RefCell::new(HashMap::new());
     /// The functions that calls turned out to be, where that depends on types: methods, and
@@ -966,6 +962,19 @@ fn method_of(
     }
     // It doesn't fit, which gives a better message than that there is none.
     signatures.contains_key(name).then(|| name.to_owned())
+}
+
+/// The layout of a type while generic functions are made concrete. A generic type gets its
+/// own the first time that it is asked for.
+fn inferred_layout(name: &str) -> Option<StructLayout> {
+    INFERENCE_LAYOUTS.with(|layouts| {
+        let mut layouts = layouts.borrow_mut();
+        if !layouts.contains_key(name) {
+            let made = TEMPLATES.with(|templates| templates.borrow().concrete(name))?;
+            layouts.insert(name.to_owned(), made.layout());
+        }
+        layouts.get(name).cloned()
+    })
 }
 
 fn infer_generic_expr(
@@ -1032,7 +1041,8 @@ fn infer_generic_expr(
             .or_else(|| {
                 let [value] = arguments.as_slice() else { return None };
                 let value = (name == "Some").then(|| infer_generic_expr(value, env, signatures))??;
-                INFERENCE_LAYOUTS.with(|layouts| option_of(&value, &layouts.borrow()))
+                let option = generics::applied("Option", std::slice::from_ref(&value));
+                (inferred_layout(&option)?.variants?.first()?.1 == [value]).then_some(Type::Named(option))
             })
         }
         Expr::StructLiteral { name, .. }
@@ -1043,11 +1053,8 @@ fn infer_generic_expr(
             let Type::Named(structure) = infer_generic_expr(base, env, signatures)? else {
                 return None;
             };
-            INFERENCE_LAYOUTS.with(|layouts| {
-                let layouts = layouts.borrow();
-                let fields = &layouts.get(&structure)?.fields;
-                Some(fields.iter().find(|(field, _)| field == name)?.1.clone())
-            })
+            let fields = inferred_layout(&structure)?.fields;
+            fields.into_iter().find(|(field, _)| field == name).map(|(_, ty)| ty)
         }
         Expr::Conditional { then, otherwise, .. } => infer_generic_expr(then, env, signatures)
             .or_else(|| infer_generic_expr(otherwise, env, signatures)),
@@ -1076,12 +1083,11 @@ fn arm_environment(arm: &MatchArm, subject: Option<&Type>, env: &HashMap<String,
     let Some(binding) = &arm.binding else {
         return env;
     };
-    let payload = INFERENCE_LAYOUTS.with(|layouts| {
-        let layouts = layouts.borrow();
-        let Type::Named(name) = subject? else { return None };
-        let variants = layouts.get(name)?.variants.as_ref()?;
-        let (_, payload) = variants.iter().find(|(name, _)| Some(name) == arm.variant.as_ref())?;
-        payload.first().cloned()
+    let payload = subject.and_then(|subject| {
+        let Type::Named(name) = subject else { return None };
+        let variants = inferred_layout(name)?.variants?;
+        let (_, payload) = variants.into_iter().find(|(name, _)| Some(name) == arm.variant.as_ref())?;
+        payload.into_iter().next()
     });
     // Without a known type, it still hides an outer variable of the same name.
     match payload {
@@ -1182,7 +1188,7 @@ fn specialize_call(
         let shown = names::plain(name);
         let missing = template.type_params.iter().filter(|name| !substitutions.contains_key(*name));
         let missing = missing.map(|name| (name.clone(), Type::Null)).collect();
-        let in_result = substitute_type(&template.result, &missing) != template.result;
+        let in_result = generics::substitute(&template.result, &missing) != template.result;
         let help = if in_result {
             format!("say what it makes, as in `let value: string = {shown}(...);`")
         } else {
@@ -1209,9 +1215,9 @@ fn specialize_call(
     specialized.name = mangled;
     specialized.type_params.clear();
     for p in &mut specialized.params {
-        p.ty = substitute_type(&p.ty, &substitutions);
+        p.ty = generics::substitute(&p.ty, &substitutions);
     }
-    specialized.result = substitute_type(&specialized.result, &substitutions);
+    specialized.result = generics::substitute(&specialized.result, &substitutions);
     signatures.insert(
         specialized.name.clone(),
         FunctionSignature {
@@ -1296,9 +1302,9 @@ fn specialize_function_value(
     specialized.name = mangled.clone();
     specialized.type_params.clear();
     for parameter in &mut specialized.params {
-        parameter.ty = substitute_type(&parameter.ty, &substitutions);
+        parameter.ty = generics::substitute(&parameter.ty, &substitutions);
     }
-    specialized.result = substitute_type(&specialized.result, &substitutions);
+    specialized.result = generics::substitute(&specialized.result, &substitutions);
     signatures.insert(
         mangled.clone(),
         FunctionSignature {
@@ -1311,7 +1317,12 @@ fn specialize_function_value(
     Some(mangled)
 }
 
-fn substitute_expr(expr: &mut Expr, substitutions: &HashMap<String, Type>) {
+/// The type arguments in the name of a type.
+fn substitute_name(name: &mut String, substitutions: &HashMap<String, Type>) {
+    generics::change_arguments(name, |ty| *ty = generics::substitute(ty, substitutions));
+}
+
+pub(super) fn substitute_expr(expr: &mut Expr, substitutions: &HashMap<String, Type>) {
     match expr {
         Expr::Located(inner, _) => substitute_expr(inner, substitutions),
         Expr::Interpolated(parts, _) => {
@@ -1328,9 +1339,9 @@ fn substitute_expr(expr: &mut Expr, substitutions: &HashMap<String, Type>) {
             ..
         } => {
             for p in params {
-                p.ty = substitute_type(&p.ty, substitutions);
+                p.ty = generics::substitute(&p.ty, substitutions);
             }
-            *result = substitute_type(result, substitutions);
+            *result = generics::substitute(result, substitutions);
             substitute_expr(body, substitutions);
         }
         Expr::Block(statements) => substitute_statements(statements, substitutions),
@@ -1340,7 +1351,7 @@ fn substitute_expr(expr: &mut Expr, substitutions: &HashMap<String, Type>) {
             ..
         } => {
             for ty in type_arguments {
-                *ty = substitute_type(ty, substitutions);
+                *ty = generics::substitute(ty, substitutions);
             }
             for e in arguments {
                 substitute_expr(e, substitutions);
@@ -1357,7 +1368,8 @@ fn substitute_expr(expr: &mut Expr, substitutions: &HashMap<String, Type>) {
                 substitute_expr(v, substitutions);
             }
         }
-        Expr::EnumVariant { arguments, .. } => {
+        Expr::EnumVariant { enum_name, arguments, .. } => {
+            substitute_name(enum_name, substitutions);
             for e in arguments {
                 substitute_expr(e, substitutions);
             }
@@ -1365,10 +1377,14 @@ fn substitute_expr(expr: &mut Expr, substitutions: &HashMap<String, Type>) {
         Expr::Match { subject, arms } => {
             substitute_expr(subject, substitutions);
             for arm in arms {
+                if let Some(enum_name) = &mut arm.enum_name {
+                    substitute_name(enum_name, substitutions);
+                }
                 substitute_expr(&mut arm.body, substitutions);
             }
         }
-        Expr::StructLiteral { fields, .. } => {
+        Expr::StructLiteral { name, fields } => {
+            substitute_name(name, substitutions);
             for (_, e) in fields {
                 substitute_expr(e, substitutions);
             }
@@ -1424,7 +1440,7 @@ fn substitute_statements(statements: &mut [Stmt], substitutions: &HashMap<String
             }
             Stmt::Let { ty, value, .. } => {
                 if let Some(t) = ty {
-                    *t = substitute_type(t, substitutions);
+                    *t = generics::substitute(t, substitutions);
                 }
                 substitute_expr(value, substitutions);
             }
@@ -1726,14 +1742,11 @@ fn element_type(
 /// The type that a struct has for a field, or an enum for the value of a variant.
 fn wanted_part(whole: Option<&Type>, part: &str) -> Option<Type> {
     let Type::Named(name) = whole? else { return None };
-    INFERENCE_LAYOUTS.with(|layouts| {
-        let layouts = layouts.borrow();
-        let layout = layouts.get(name)?;
-        match &layout.variants {
-            Some(variants) => variants.iter().find(|(name, _)| name == part)?.1.first().cloned(),
-            None => layout.fields.iter().find(|(name, _)| name == part).map(|(_, ty)| ty.clone()),
-        }
-    })
+    let layout = inferred_layout(name)?;
+    match layout.variants {
+        Some(variants) => variants.into_iter().find(|(name, _)| name == part)?.1.into_iter().next(),
+        None => layout.fields.into_iter().find(|(name, _)| name == part).map(|(_, ty)| ty),
+    }
 }
 
 /// `specialize_expr` for a place that wants a value of the type `wanted`. A generic function
@@ -2102,84 +2115,6 @@ fn layouts(program: &Program, errors: &mut Vec<Diagnostic>) -> HashMap<String, S
             });
         }
     }
-    // Materialize the common concrete instantiations used by native programs.
-    // The source-level generic declaration remains available for diagnostics;
-    // code generation only sees these concrete layouts.
-    let primitive_types = [
-        ("i32", Type::I32),
-        ("i64", Type::I64),
-        ("float", Type::Float),
-        ("string", Type::String),
-        ("bytes", Type::Bytes),
-        ("bool", Type::Bool),
-        ("null", Type::Null),
-    ];
-    let mut concrete_types: Vec<(String, Type)> = primitive_types
-        .iter()
-        .map(|(key, ty)| ((*key).into(), ty.clone()))
-        .collect();
-    for (key, ty) in &primitive_types {
-        concrete_types.push((format!("list_{key}"), Type::List(Box::new(ty.clone()))));
-    }
-    concrete_types.push((
-        "map_string_string".into(),
-        Type::Map(Box::new(Type::String), Box::new(Type::String)),
-    ));
-    let mut enum_concrete_types = concrete_types.clone();
-    for (name, ty_params) in program
-        .structs
-        .iter()
-        .map(|item| (&item.name, &item.type_params))
-        .chain(
-            program
-                .enums
-                .iter()
-                .map(|item| (&item.name, &item.type_params)),
-        )
-    {
-        if ty_params.is_empty() {
-            enum_concrete_types.push((name.clone(), Type::Named(name.clone())));
-        }
-    }
-    // The built-in Error layout is not declared in Program, but it is a
-    // concrete type that generic enums such as Result can carry.
-    if layouts.contains_key("Error") {
-        enum_concrete_types.push(("Error".into(), Type::Named("Error".into())));
-    }
-    for structure in &program.structs {
-        if structure.type_params.is_empty() {
-            continue;
-        }
-        let combinations = concrete_combinations(&concrete_types, structure.type_params.len());
-        for (keys, types) in combinations {
-            let name = format!("{}__{}", structure.name, keys.join("__"));
-            if layouts.contains_key(&name) {
-                continue;
-            }
-            let substitutions = structure
-                .type_params
-                .iter()
-                .cloned()
-                .zip(types)
-                .collect::<HashMap<_, _>>();
-            layouts.insert(
-                name,
-                StructLayout {
-                    fields: structure
-                        .fields
-                        .iter()
-                        .map(|field| {
-                            (
-                                field.name.clone(),
-                                substitute_type(&field.ty, &substitutions),
-                            )
-                        })
-                        .collect(),
-                    variants: None,
-                },
-            );
-        }
-    }
     for enumeration in &program.enums {
         let variants = enumeration
             .variants
@@ -2203,52 +2138,40 @@ fn layouts(program: &Program, errors: &mut Vec<Diagnostic>) -> HashMap<String, S
             });
         }
     }
-    for enumeration in &program.enums {
-        if enumeration.type_params.is_empty() {
-            continue;
-        }
-        let combinations =
-            concrete_combinations(&enum_concrete_types, enumeration.type_params.len());
-        for (keys, concrete_types) in combinations {
-            let name = format!("{}__{}", enumeration.name, keys.join("__"));
-            if layouts.contains_key(&name) {
-                continue;
-            }
-            let substitutions = enumeration
-                .type_params
-                .iter()
-                .cloned()
-                .zip(concrete_types)
-                .collect::<HashMap<_, _>>();
-            let variants: Vec<_> = enumeration
-                .variants
-                .iter()
-                .map(|variant| {
-                    (
-                        variant.name.clone(),
-                        variant
-                            .payload
-                            .iter()
-                            .map(|ty| substitute_type(ty, &substitutions))
-                            .collect::<Vec<_>>(),
-                    )
-                })
-                .collect();
-            let fields = vec![("__tag".into(), Type::I32)];
-            layouts.insert(
-                name,
-                StructLayout {
-                    fields,
-                    variants: Some(variants),
-                },
-            );
-        }
-    }
+    layouts
+}
+
+/// The types that an `Option` is often made of without anyone writing it, as in `Some(3)`.
+fn simple_types() -> Vec<Type> {
+    let mut types = vec![Type::I32, Type::I64, Type::Float, Type::Bool, Type::String, Type::Bytes, Type::Null];
+    types.extend(types.clone().into_iter().map(|ty| Type::List(Box::new(ty))));
+    types.push(Type::Map(Box::new(Type::String), Box::new(Type::String)));
+    types
+}
+
+/// Makes the generic types that a program uses. The structs join its own, so that what
+/// follows doesn't have to know where they come from.
+fn complete_layouts(program: &mut Program, layouts: &mut HashMap<String, StructLayout>) {
+    let mut types = simple_types();
+    types.extend(generics::types_used(program));
+    let made = TEMPLATES.with(|templates| {
+        let templates = templates.borrow();
+        types.extend(layouts.keys().filter(|name| !templates.has(name)).cloned().map(Type::Named));
+        generics::complete(layouts, &templates, &types, Some("Option"))
+    });
+    program.structs.extend(made.into_iter().filter_map(|concrete| match concrete {
+        generics::Concrete::Struct(structure) => Some(structure),
+        generics::Concrete::Enum(_) => None,
+    }));
+}
+
+/// Gives enums their room, and refuses types that would need endless memory.
+fn finish_layouts(layouts: &mut HashMap<String, StructLayout>, errors: &mut Vec<Diagnostic>) {
     // An enum has room for its largest payload, which can hold any of the other types.
     let sizes: Vec<_> = layouts
         .iter()
         .filter(|(_, layout)| layout.variants.is_some())
-        .map(|(name, _)| (name.clone(), abi_lanes(&Type::Named(name.clone()), &layouts)))
+        .map(|(name, _)| (name.clone(), abi_lanes(&Type::Named(name.clone()), layouts)))
         .collect();
     for (name, lanes) in sizes {
         let payload = (0..lanes - 1).map(|index| (format!("__payload{index}"), Type::I64));
@@ -2256,24 +2179,8 @@ fn layouts(program: &Program, errors: &mut Vec<Diagnostic>) -> HashMap<String, S
     }
     let mut states = HashMap::new();
     for name in layouts.keys().cloned().collect::<Vec<_>>() {
-        validate_layout(&name, &layouts, &mut states, errors);
+        validate_layout(&name, layouts, &mut states, errors);
     }
-    layouts
-}
-
-fn concrete_combinations(values: &[(String, Type)], count: usize) -> Vec<(Vec<String>, Vec<Type>)> {
-    if count == 0 {
-        return vec![(Vec::new(), Vec::new())];
-    }
-    let mut output = Vec::new();
-    for (key, ty) in values {
-        for (mut keys, mut types) in concrete_combinations(values, count - 1) {
-            keys.insert(0, key.clone());
-            types.insert(0, ty.clone());
-            output.push((keys, types));
-        }
-    }
-    output
 }
 
 fn abi_lanes(ty: &Type, layouts: &HashMap<String, StructLayout>) -> usize {
@@ -2343,7 +2250,7 @@ fn validate_layout(
         if let Type::Named(field_type) = ty {
             if layouts.contains_key(field_type) {
                 validate_layout(field_type, layouts, states, errors);
-            } else {
+            } else if !generics::is_open(field_type) {
                 errors.push(Diagnostic {
                     message: format!("unknown struct `{field_type}`"),
                     span: None,
@@ -5177,7 +5084,7 @@ fn needs_context(
 
 /// `Option<ty>`, if there is such a type.
 fn option_of(ty: &Type, layouts: &HashMap<String, StructLayout>) -> Option<Type> {
-    let option = Type::Named(format!("Option__{}", super::syntax::type_key(ty)));
+    let option = Type::Named(generics::applied("Option", std::slice::from_ref(ty)));
     (optional_payload(&option, layouts) == Some(ty)).then_some(option)
 }
 
@@ -5196,7 +5103,7 @@ fn inferred_some(
     let [argument] = arguments.as_slice() else {
         return None;
     };
-    let some = Type::Named("Option__string".into());
+    let some = Type::Named(generics::applied("Option", &[Type::String]));
     if name != "Some" || optional_payload(&some, layouts).is_none() {
         return None;
     }

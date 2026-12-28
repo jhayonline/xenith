@@ -7,6 +7,7 @@ mod compile;
 pub mod doctor;
 pub mod error;
 mod frames;
+mod generics;
 pub mod interface;
 mod mutation;
 mod names;

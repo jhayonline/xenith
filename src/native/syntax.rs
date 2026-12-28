@@ -1,3 +1,4 @@
+use super::generics::{applied, change_arguments};
 use std::path::Path;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -841,15 +842,7 @@ impl Parser {
                         arguments.push(self.ty()?);
                     }
                     self.need(">")?;
-                    Ok(Type::Named(format!(
-                        "{}__{}",
-                        name,
-                        arguments
-                            .iter()
-                            .map(type_key)
-                            .collect::<Vec<_>>()
-                            .join("__")
-                    )))
+                    Ok(Type::Named(applied(&name, &arguments)))
                 } else {
                     Ok(Type::Named(name))
                 }
@@ -1903,15 +1896,7 @@ impl Parser {
                     if self.peek() == Some("::") {
                         self.take();
                         if !type_arguments.is_empty() {
-                            enum_name = format!(
-                                "{}__{}",
-                                enum_name,
-                                type_arguments
-                                    .iter()
-                                    .map(type_key)
-                                    .collect::<Vec<_>>()
-                                    .join("__")
-                            );
+                            enum_name = applied(&enum_name, &type_arguments);
                         }
                         if self.peek() != Some("=>")
                             && self.tokens.get(self.i + 1).map(String::as_str) == Some("::")
@@ -2121,15 +2106,7 @@ impl Parser {
             if self.peek() == Some("(") {
                 return self.call(s, arguments);
             }
-            s = format!(
-                "{}__{}",
-                s,
-                arguments
-                    .iter()
-                    .map(type_key)
-                    .collect::<Vec<_>>()
-                    .join("__")
-            );
+            s = applied(&s, &arguments);
         }
         if self.tokens.get(self.i).map(String::as_str) == Some(".")
             && self.tokens.get(self.i + 2).map(String::as_str) == Some("{")
@@ -2197,15 +2174,7 @@ impl Parser {
                 arguments.push(self.ty()?);
             }
             self.need(">")?;
-            let specialized = format!(
-                "{}__{}",
-                s,
-                arguments
-                    .iter()
-                    .map(type_key)
-                    .collect::<Vec<_>>()
-                    .join("__")
-            );
+            let specialized = applied(&s, &arguments);
             if self.peek() == Some("::") {
                 self.take();
                 let variant = self.identifier("enum variant name")?;
@@ -2342,9 +2311,15 @@ impl Parser {
     }
 }
 
+/// The type arguments in the name of a type.
+fn genericize_name(name: &mut String, names: &std::collections::HashSet<String>) {
+    change_arguments(name, |ty| genericize_type(ty, names));
+}
+
 fn genericize_type(ty: &mut Type, names: &std::collections::HashSet<String>) {
     match ty {
         Type::Named(name) if names.contains(name) => *ty = Type::Generic(name.clone()),
+        Type::Named(name) => genericize_name(name, names),
         Type::List(inner) | Type::Task(inner) => genericize_type(inner, names),
         Type::Map(key, value) => {
             genericize_type(key, names);
@@ -2362,31 +2337,6 @@ fn genericize_type(ty: &mut Type, names: &std::collections::HashSet<String>) {
             genericize_type(result, names);
         }
         _ => {}
-    }
-}
-
-pub(super) fn type_key(ty: &Type) -> String {
-    match ty {
-        Type::I32 => "i32".into(),
-        Type::I64 => "i64".into(),
-        Type::Float => "float".into(),
-        Type::Bool => "bool".into(),
-        Type::Null => "null".into(),
-        Type::String => "string".into(),
-        Type::Bytes => "bytes".into(),
-        Type::Named(name) | Type::Generic(name) => name.clone(),
-        Type::List(inner) => format!("list_{}", type_key(inner)),
-        Type::Task(inner) => format!("Task_{}", type_key(inner)),
-        Type::Map(key, value) => format!("map_{}_{}", type_key(key), type_key(value)),
-        Type::Tuple(items) => format!(
-            "tuple_{}",
-            items.iter().map(type_key).collect::<Vec<_>>().join("_")
-        ),
-        Type::Function(params, result) => format!(
-            "fn_{}_{}",
-            params.iter().map(type_key).collect::<Vec<_>>().join("_"),
-            type_key(result)
-        ),
     }
 }
 
@@ -2496,7 +2446,8 @@ fn genericize_expr(expression: &mut Expr, names: &std::collections::HashSet<Stri
                 genericize_expr(value, names);
             }
         }
-        Expr::EnumVariant { arguments, .. } => {
+        Expr::EnumVariant { enum_name, arguments, .. } => {
+            genericize_name(enum_name, names);
             for argument in arguments {
                 genericize_expr(argument, names);
             }
@@ -2504,10 +2455,14 @@ fn genericize_expr(expression: &mut Expr, names: &std::collections::HashSet<Stri
         Expr::Match { subject, arms } => {
             genericize_expr(subject, names);
             for arm in arms {
+                if let Some(enum_name) = &mut arm.enum_name {
+                    genericize_name(enum_name, names);
+                }
                 genericize_expr(&mut arm.body, names);
             }
         }
-        Expr::StructLiteral { fields, .. } => {
+        Expr::StructLiteral { name, fields } => {
+            genericize_name(name, names);
             for (_, value) in fields {
                 genericize_expr(value, names);
             }

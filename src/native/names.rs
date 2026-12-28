@@ -11,6 +11,7 @@
 //! No source file can contain a `$` outside text, except the ones that the compiler writes.
 
 use super::check::{children_mut, is_builtin, visit_expr_post_mut, visit_statement_roots_mut};
+use super::generics;
 use super::syntax::{Diagnostic, Expr, Program, Stmt, Type, unlocated};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -270,15 +271,17 @@ pub fn plain(name: &str) -> &str {
 /// the types it holds, as in `list<Route>`. In the main file it can have two names.
 pub fn in_modules_of(ty: &Type, name: &str) -> Vec<String> {
     match ty {
-        Type::Named(ty) => ty
-            .split("__")
-            .flat_map(|part| match part.split_once('$') {
+        Type::Named(ty) => {
+            let (base, arguments) = generics::parts(ty).unwrap_or((ty, Vec::new()));
+            let mut found = match base.split_once('$') {
                 Some((_, identity)) if identity != "main$" => {
                     vec![format!("{name}${}$", identity.trim_end_matches(['~', '$']))]
                 }
                 _ => vec![format!("{name}{MAIN}"), name.to_owned()],
-            })
-            .collect(),
+            };
+            found.extend(arguments.iter().flat_map(|argument| in_modules_of(argument, name)));
+            found
+        }
         Type::List(element) | Type::Task(element) => in_modules_of(element, name),
         Type::Map(key, value) => [in_modules_of(key, name), in_modules_of(value, name)].concat(),
         Type::Tuple(elements) => {
@@ -344,13 +347,12 @@ fn identities(text: &str) -> (Vec<(&str, &str)>, &str) {
     (found, rest)
 }
 
-/// The name that `text` ends with. The parts of `Outcome__i64__JsonError` are names too.
+/// The name that `text` ends with.
 fn last_word(text: &str) -> &str {
     let start = text
         .rfind(|character: char| !character.is_alphanumeric() && character != '_')
         .map_or(0, |at| at + text[at..].chars().next().map_or(1, char::len_utf8));
-    let word = &text[start..];
-    word.rfind("__").map_or(word, |at| &word[at + 2..])
+    &text[start..]
 }
 
 /// Replaces the names in one file by those of the declarations they stand for.
@@ -488,49 +490,34 @@ impl Resolver<'_> {
         }
     }
 
-    /// `Outcome<i64, JsonError>` is written `Outcome__i64__JsonError`, and `db.Row` is
-    /// `db__Row`.
+    /// `db.Row` is written `db__Row`.
     fn type_name(&mut self, name: &mut String) {
         if let Some(identity) = self.visible.types.get(name) {
             self.uses.insert(identity.clone());
             name.clone_from(identity);
             return;
         }
-        let parts: Vec<&str> = name.split("__").collect();
-        let mut resolved = Vec::new();
-        let mut index = 0;
-        while index < parts.len() {
-            let mut part = parts[index];
-            index += 1;
-            let mut prefix = String::new();
-            while let Some(element) = part.strip_prefix("list_") {
-                prefix.push_str("list_");
-                part = element;
-            }
-            let mut found = self.visible.types.get(part).cloned();
-            if let (None, Some(&position), Some(&member)) =
-                (&found, self.namespaces.get(part), parts.get(index))
-            {
-                index += 1;
-                found = self.offered[position].types.get(member).cloned();
-                if found.is_none() {
-                    self.diagnostics.push(problem(format!("`{part}` has no type `{member}`")));
-                }
-            }
-            match found {
-                Some(identity) => {
-                    resolved.push(format!("{prefix}{identity}"));
-                    self.uses.insert(identity);
-                }
-                None => {
-                    if !self.type_parameters.iter().any(|parameter| parameter == part) {
-                        self.taken.insert(part.to_owned());
-                    }
-                    resolved.push(format!("{prefix}{part}"));
-                }
-            }
+        if let Some((base, mut arguments)) = generics::parts(name) {
+            let mut base = base.to_owned();
+            self.type_name(&mut base);
+            arguments.iter_mut().for_each(|ty| self.ty(ty));
+            *name = generics::applied(&base, &arguments);
+            return;
         }
-        *name = resolved.join("__");
+        let member = name.split_once("__").and_then(|(namespace, member)| {
+            Some((namespace, *self.namespaces.get(namespace)?, member))
+        });
+        let Some((namespace, position, member)) = member else {
+            self.taken.insert(name.clone());
+            return;
+        };
+        match self.offered[position].types.get(member).cloned() {
+            Some(identity) => {
+                self.uses.insert(identity.clone());
+                *name = identity;
+            }
+            None => self.diagnostics.push(problem(format!("`{namespace}` has no type `{member}`"))),
+        }
     }
 
     fn block(&mut self, statements: &mut [Stmt]) {
