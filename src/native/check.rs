@@ -1141,25 +1141,15 @@ fn specialize_call(
     }
     // With its types written out, nothing has to be found from the arguments.
     let written = !type_arguments.is_empty();
-    let actuals: Option<Vec<_>> = arguments
-        .iter()
-        .filter(|_| !written)
-        .map(|a| infer_generic_expr(a, env, signatures))
-        .collect();
-    let Some(actuals) = actuals else {
-        errors.push(Diagnostic {
-            message: format!("cannot infer type arguments for generic function `{name}`"),
-            span: None,
-        });
-        return name.into();
-    };
-    if !written && actuals.len() != template.params.len() {
+    if !written && arguments.len() != template.params.len() {
         return name.into();
     }
     let mut substitutions: HashMap<String, Type> =
         template.type_params.iter().cloned().zip(type_arguments.iter().cloned()).collect();
-    for (param, actual) in template.params.iter().zip(&actuals) {
-        if !unify_generic(&param.ty, actual, &mut substitutions) {
+    for (param, argument) in template.params.iter().zip(arguments).filter(|_| !written) {
+        // The type of an argument may not be known yet, and may not matter either.
+        let Some(actual) = infer_generic_expr(argument, env, signatures) else { continue };
+        if !unify_generic(&param.ty, &actual, &mut substitutions) {
             errors.push(Diagnostic {
                 message: format!("type arguments for `{name}` do not agree"),
                 span: None,

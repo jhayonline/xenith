@@ -113,6 +113,25 @@ fn a_list_or_a_task_of_what_is_made_works_too() {
 }
 
 #[test]
+fn only_arguments_that_show_the_type_have_to() {
+    let output = run(r#"
+    function part<T>(items: list<T>, start: i32, end: i32) -> list<T> {
+        let mut found: list<T> = [];
+        for (i in range(start, end)) found = append(found, items[i]);
+
+        return found;
+    }
+
+    function main() -> i32 {
+        let names = ["a", "b", "c"];
+        let half = len(names) / 2;
+        echo("{len(part(names, half, len(names) - 0))} {len(part(names, 0, len(names) - 1))}");
+        return 0;
+    }"#);
+    assert_eq!(output, "2 2\n");
+}
+
+#[test]
 fn nothing_is_guessed() {
     let main = |body: &str| errors(&format!("function main() -> i32 {{ {body} return 0; }}"));
     let has = |body: &str, message: &str| {
