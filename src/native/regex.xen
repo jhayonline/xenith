@@ -1,0 +1,117 @@
+grab { Outcome } from "std::outcome";
+grab { slice } from "std::text";
+
+export struct RegexError { code: string, message: string, help: string }
+
+export struct Regex { pattern: string }
+
+export struct Match {
+    text: string,
+    start: i32,
+    end: i32,
+    groups: list<Option<string>>,
+    names: list<string>
+}
+
+export function Regex::new(pattern: string) -> Regex {
+    let problem = host_regex_problem(pattern);
+    if (problem != "") panic("wrong pattern: {problem}");
+
+    return Regex { pattern: pattern };
+}
+
+export function Regex::from_text(pattern: string) -> Outcome<Regex, RegexError> {
+    let problem = host_regex_problem(pattern);
+    if (problem != "") return Outcome<Regex, RegexError>::Fail(RegexError { code: "XEN-REGEX", message: problem, help: "correct the pattern, or write a backslash before a character to find it" });
+
+    return Outcome<Regex, RegexError>::Pass(Regex { pattern: pattern });
+}
+
+export function Regex::to_text(regex: Regex) -> string {
+    return regex.pattern;
+}
+
+export function Regex::matches(regex: Regex, text: string) -> bool {
+    return host_regex_matches(regex.pattern, text);
+}
+
+function matches_in(regex: Regex, text: string, limit: i32) -> list<Match> {
+    let places = host_regex_find(regex.pattern, text, limit);
+    let mut found: list<Match> = [];
+    if (len(places) == 0) return found;
+
+    let names = host_regex_names(regex.pattern);
+    let size = len(names) * 2;
+    let mut at = 0;
+    while (at < len(places)) {
+        let mut groups: list<Option<string>> = [];
+        for (i in range(0, len(names))) {
+            let start = places[at + i * 2];
+            let group: Option<string> = start < 0 ? None : Some(slice(text, start, places[at + i * 2 + 1]));
+            groups = append(groups, group);
+        }
+        found = append(found, Match {
+            text: slice(text, places[at], places[at + 1]),
+            start: places[at],
+            end: places[at + 1],
+            groups: groups,
+            names: names
+        });
+        at += size;
+    }
+
+    return found;
+}
+
+export function Regex::find(regex: Regex, text: string) -> Option<Match> {
+    let found = matches_in(regex, text, 1);
+    if (len(found) == 0) return None;
+
+    return Some(found[0]);
+}
+
+export function Regex::find_all(regex: Regex, text: string) -> list<Match> {
+    return matches_in(regex, text, 0);
+}
+
+export function Regex::replace(regex: Regex, text: string, replacement: string) -> string {
+    return host_regex_replace(regex.pattern, text, replacement);
+}
+
+export function Regex::replace_with(regex: Regex, text: string, make: fn(Match) -> string) -> string {
+    let mut result = "";
+    let mut at = 0;
+    for (found in matches_in(regex, text, 0)) {
+        result = result + slice(text, at, found.start) + make(found);
+        at = found.end;
+    }
+
+    return result + slice(text, at, len(text));
+}
+
+export function Regex::split(regex: Regex, text: string) -> list<string> {
+    let places = host_regex_find(regex.pattern, text, 0);
+    let mut parts: list<string> = [];
+    let mut start = 0;
+    let size = len(host_regex_names(regex.pattern)) * 2;
+    let mut at = 0;
+    while (at < len(places)) {
+        parts = append(parts, slice(text, start, places[at]));
+        start = places[at + 1];
+        at += size;
+    }
+
+    return append(parts, slice(text, start, len(text)));
+}
+
+export function Match::group(found: Match, number: i32) -> Option<string> {
+    if (number < 0 || number >= len(found.groups)) panic("the pattern has no group {number}");
+
+    return found.groups[number];
+}
+
+export function Match::named(found: Match, name: string) -> Option<string> {
+    for (i in range(1, len(found.names))) if (found.names[i] == name) return found.groups[i];
+
+    panic("the pattern has no group named {name}");
+}

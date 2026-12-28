@@ -328,6 +328,7 @@ pub(super) const STANDARD_MODULES: &[(&str, &str)] = &[
     ("outcome", "results that can be a failure"),
     ("process", "subprocess execution"),
     ("random", "random numbers and bytes"),
+    ("regex", "patterns that texts match"),
     ("shared", "numbers and messages that all workers share"),
     ("task", "running several things at a time"),
     ("text", "splitting, searching and changing text"),
@@ -552,6 +553,7 @@ fn standard_native_source(name: &str) -> Option<&'static str> {
              export function Uuid::from_text(text: string) -> Option<Uuid> { let read = host_uuid_read(text); if (len(read) == 0) return None; return Some(Uuid { text: read }); }\n\
              export function Uuid::to_text(id: Uuid) -> string { return id.text; }",
         ),
+        "regex" => Some(include_str!("regex.xen")),
         "types" => Some(
             "export struct AliasInfo { name: string, arguments: list<string> }\n\
              export struct FieldInfo { name: string, holds: string, aliases: list<AliasInfo>, constant: bool, default: Option<string> }\n\
