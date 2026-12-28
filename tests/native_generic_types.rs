@@ -247,3 +247,46 @@ fn a_type_that_only_a_field_uses_is_there() {
     ]);
     assert_eq!(output, "[{}]\n");
 }
+
+/// What the parts of a tuple and the built-in functions give is known to the generic
+/// function that takes it.
+#[test]
+fn generic_functions_take_the_results_of_built_in_ones() {
+    let output = run(&[(
+        "main.xen",
+        r#"struct Item { name: string }
+function show<T>(value: T) -> string { return serialize(value); }
+function pair() -> tuple<Item, list<i64>> { return (Item { name: "a" }, [4i64]); }
+function name_of(item: Item) -> string { return item.name; }
+function main() -> i32 {
+    let items = [Item { name: "a" }, Item { name: "b" }];
+    let made = pair();
+    let first = made[0];
+    let end = 3i64;
+    echo("{first.show()} {show(made[1])} {show(pair()[1][0])}");
+    echo("{show(items.map(name_of))} {show(items.map(fn(item: Item) -> tuple<string, i32> => (item.name, 1)))}");
+    echo("{show(items.flat_map(fn(item: Item) -> list<Item> => [item, item]))}");
+    let wanted = "b";
+    let letters = bytes("ab");
+    echo("{show(items.find(fn(item: Item) -> bool => item.name == wanted))} {show(len(items))} {show(contains(items[1].name, wanted))}");
+    echo("{show(range(0, 2))} {show(range(0, end))} {show([1, 2].reduce(0, fn(a: i32, b: i32) -> i32 => a + b))}");
+    echo("{show(letters.map(fn(byte: i32) -> i32 => byte + 1)[0])}");
+    return 0;
+}
+"#,
+    )]);
+    let expected = r#"{"name":"a"} [4] 4
+["a","b"] [["a",1],["b",1]]
+[{"name":"a"},{"name":"a"},{"name":"b"},{"name":"b"}]
+1 2 true
+[0,1] [0,1,2] 3
+98
+"#;
+    assert_eq!(output, expected);
+}
+
+#[test]
+fn a_type_that_is_missing_is_shown_at_the_call() {
+    let errors = error("function none<T>() -> i32 { return 0; }\nfunction main() -> i32 {\n    return none();\n}\n");
+    assert!(errors.contains("main.xen:3:12: "), "{errors}");
+}
