@@ -324,7 +324,9 @@ In a file or for another program the text stays as it is, on one line.
 
 A struct can use the functions next to the aliases of its fields as its own. That is how a
 package can give your structs methods without an import for each one. In an alias,
-`type Owner<T> = T::Id;` is the type of the field that `T` declares as an `Id`.
+`type Owner<T> = T::Id;` is the type of the field that `T` declares as an `Id`. A
+generic function can use it for a parameter: with `function find<T>(id: Owner<T>)`, what
+`find<User>(...)` takes depends on `User`.
 
 Where the arguments don't show a type, it comes from what the result is for: the type of a
 variable, a parameter, a field or the function's own result.
@@ -333,7 +335,8 @@ variable, a parameter, a field or the function's own result.
 let user: User = deserialize(text);
 ```
 
-Without any of those, write it in the call: `deserialize<User>(text)`.
+Without any of those, write it in the call: `deserialize<User>(text)`. Of several type
+arguments, those at the end can be left out if the rest of the call shows them.
 
 Closures can be passed to collection operations and can capture immutable
 locals. Capturing a mutable binding is currently rejected; update mutable state
