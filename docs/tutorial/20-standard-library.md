@@ -258,6 +258,23 @@ database. The answers are put in when the program is compiled.
 | `name_of<User>()` | the name, `"User"` |
 | `id_of<User>()` | a text that no other type has, even one with the same name |
 
+`Fields<T, V>` holds a `V` for some fields of `T`, so that a package can take rules, labels or
+widths for them. Whoever calls it writes the names of the fields without quotes, and the
+compiler finds one that isn't there. `values` is the map with them:
+
+```xenith
+grab { Fields } from "std::types";
+
+function show_widths<T>(value: T, widths: Fields<T, i32>) -> null {
+    for (field, width in widths.values) echo("{field}: {width}");
+}
+
+user.show_widths({
+    name: 20,
+    email: 40
+});
+```
+
 A `FieldInfo` has the `name` of the field, the type it `holds`, the `aliases` it is declared
 with, whether it is `constant`, and the `default` as JSON if that is a text, a number or a bool.
 Each alias has a `name` and its `arguments`, as `id_of` gives them. A field that is a
