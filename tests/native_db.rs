@@ -630,3 +630,39 @@ function main() -> i32 {
     link_host(&object, &executable).unwrap();
     assert_eq!(Command::new(executable).status().unwrap().code(), Some(0));
 }
+
+/// The message of SQLite itself, and `finalize` after a failed step raises nothing more.
+#[test]
+fn statement_errors_say_what_is_wrong() {
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().join("app");
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("xenith.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2028\"\n").unwrap();
+    std::fs::write(
+        root.join("src/main.xen"),
+        r#"grab { open, execute, prepare, bind_string, step, finalize, close } from "std::db";
+
+function main() -> i32 {
+    let db = open(":memory:");
+    execute(db, "CREATE TABLE users (email TEXT UNIQUE); INSERT INTO users VALUES ('a')");
+    try { prepare(db, "SELECT * FROM missing"); } catch (error) { echo(error.message); }
+    try { prepare(db, ""); } catch (error) { echo(error.message); }
+
+    let insert = prepare(db, "INSERT INTO users VALUES (?)");
+    bind_string(insert, 1, "a");
+    try { step(insert); } catch (error) { echo(error.message); }
+    try { bind_string(insert, 9, "a"); } catch (error) { echo(error.message.len() > 0 ? "refused" : "empty"); }
+    finalize(insert);
+    close(db);
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_xenith")).arg("run").current_dir(&root).output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "no such table: missing\nthere is no SQL to prepare\nUNIQUE constraint failed: users.email\nrefused\n"
+    );
+}
