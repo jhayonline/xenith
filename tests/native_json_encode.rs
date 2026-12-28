@@ -141,3 +141,34 @@ fn the_names_until_0_8_9_still_work() {
     }"#);
     assert_eq!(output, "[1,2]\n");
 }
+
+/// Each of these takes six bytes, more than any other character.
+#[test]
+fn a_text_of_control_characters_fits() {
+    let output = run(r#"
+function main() -> i32 {
+    let first: string = deserialize("\"\\u0001\"");
+    let last: string = deserialize("\"\\u001f\"");
+    let mut text = "";
+    for (i in range(0, 500)) text = text + first;
+    let json = serialize(text);
+    let back: string = deserialize(json);
+    echo("{len(json)} {back == text}");
+
+    # One that needs an escape at every place in a longer text.
+    let mut wrong = 0;
+    for (i in range(0, 40)) {
+        for (mark in ["\"", "\\", "\n", last, "é", " "]) {
+            let mut line = "";
+            for (j in range(0, 40)) line = line + (i == j ? mark : "x");
+            let read: string = deserialize(serialize(line));
+            if (read != line) wrong = wrong + 1;
+        }
+    }
+    echo("{wrong}");
+
+    return 0;
+}
+"#);
+    assert_eq!(output, "3002 true\n0\n");
+}
