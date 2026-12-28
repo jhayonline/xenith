@@ -667,3 +667,171 @@ function main() -> i32 {
         "no such table: missing\nthere is no SQL to prepare\nUNIQUE constraint failed: users.email\nrefused\n"
     );
 }
+
+/// Builds and runs a program with a database in a folder of its own.
+fn told_by(source: &str) -> String {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("shop.db");
+    fs::create_dir_all(directory.path().join("src")).unwrap();
+    fs::write(directory.path().join("xenith.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2028\"\n").unwrap();
+    fs::write(directory.path().join("src/main.xen"), source.replace("DATABASE", path.to_str().unwrap())).unwrap();
+    let ran = Command::new(env!("CARGO_BIN_EXE_xenith")).arg("run").current_dir(directory.path()).output().unwrap();
+    assert!(ran.status.success(), "{}", String::from_utf8_lossy(&ran.stderr));
+    String::from_utf8(ran.stdout).unwrap()
+}
+
+#[test]
+fn statements_are_used_again() {
+    let source = r#"
+grab { open, close, execute, prepare, bind_i64, step, column_i64, column_is_null, column_count, column_string, finalize } from "std::db";
+
+function first(handle: i64, id: i64) -> string {
+    let found = prepare(handle, "SELECT name FROM items WHERE id = ?");
+    if (id > 0i64) bind_i64(found, 1, id);
+    let text = step(found) ? column_string(found, 0) : "nothing";
+    finalize(found);
+
+    return text;
+}
+
+function columns(handle: i64) -> i32 {
+    let all = prepare(handle, "SELECT * FROM items");
+    let count = column_count(all);
+    finalize(all);
+
+    return count;
+}
+
+function main() -> i32 {
+    let handle = open("DATABASE");
+    execute(handle, "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT); INSERT INTO items VALUES (1, 'kente'), (2, 'basket')");
+
+    # The value of the time before is gone.
+    echo("{first(handle, 1)} {first(handle, 2)} {first(handle, 0)} {first(handle, 1)}");
+
+    # The same text twice at the same moment.
+    let sql = "SELECT id FROM items ORDER BY id";
+    let one = prepare(handle, sql);
+    let two = prepare(handle, sql);
+    step(one);
+    step(one);
+    step(two);
+    echo("{column_i64(one, 0)} {column_i64(two, 0)}");
+    finalize(one);
+    finalize(two);
+
+    # More of them than are kept.
+    let mut sum = 0i64;
+    for (round in range(0, 2)) {
+        for (i in range(0, 100)) {
+            let next = prepare(handle, "SELECT id + {i} FROM items WHERE id = 1");
+            step(next);
+            sum += column_i64(next, 0);
+            finalize(next);
+        }
+    }
+    echo("{sum}");
+
+    # A table that changes.
+    let before = columns(handle);
+    execute(handle, "ALTER TABLE items ADD COLUMN price INTEGER");
+    echo("{before} {columns(handle)} {first(handle, 2)}");
+    execute(handle, "DROP TABLE items");
+    try {
+        first(handle, 1);
+    } catch (error) {
+        echo(error.message);
+    }
+    close(handle);
+
+    let again = open("DATABASE");
+    execute(again, "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT); INSERT INTO items VALUES (1, 'new')");
+    echo(first(again, 1));
+    close(again);
+
+    return 0;
+}
+"#;
+    assert_eq!(
+        told_by(source),
+        "kente basket nothing kente\n2 1\n10100\n2 3 basket\nno such table: items\nnew\n"
+    );
+}
+
+/// A query that was quick runs in place of the task. When it is slow this time, or has to wait
+/// for another connection, the other tasks still go on.
+#[test]
+fn a_query_that_was_quick_holds_nobody_up() {
+    let source = r#"
+grab { open, close, execute, prepare, bind_i64, step, column_i64, finalize } from "std::db";
+grab { spawn, wait } from "std::task";
+grab { sleep_millis, monotonic_millis } from "std::time";
+
+function run(handle: i64, sql: string, value: i64) -> i64 {
+    let statement = prepare(handle, sql);
+    bind_i64(statement, 1, value);
+    step(statement);
+    let found = column_i64(statement, 0);
+    finalize(statement);
+
+    return found;
+}
+
+# The longest time in which nothing else could run.
+function longest_gap(work: fn() -> null) -> i64 {
+    let over = [false];
+    let longest = [0i64];
+    let task = spawn(fn() -> null => watch(over, longest));
+    sleep_millis(5);
+    work();
+    let mut ended = over;
+    ended[0] = true;
+    wait(task);
+
+    return longest[0];
+}
+
+function watch(over: list<bool>, longest: list<i64>) -> null {
+    let mut most = longest;
+    let mut last = monotonic_millis();
+    while (!over[0]) {
+        sleep_millis(1);
+        let now = monotonic_millis();
+        if (now - last > most[0]) most[0] = now - last;
+        last = now;
+    }
+}
+
+function main() -> i32 {
+    let handle = open("DATABASE");
+    let other = open("DATABASE");
+    execute(handle, "CREATE TABLE items (id INTEGER PRIMARY KEY); INSERT INTO items VALUES (7)");
+    let count = "SELECT (WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < ?) SELECT max(x) FROM c)";
+    let read = "SELECT id FROM items WHERE id = ?";
+
+    let slow = longest_gap(fn() -> null {
+        for (i in range(0, 5)) run(handle, count, 10);
+        echo("{run(handle, count, 3000000)}");
+        echo("{run(handle, count, 20)}");
+    });
+    echo("others went on: {slow < 100i64}");
+
+    let locked = longest_gap(fn() -> null {
+        for (i in range(0, 5)) run(handle, read, 7);
+        execute(other, "BEGIN EXCLUSIVE; INSERT INTO items VALUES (8)");
+        let unlock = spawn(fn() -> null {
+            sleep_millis(300);
+            execute(other, "COMMIT");
+        });
+        echo("{run(handle, read, 8)}");
+        wait(unlock);
+    });
+    echo("others went on: {locked < 100i64}");
+
+    close(other);
+    close(handle);
+    return 0;
+}
+"#;
+    assert_eq!(told_by(source), "3000000\n20\nothers went on: true\n8\nothers went on: true\n");
+}
