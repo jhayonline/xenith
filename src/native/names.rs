@@ -605,6 +605,9 @@ impl Resolver<'_> {
         }
         for enumeration in &mut program.enums {
             self.type_parameters.clone_from(&enumeration.type_params);
+                let mut types = Vec::new();
+                generics::names_in(&field.ty, &mut types);
+                self.uses.extend(types.iter().map(|name| generics::base(name).to_owned()));
             for payload in enumeration.variants.iter_mut().flat_map(|variant| &mut variant.payload) {
                 self.ty(payload);
             }
