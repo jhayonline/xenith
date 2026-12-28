@@ -128,29 +128,39 @@ export type PrimaryKey<T> = T;
 export type BelongsTo<T> = T::PrimaryKey;
 export function table_of<T>() -> string {
     for (field in fields_of<T>()) {
-        if (field.alias == "Table") return match field.default { Some(text) => deserialize<string>(text) None => "" };
+        if (len(field.aliases) == 1 && field.aliases[0].name == "Table") return match field.default { Some(text) => deserialize<string>(text) None => "" };
     }
     panic("`{name_of<T>()}` has no field that is a `Table`");
 }
 export function key_to<T, U>() -> string {
     for (field in fields_of<T>()) {
-        if (field.alias == "BelongsTo" && field.arguments[0] == id_of<U>()) return field.name;
+        for (alias in field.aliases) if (alias.name == "BelongsTo" && alias.arguments[0] == id_of<U>()) return field.name;
     }
     return "none";
 }
 export function show<T>() -> string { return serialize(fields_of<T>()); }
 "#), ("main.xen", r#"grab { Table, PrimaryKey, BelongsTo, key_to } from "orm";
+grab { fields_of, AliasInfo } from "std::types";
+grab { join } from "std::text";
 struct User { table: Table = "users", id: PrimaryKey<i64>, name: Option<string>, age: i32 = 3 }
 struct Post { table: Table = "posts", id: PrimaryKey<i64>, user_id: BelongsTo<User> }
+struct PostTag { post: PrimaryKey<BelongsTo<Post>>, by: Option<PrimaryKey<BelongsTo<User>>>, count: i32 }
 struct Box<T> { value: T }
 function main() -> i32 {
     echo("{User::table_of()} {Post::table_of()} {key_to<Post, User>()} {key_to<User, Post>()}");
     echo(User::show());
+    for (field in fields_of<PostTag>()) {
+        let names = join(field.aliases.map(fn(alias: AliasInfo) -> string => alias.name), " ");
+        echo("{field.holds} {names}");
+    }
     return 0;
 }
 "#)]);
     let expected = r#"users posts user_id none
-[{"name":"table","holds":"string","alias":"Table","arguments":[],"constant":true,"default":"\"users\""},{"name":"id","holds":"i64","alias":"PrimaryKey","arguments":["i64"],"constant":false},{"name":"name","holds":"Option<string>","alias":"","arguments":[],"constant":false},{"name":"age","holds":"i32","alias":"","arguments":[],"constant":false,"default":"3"}]
+[{"name":"table","holds":"string","aliases":[{"name":"Table","arguments":[]}],"constant":true,"default":"\"users\""},{"name":"id","holds":"i64","aliases":[{"name":"PrimaryKey","arguments":["i64"]}],"constant":false},{"name":"name","holds":"Option<string>","aliases":[],"constant":false},{"name":"age","holds":"i32","aliases":[],"constant":false,"default":"3"}]
+i64 PrimaryKey BelongsTo
+Option<i64> PrimaryKey BelongsTo
+i32 
 "#;
     assert_eq!(output, expected);
 

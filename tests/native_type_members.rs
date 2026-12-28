@@ -220,7 +220,7 @@ function main() -> i32 {{ {statement} return 0; }}
 "#
         )
     };
-    let shown = "for (field in fields_of<Reply>()) echo(\"{field.name} {field.alias}\");";
+    let shown = "for (field in fields_of<Reply>()) echo(\"{field.name} {field.aliases[0].name}\");";
     let source = main(&format!("echo(User::find_by_id(5)); echo(Reply::find_by_id(\"a\")); {shown}"));
     let output = run(&format!("grab {{ fields_of }} from \"std::types\";\n{source}"));
     assert_eq!(output, "5\n\"a\"\ntable Table\nid PrimaryKey\nto BelongsTo\n");

@@ -14,6 +14,7 @@ pub const NAME: &str = "type_name";
 pub const ID: &str = "type_id";
 
 const FIELD_INFO: &str = "FieldInfo$std~types$";
+const ALIAS_INFO: &str = "AliasInfo$std~types$";
 
 /// Puts the answers in the place of the questions.
 pub fn answer(program: &mut Program) -> Vec<Diagnostic> {
@@ -52,21 +53,34 @@ fn struct_of<'a>(ty: &Type, structs: &'a HashMap<String, Struct>) -> Option<&'a 
 }
 
 fn describe(field: &Field) -> Expr {
-    let alias = match &field.alias {
-        Some(Type::Named(alias)) => Some(generics::parts(alias).unwrap_or((alias, Vec::new()))),
-        _ => None,
-    };
-    let (alias, arguments) = alias.unwrap_or_default();
     let fields = [
         ("name", text(field.name.clone())),
         ("holds", text(names::display(&display_type(&field.ty)))),
-        ("alias", text(names::plain(alias).to_owned())),
-        ("arguments", list(arguments.iter().map(|ty| text(display_type(ty))).collect())),
+        ("aliases", list(aliases(field))),
         ("constant", Expr::Bool(field.constant)),
         ("default", default(field)),
     ];
+    structure(FIELD_INFO, fields)
+}
+
+/// The aliases that a field is declared with, from the outside in.
+fn aliases(field: &Field) -> Vec<Expr> {
+    let names = field.aliases.iter().filter_map(|alias| match alias {
+        Type::Named(name) => Some(name),
+        _ => None,
+    });
+    names
+        .map(|name| {
+            let (alias, arguments) = generics::parts(name).unwrap_or((name, Vec::new()));
+            let arguments = arguments.iter().map(|ty| text(display_type(ty))).collect();
+            structure(ALIAS_INFO, [("name", text(names::plain(alias).to_owned())), ("arguments", list(arguments))])
+        })
+        .collect()
+}
+
+fn structure<const N: usize>(name: &str, fields: [(&str, Expr); N]) -> Expr {
     Expr::StructLiteral {
-        name: FIELD_INFO.into(),
+        name: name.into(),
         fields: fields.into_iter().map(|(name, value)| (name.to_owned(), value)).collect(),
     }
 }

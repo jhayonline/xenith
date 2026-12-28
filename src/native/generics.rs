@@ -167,7 +167,7 @@ pub fn remember_fields(program: &Program) {
     let declared = program.structs.iter().map(|structure| {
         let mut fields = HashMap::new();
         for field in &structure.fields {
-            if let Some(Type::Named(alias)) = &field.alias {
+            if let Some(Type::Named(alias)) = field.aliases.first() {
                 fields.entry(base(alias).to_owned()).or_insert_with(|| field.ty.clone());
             }
         }

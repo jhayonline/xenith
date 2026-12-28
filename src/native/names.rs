@@ -591,10 +591,16 @@ impl Resolver<'_> {
                         .and_then(|(_, mut given)| given.pop()),
                     _ => None,
                 };
-                let declared = inside.unwrap_or_else(|| field.ty.clone());
-                if let Some(alias) = self.known.alias_of(&declared) {
+                // `PrimaryKey<BelongsTo<User>>` is both.
+                let mut declared = inside.or_else(|| Some(field.ty.clone()));
+                while let Some(ty) = declared.take()
+                    && let Some(alias) = self.known.alias_of(&ty)
+                {
                     structure.modules.extend(module_of(alias).map(str::to_owned));
-                    field.alias = Some(declared);
+                    if let Type::Named(name) = &ty {
+                        declared = generics::parts(name).and_then(|(_, given)| given.into_iter().next());
+                    }
+                    field.aliases.push(ty);
                 }
                 field.constant = self.known.is_constant(&field.ty);
                 if field.constant && field.default.is_none() {

@@ -258,9 +258,10 @@ database. The answers are put in when the program is compiled.
 | `name_of<User>()` | the name, `"User"` |
 | `id_of<User>()` | a text that no other type has, even one with the same name |
 
-A `FieldInfo` has the `name` of the field, the type it `holds`, the `alias` it is declared
-with and its `arguments` as `id_of` gives them, whether it is `constant`, and the `default` as
-JSON if that is a text, a number or a bool.
+A `FieldInfo` has the `name` of the field, the type it `holds`, the `aliases` it is declared
+with, whether it is `constant`, and the `default` as JSON if that is a text, a number or a bool.
+Each alias has a `name` and its `arguments`, as `id_of` gives them. A field that is a
+`PrimaryKey<BelongsTo<User>>` has two aliases, with the outer one first.
 
 ## Text
 

@@ -97,8 +97,9 @@ pub struct Struct {
 pub struct Field {
     pub name: String,
     pub ty: Type,
-    /// The type as it is written, if it is an alias. Found when the program is linked.
-    pub alias: Option<Type>,
+    /// The type as it is written, if it is an alias, and then the alias inside of it, and so
+    /// on: `PrimaryKey<BelongsTo<User>>` has two. Found when the program is linked.
+    pub aliases: Vec<Type>,
     /// Whether it always has its default, and so isn't a part of what a value says. Found
     /// when the program is linked.
     pub constant: bool,
@@ -1077,7 +1078,7 @@ impl Parser {
                     fields.push(Field {
                         name: field,
                         ty,
-                        alias: None,
+                        aliases: Vec::new(),
                         constant: false,
                         span,
                         default,
