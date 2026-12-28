@@ -257,6 +257,25 @@ function Point::origin() -> Point {
 let start = Point::origin();
 ```
 
+If its first parameter is the type itself, it is a method as well: `Point::length(point)` is
+also `point.length()`. Some names have a meaning, so that a type of your own works like a
+built-in one:
+
+| Function | What it is for |
+|---|---|
+| `add`, `subtract`, `multiply`, `divide` | `+`, `-`, `*` and `/` between two values of the type |
+| `compare`, an `i32` below, at or above 0 | `<`, `<=`, `>`, `>=`, `==` and `!=` |
+| `to_text`, a `string` | the value in `"{value}"` |
+| `from_text`, an `Option` of the type | with `to_text`, the type is a text in JSON |
+
+```xenith
+function Point::add(left: Point, right: Point) -> Point {
+    return Point { x: left.x + right.x, y: left.y + right.y };
+}
+
+let sum = Point::origin() + Point { x: 1, y: 2 };
+```
+
 `User::find()` also calls a generic function `find<T>()`, with `User` as its first type. So
 one function works for every type: `User::find()`, `Post::find()`. The name of a field after a
 type, as in `User::email`, is a `Field<User, string>`: it says which field is meant and what
@@ -530,8 +549,8 @@ next to the importing file, or a library package declared under
 The standard modules currently offer `std::fs`, `std::env`, `std::config`,
 `std::cli`, `std::io`, `std::process`, `std::json`, `std::db`, `std::net`,
 `std::tls`, `std::task`, `std::time`, `std::random`, `std::crypto`,
-`std::compress`, `std::shared`, `std::text` and
-`std::bytes`. See
+`std::compress`, `std::shared`, `std::text`, `std::bytes`, `std::decimal`,
+`std::uuid` and `std::types`. See
 [standard modules](20-standard-library.md).
 
 A name means what the file that uses it says it means: a variable, a declaration of the

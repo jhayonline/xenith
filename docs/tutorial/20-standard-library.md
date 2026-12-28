@@ -174,7 +174,11 @@ function main() -> i32 {
 - **`std::task`** runs several things at a time. See [Tasks](#tasks).
 - **`std::time`** provides Unix seconds and milliseconds, monotonic elapsed
   milliseconds, and millisecond sleep. Use monotonic time for measuring
-  durations; Unix time can change when the system clock is adjusted.
+  durations; Unix time can change when the system clock is adjusted. It also has
+  `DateTime`. See [Money, dates and identifiers](#money-dates-and-identifiers).
+- **`std::decimal`** and **`std::uuid`** provide `Decimal` and `Uuid`. See
+  [Money, dates and identifiers](#money-dates-and-identifiers).
+- **`std::types`** says what a type is made of. See [Types](#types).
 - **`std::random`** provides uniformly distributed inclusive integer ranges
   and random bytes from the operating system's random source. Integer bounds
   must be ordered, and byte requests are limited to 64 MiB. Failures are
@@ -190,6 +194,72 @@ integers from `start` up to, not including, `end`.
 `flat_map(items, callback)` calls `callback` on each item and joins the lists
 it returns, in order. Any built-in can be called as a method on a value, so
 `range(1, 4).flat_map(f)` is `flat_map(range(1, 4), f)`.
+
+## Money, dates and identifiers
+
+Each of these is an ordinary struct. `from_text` reads one from a text and gives `None` if it
+isn't one, `"{value}"` writes it, and in JSON it is a text.
+
+**`std::decimal`** has `Decimal`, a number that is exact, which a `float` isn't. Use it for
+money. It holds about 18 digits, and at most 18 of them after the point.
+
+```xenith
+grab { Decimal } from "std::decimal";
+
+let price = Decimal::of("12.50");
+let total = price * Decimal::whole(3) + Decimal::of("0.99");
+
+echo("{total} {total.fixed(2)}"); # 38.49 38.49
+if (total > price) echo("more than one");
+```
+
+| Function | Result |
+|---|---|
+| `Decimal::of(text)` | the number in a text you wrote yourself; anything else raises an error |
+| `Decimal::from_text(text)` | the number, or `None`, for text from outside |
+| `Decimal::whole(number)` | a whole number as a decimal |
+| `+`, `-`, `*`, `/` and comparisons | exact, except that `/` rounds the last digit it can hold |
+| `number.round(places)` | rounded; half goes away from zero, so `0.125` becomes `0.13` |
+| `number.fixed(places)` | a text with exactly that many places, such as `12.50` |
+| `number.to_float()` | the nearest float |
+
+A decimal has no zeros at the end, so `12.50` and `12.5` are the same value, written `12.5`.
+A result that doesn't fit raises an error.
+
+**`std::uuid`** has `Uuid`: `Uuid::new()` makes a random one, and `Uuid::from_text(text)`
+reads one.
+
+**`std::time`** has `DateTime`, a moment in UTC:
+
+```xenith
+grab { DateTime } from "std::time";
+
+let now = DateTime::now();
+let due = now.add_days(30);
+
+echo("{due}"); # 2027-01-27T14:30:00.25Z
+if (due > now) echo("{due.seconds_since(now)} seconds left");
+```
+
+`DateTime::from_text` reads `2026-12-28T14:30:00+01:00` and shorter forms down to
+`2026-12-28`; without a zone it is UTC. `date.parts()` has the `year`, `month`, `day`, `hour`,
+`minute`, `second` and `weekday`, from 1 for Monday. `date.unix()` and
+`DateTime::from_unix(seconds)` go to and from Unix time.
+
+## Types
+
+**`std::types`** is for packages that work with any struct, such as one that stores them in a
+database. The answers are put in when the program is compiled.
+
+| Function | Result |
+|---|---|
+| `fields_of<User>()` | a `FieldInfo` for each field, in order |
+| `name_of<User>()` | the name, `"User"` |
+| `id_of<User>()` | a text that no other type has, even one with the same name |
+
+A `FieldInfo` has the `name` of the field, the type it `holds`, the `alias` it is declared
+with and its `arguments` as `id_of` gives them, whether it is `constant`, and the `default` as
+JSON if that is a text, a number or a bool.
 
 ## Text
 
