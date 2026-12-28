@@ -1016,6 +1016,11 @@ fn infer_generic_expr(
             .or_else(|| type_arguments.first().filter(|_| matches!(name, "json_decode" | "fields_decode")).cloned())
             .or_else(|| conversion(name))
             .or_else(|| host_result(name))
+            .or_else(|| {
+                let [value] = arguments.as_slice() else { return None };
+                let value = (name == "Some").then(|| infer_generic_expr(value, env, signatures))??;
+                INFERENCE_LAYOUTS.with(|layouts| option_of(&value, &layouts.borrow()))
+            })
         }
         Expr::StructLiteral { name, .. }
         | Expr::EnumVariant {
@@ -1031,7 +1036,8 @@ fn infer_generic_expr(
                 Some(fields.iter().find(|(field, _)| field == name)?.1.clone())
             })
         }
-        Expr::Conditional { then, .. } => infer_generic_expr(then, env, signatures),
+        Expr::Conditional { then, otherwise, .. } => infer_generic_expr(then, env, signatures)
+            .or_else(|| infer_generic_expr(otherwise, env, signatures)),
         Expr::Neg(e) | Expr::Not(e) => infer_generic_expr(e, env, signatures),
         Expr::Logical(_, _, _) | Expr::Compare(_, _, _) => Some(Type::Bool),
         Expr::Binary(left, _, _, _) => infer_generic_expr(left, env, signatures),
@@ -1040,8 +1046,36 @@ fn infer_generic_expr(
             Box::new(result.clone()),
         )),
         Expr::Block(_) => None,
-        Expr::Match { arms, .. } => infer_generic_expr(&arms.first()?.body, env, signatures),
+        Expr::Match { subject, arms } => {
+            // As in the checker, arms that are only integer literals follow the others.
+            let (literal, typed): (Vec<_>, Vec<_>) = arms.iter().partition(|arm| flexible_integer(&arm.body));
+            let subject = infer_generic_expr(subject, env, signatures);
+            typed.into_iter().chain(literal).find_map(|arm| {
+                infer_generic_expr(&arm.body, &arm_environment(arm, subject.as_ref(), env), signatures)
+            })
+        }
     }
+}
+
+/// The names that the body of an arm can use: those around it, and what its pattern binds.
+fn arm_environment(arm: &MatchArm, subject: Option<&Type>, env: &HashMap<String, Type>) -> HashMap<String, Type> {
+    let mut env = env.clone();
+    let Some(binding) = &arm.binding else {
+        return env;
+    };
+    let payload = INFERENCE_LAYOUTS.with(|layouts| {
+        let layouts = layouts.borrow();
+        let Type::Named(name) = subject? else { return None };
+        let variants = layouts.get(name)?.variants.as_ref()?;
+        let (_, payload) = variants.iter().find(|(name, _)| Some(name) == arm.variant.as_ref())?;
+        payload.first().cloned()
+    });
+    // Without a known type, it still hides an outer variable of the same name.
+    match payload {
+        Some(ty) => env.insert(binding.clone(), ty),
+        None => env.remove(binding),
+    };
+    env
 }
 
 /// The type of a call that has to do with tasks.
@@ -1882,22 +1916,27 @@ fn specialize_expr(
                 .map(|e| specialize_expr(e, env, generic, signatures, cache, generated, errors))
                 .collect(),
         },
-        Expr::Match { subject, arms } => Expr::Match {
-            subject: Box::new(specialize_expr(
-                subject, env, generic, signatures, cache, generated, errors,
-            )),
-            arms: arms
-                .iter()
-                .map(|a| MatchArm {
-                    enum_name: a.enum_name.clone(),
-                    variant: a.variant.clone(),
-                    binding: a.binding.clone(),
-                    body: Box::new(specialize_expr(
-                        &a.body, env, generic, signatures, cache, generated, errors,
-                    )),
-                })
-                .collect(),
-        },
+        Expr::Match { subject, arms } => {
+            let subject = specialize_expr(subject, env, generic, signatures, cache, generated, errors);
+            let subject_type = infer_generic_expr(&subject, env, signatures);
+            Expr::Match {
+                subject: Box::new(subject),
+                arms: arms
+                    .iter()
+                    .map(|arm| {
+                        let env = arm_environment(arm, subject_type.as_ref(), env);
+                        MatchArm {
+                            enum_name: arm.enum_name.clone(),
+                            variant: arm.variant.clone(),
+                            binding: arm.binding.clone(),
+                            body: Box::new(specialize_expr(
+                                &arm.body, &env, generic, signatures, cache, generated, errors,
+                            )),
+                        }
+                    })
+                    .collect(),
+            }
+        }
         other => other.clone(),
     }
 }
@@ -3724,101 +3763,7 @@ fn expr(
             }
             Some(Type::Named(enum_name.clone()))
         }
-        Expr::Match { subject, arms } => {
-            let subject_type = expr(subject, names, signatures, layouts, errors);
-            let Some(Type::Named(enum_name)) = subject_type else {
-                errors.push(Diagnostic {
-                    message: "match subject must be an enum".into(),
-                    span: None,
-                });
-                return None;
-            };
-            let Some(layout) = layouts.get(&enum_name) else {
-                return None;
-            };
-            let Some(variants) = &layout.variants else {
-                return None;
-            };
-            let mut seen = HashSet::new();
-            let mut result: Option<Type> = None;
-            // Arms that are only integer literals are typed last, so they can
-            // take the type the other arms agree on: `Close => 0` beside an
-            // i64 arm is an i64.
-            let mut literal_arms = Vec::new();
-            for arm in arms {
-                let mut arm_names = names.clone();
-                if let Some(variant) = &arm.variant {
-                    if let Some(pattern_enum) = &arm.enum_name
-                        && pattern_enum != &enum_name
-                    {
-                        errors.push(Diagnostic {
-                            message: format!(
-                                "match arm names enum `{pattern_enum}`, but the matched value has type `{enum_name}`"
-                            ),
-                            span: None,
-                        });
-                        continue;
-                    }
-                    let Some((_, payload)) = variants.iter().find(|(name, _)| name == variant)
-                    else {
-                        errors.push(Diagnostic {
-                            message: format!("enum `{enum_name}` has no variant `{variant}`"),
-                            span: None,
-                        });
-                        continue;
-                    };
-                    seen.insert(variant.clone());
-                    if let Some(binding) = &arm.binding {
-                        if payload.len() != 1 {
-                            errors.push(Diagnostic {
-                                message: "variant binding requires exactly one payload".into(),
-                                span: None,
-                            });
-                        } else {
-                            arm_names.insert(binding.clone(), (payload[0].clone(), false));
-                        }
-                    }
-                }
-                if flexible_integer(&arm.body) {
-                    literal_arms.push((arm, arm_names));
-                    continue;
-                }
-                let arm_type = expr(&arm.body, &arm_names, signatures, layouts, errors);
-                if let Some(previous) = &result {
-                    if Some(previous.clone()) != arm_type {
-                        errors.push(Diagnostic {
-                            message: "match arms must have the same type".into(),
-                            span: None,
-                        });
-                    }
-                } else {
-                    result = arm_type;
-                }
-            }
-            for (arm, arm_names) in literal_arms {
-                let arm_type =
-                    expect_type(&arm.body, result.as_ref(), &arm_names, signatures, layouts, errors);
-                if let Some(previous) = &result {
-                    if Some(previous.clone()) != arm_type {
-                        errors.push(Diagnostic {
-                            message: "match arms must have the same type".into(),
-                            span: None,
-                        });
-                    }
-                } else {
-                    result = arm_type;
-                }
-            }
-            if !arms.iter().any(|arm| arm.variant.is_none())
-                && variants.iter().any(|(name, _)| !seen.contains(name))
-            {
-                errors.push(Diagnostic {
-                    message: format!("match on `{enum_name}` is not exhaustive"),
-                    span: None,
-                });
-            }
-            result
-        }
+        Expr::Match { subject, arms } => match_type(subject, arms, None, names, signatures, layouts, errors),
         Expr::Neg(value) => {
             let ty = expr(value, names, signatures, layouts, errors);
             if !matches!(ty, Some(Type::I32 | Type::I64 | Type::Float)) {
@@ -3886,7 +3831,11 @@ fn expr(
             .or_else(|| constant_use(expression, name))
             .or_else(|| {
                 errors.push(Diagnostic {
-                    message: format!("unknown name `{name}`"),
+                    message: if name == "None" {
+                        "nothing here says what type this `None` has: write it, as in `let title: Option<string> = None;`".into()
+                    } else {
+                        format!("unknown name `{name}`")
+                    },
                     span: None,
                 });
                 None
@@ -4497,6 +4446,9 @@ fn expr(
                     return Some(Type::Bool);
                 }
                 let Some(signature) = signatures.get(name) else {
+                    if let Some(ty) = inferred_some(expression, names, signatures, layouts, errors) {
+                        return ty;
+                    }
                     errors.push(Diagnostic {
                         message: format!("unknown function `{name}`"),
                         span: None,
@@ -4820,6 +4772,14 @@ fn expect_type(
     if let Expr::Conditional { condition, then, otherwise } = unlocated(expression) {
         return conditional_type(condition, then, otherwise, expected, names, signatures, layouts, errors);
     }
+    if let Expr::Match { subject, arms } = unlocated(expression) {
+        let first_diagnostic = errors.len();
+        let ty = match_type(subject, arms, expected, names, signatures, layouts, errors);
+        for diagnostic in &mut errors[first_diagnostic..] {
+            diagnostic.span = diagnostic.span.or(expression_span(expression));
+        }
+        return ty;
+    }
     if expected == Some(&Type::I64) && flexible_integer(expression) {
         widen_literals(expression);
         return Some(Type::I64);
@@ -4958,6 +4918,166 @@ fn check_task_call(
     }
 }
 
+/// The type of a `match`. Its arms take the type that is expected of it.
+fn match_type(
+    subject: &Expr,
+    arms: &[MatchArm],
+    expected: Option<&Type>,
+    names: &HashMap<String, (Type, bool)>,
+    signatures: &HashMap<String, FunctionSignature>,
+    layouts: &HashMap<String, StructLayout>,
+    errors: &mut Vec<Diagnostic>,
+) -> Option<Type> {
+    let subject_type = expr(subject, names, signatures, layouts, errors);
+    let Some(Type::Named(enum_name)) = subject_type else {
+        errors.push(Diagnostic {
+            message: "match subject must be an enum".into(),
+            span: None,
+        });
+        return None;
+    };
+    let Some(layout) = layouts.get(&enum_name) else {
+        return None;
+    };
+    let Some(variants) = &layout.variants else {
+        return None;
+    };
+    let mut seen = HashSet::new();
+    let mut result: Option<Type> = None;
+    // Arms that are only integer literals, or a `None`, are typed last, so they
+    // can take the type the other arms agree on: `Close => 0` beside an i64 arm
+    // is an i64.
+    let mut literal_arms = Vec::new();
+    for arm in arms {
+        let mut arm_names = names.clone();
+        if let Some(variant) = &arm.variant {
+            if let Some(pattern_enum) = &arm.enum_name
+                && pattern_enum != &enum_name
+            {
+                errors.push(Diagnostic {
+                    message: format!(
+                        "match arm names enum `{pattern_enum}`, but the matched value has type `{enum_name}`"
+                    ),
+                    span: None,
+                });
+                continue;
+            }
+            let Some((_, payload)) = variants.iter().find(|(name, _)| name == variant)
+            else {
+                errors.push(Diagnostic {
+                    message: format!("enum `{enum_name}` has no variant `{variant}`"),
+                    span: None,
+                });
+                continue;
+            };
+            seen.insert(variant.clone());
+            if let Some(binding) = &arm.binding {
+                if payload.len() != 1 {
+                    errors.push(Diagnostic {
+                        message: "variant binding requires exactly one payload".into(),
+                        span: None,
+                    });
+                } else {
+                    arm_names.insert(binding.clone(), (payload[0].clone(), false));
+                }
+            }
+        }
+        if needs_context(&arm.body, &arm_names, signatures) {
+            literal_arms.push((arm, arm_names));
+            continue;
+        }
+        let wanted = expected.or(result.as_ref());
+        let arm_type = expect_type(&arm.body, wanted, &arm_names, signatures, layouts, errors);
+        if let Some(previous) = &result {
+            if Some(previous.clone()) != arm_type {
+                errors.push(Diagnostic {
+                    message: "match arms must have the same type".into(),
+                    span: None,
+                });
+            }
+        } else {
+            result = arm_type;
+        }
+    }
+    for (arm, arm_names) in literal_arms {
+        let wanted = expected.or(result.as_ref());
+        let arm_type = expect_type(&arm.body, wanted, &arm_names, signatures, layouts, errors);
+        if let Some(previous) = &result {
+            if Some(previous.clone()) != arm_type {
+                errors.push(Diagnostic {
+                    message: "match arms must have the same type".into(),
+                    span: None,
+                });
+            }
+        } else {
+            result = arm_type;
+        }
+    }
+    if !arms.iter().any(|arm| arm.variant.is_none())
+        && variants.iter().any(|(name, _)| !seen.contains(name))
+    {
+        errors.push(Diagnostic {
+            message: format!("match on `{enum_name}` is not exhaustive"),
+            span: None,
+        });
+    }
+    result
+}
+
+/// Whether the values beside it decide the type of an expression: a number without a suffix,
+/// or a bare `None`.
+fn needs_context(
+    expression: &Expr,
+    names: &HashMap<String, (Type, bool)>,
+    signatures: &HashMap<String, FunctionSignature>,
+) -> bool {
+    let is_none = matches!(unlocated(expression), Expr::Name(name)
+        if name == "None" && !names.contains_key(name) && !signatures.contains_key(name));
+    is_none || flexible_integer(expression)
+}
+
+/// `Option<ty>`, if there is such a type.
+fn option_of(ty: &Type, layouts: &HashMap<String, StructLayout>) -> Option<Type> {
+    let option = Type::Named(format!("Option__{}", super::syntax::type_key(ty)));
+    (optional_payload(&option, layouts) == Some(ty)).then_some(option)
+}
+
+/// `Some(value)` where no type is expected is an `Option` of what the value is. `None` if
+/// the expression is something else.
+fn inferred_some(
+    node: &Expr,
+    names: &HashMap<String, (Type, bool)>,
+    signatures: &HashMap<String, FunctionSignature>,
+    layouts: &HashMap<String, StructLayout>,
+    errors: &mut Vec<Diagnostic>,
+) -> Option<Option<Type>> {
+    let Expr::Call { name, arguments, .. } = node else {
+        return None;
+    };
+    let [argument] = arguments.as_slice() else {
+        return None;
+    };
+    let some = Type::Named("Option__string".into());
+    if name != "Some" || optional_payload(&some, layouts).is_none() {
+        return None;
+    }
+    let first_error = errors.len();
+    let ty = expr(argument, names, signatures, layouts, errors);
+    let option = ty.as_ref().and_then(|ty| option_of(ty, layouts));
+    if option.is_none() {
+        // What is wrong with the value itself says more.
+        if errors.len() == first_error {
+            errors.push(Diagnostic {
+                message: format!("an `Option` can't hold a `{}`", display_optional_type(ty.as_ref())),
+                span: None,
+            });
+        }
+        return Some(None);
+    }
+    errors.truncate(first_error);
+    Some(contextual_variant(node, option.as_ref(), names, signatures, layouts, errors))
+}
+
 /// The type of `condition ? then : otherwise`. Both values have one type, which
 /// the place it is used in may give: `let key: Key = held ? A : B`. A value that
 /// is only an integer literal takes the other value's type.
@@ -4982,7 +5102,7 @@ fn conditional_type(
             span: expression_span(condition),
         });
     }
-    let swapped = expected.is_none() && flexible_integer(then);
+    let swapped = expected.is_none() && needs_context(then, names, signatures);
     let (first, second) = if swapped { (otherwise, then) } else { (then, otherwise) };
     let first_type = expect_type(first, expected, names, signatures, layouts, errors);
     let second_type = expect_type(

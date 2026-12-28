@@ -2365,7 +2365,7 @@ fn genericize_type(ty: &mut Type, names: &std::collections::HashSet<String>) {
     }
 }
 
-fn type_key(ty: &Type) -> String {
+pub(super) fn type_key(ty: &Type) -> String {
     match ty {
         Type::I32 => "i32".into(),
         Type::I64 => "i64".into(),
