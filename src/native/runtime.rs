@@ -364,7 +364,38 @@ void xenith_string_join(const int64_t *parts, int64_t count, unsigned char **out
     *out = text; *out_len = length;
     for (int64_t i = 0; i < count; i++) { memcpy(text, (const void *)(intptr_t)parts[i * 2], (size_t)parts[i * 2 + 1]); text += parts[i * 2 + 1]; }
 }
-void xenith_string_concat(const unsigned char *a, int64_t a_len, const unsigned char *b, int64_t b_len, unsigned char **out, int64_t *out_len) { int64_t parts[] = {(int64_t)(intptr_t)a, a_len, (int64_t)(intptr_t)b, b_len}; xenith_string_join(parts, 2, out, out_len); }
+// Adds the other texts to the end of the first, in its place in `parts`. Only the variable
+// that is being assigned has a text with one reference, so that one can change. If it has to
+// move, it gets twice the room, which makes a loop that adds to a text copy each byte about
+// twice. After an error the text is as it was.
+void xenith_string_append(int64_t *parts, int64_t count) {
+    if (xenith_error_pending()) return;
+    unsigned char *text = (unsigned char *)(intptr_t)parts[0];
+    int64_t start = parts[1], length = start;
+    for (int64_t i = 1; i < count; i++) if (parts[i * 2 + 1] < 0 || __builtin_add_overflow(length, parts[i * 2 + 1], &length)) { xenith_allocation_failure(); return; }
+    if (length == start) return;
+    XenithRcHeader *header = xenith_rc_find(text);
+    int is_shared = !header || header->references != 1;
+    unsigned char *grown = text;
+    if (is_shared) {
+        grown = xenith_text_alloc(length);
+        if (!grown) return;
+        memcpy(grown, text, (size_t)start);
+    } else {
+        int64_t room = header->pool ? header->pool * (int64_t)16 - (int64_t)sizeof(XenithRcHeader) : header->capacity;
+        if (length > room) {
+            room = length > INT64_MAX / 4 ? length : length * 2;
+            grown = xenith_text_grow(text, room);
+            if (!grown) { xenith_allocation_failure(); return; }
+            (((XenithRcHeader *)grown) - 1)->capacity = room;
+        }
+    }
+    unsigned char *end = grown + start;
+    // `text = text + text` reads from the text itself, which may have moved.
+    for (int64_t i = 1; i < count; i++) { const unsigned char *part = (const unsigned char *)(intptr_t)parts[i * 2]; memcpy(end, part == text ? grown : part, (size_t)parts[i * 2 + 1]); end += parts[i * 2 + 1]; }
+    if (is_shared) xenith_release(text);
+    parts[0] = (int64_t)(intptr_t)grown; parts[1] = length;
+}
 int8_t xenith_string_equal(const unsigned char *a, int64_t a_len, const unsigned char *b, int64_t b_len) { return a_len == b_len && memcmp(a, b, (size_t)a_len) == 0; }
 // What a failed operation gives back. The error is noticed before these are used.
 static struct { XenithRcHeader header; XenithList value; } xenith_error_list_object;

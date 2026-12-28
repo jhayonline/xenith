@@ -905,6 +905,10 @@ fn emit(
                     let v = lower_append(&mut b, value, true, &vals, ids, m, l);
                     vals.insert(name.clone(), v);
                 }
+                Stmt::Assign { name, value, .. } if extends_text(name, value, &vals) => {
+                    let v = lower_text_append(&mut b, value, &vals, ids, m, l);
+                    vals.insert(name.clone(), v);
+                }
                 Stmt::Assign { name, value, .. } => {
                     let v = lower_replacement(&mut b, value, &vals[name], &vals, ids, m, l);
                     vals.insert(name.clone(), v);
@@ -1208,6 +1212,80 @@ fn lower_append(
         release_operands(b, operands, m, l);
     }
     (result, Type::List(element))
+}
+
+/// The operands of `a + b + c`, from left to right.
+fn sum_operands(value: &Expr) -> Vec<&Expr> {
+    let mut operands = Vec::new();
+    let mut rest = unlocated(value);
+    while let Expr::Binary(left, '+', right, _) = rest {
+        operands.push(&**right);
+        rest = unlocated(left);
+    }
+    operands.push(rest);
+    operands.reverse();
+    operands
+}
+
+/// Whether `name = value` adds to the end of the same text, as in `name = name + "a" + b`.
+fn extends_text(name: &str, value: &Expr, values: &Values) -> bool {
+    let operands = sum_operands(value);
+    operands.len() > 1
+        && matches!(operands[0], Expr::Name(text) if text == name)
+        && values.get(name).is_some_and(|(_, ty)| *ty == Type::String)
+}
+
+/// Stores the pointer and length of each text next to each other, and gives where that is.
+fn store_pieces(b: &mut FunctionBuilder, pieces: &[Vec<Value>]) -> Value {
+    let size = (pieces.len() as u32 * 16).max(16);
+    let slot = b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, size, 3));
+    let place = b.ins().stack_addr(types::I64, slot, 0);
+    for (index, piece) in pieces.iter().enumerate() {
+        let offset = index as i32 * 16;
+        b.ins().store(MemFlags::new(), piece[0], place, offset);
+        b.ins().store(MemFlags::new(), piece[1], place, offset + 8);
+    }
+    place
+}
+
+/// One text out of several.
+fn join_pieces(b: &mut FunctionBuilder, pieces: &[Vec<Value>], m: &mut ObjectModule) -> Vec<Value> {
+    let place = store_pieces(b, pieces);
+    let count = b.ins().iconst(types::I64, pieces.len() as i64);
+    let out = b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 16, 3));
+    let [pointer, length] = [0, 8].map(|offset| b.ins().stack_addr(types::I64, out, offset));
+    runtime_call(
+        b,
+        m,
+        "xenith_string_join",
+        vec![AbiParam::new(types::I64); 4],
+        vec![],
+        &[place, count, pointer, length],
+    );
+    [pointer, length].map(|lane| b.ins().load(types::I64, MemFlags::new(), lane, 0)).to_vec()
+}
+
+/// Lowers `name = name + a + b`. The text only needs to be copied if something else still
+/// uses it, or if it has no room. If there is an error, the variable keeps what it had.
+fn lower_text_append(
+    b: &mut FunctionBuilder,
+    value: &Expr,
+    v: &Values,
+    ids: &HashMap<String, (FuncId, Type)>,
+    m: &mut ObjectModule,
+    l: &HashMap<String, StructLayout>,
+) -> (Vec<Value>, Type) {
+    let operands = held();
+    let pieces: Vec<_> =
+        sum_operands(value).into_iter().map(|part| lower_operand(b, part, v, ids, m, l).0).collect();
+    // The runtime puts the new text in the place of the first piece.
+    let place = store_pieces(b, &pieces);
+    let count = b.ins().iconst(types::I64, pieces.len() as i64);
+    let parameters = vec![AbiParam::new(types::I64); 2];
+    runtime_call(b, m, "xenith_string_append", parameters, vec![], &[place, count]);
+    let lanes = [0, 8].map(|offset| b.ins().load(types::I64, MemFlags::new(), place, offset));
+    release_operands(b, operands, m, l);
+    (lanes.to_vec(), Type::String)
 }
 
 /// The address of a global variable in the runtime.
@@ -2659,6 +2737,13 @@ fn lower_branch(
                 }
                 values.insert(name.clone(), lowered);
             }
+            Stmt::Assign { name, value, .. } if extends_text(name, value, values) => {
+                let lowered = lower_text_append(b, value, values, ids, m, layouts);
+                if !shadowed.contains(name) {
+                    record_assignment(loops, name, &lowered.0);
+                }
+                values.insert(name.clone(), lowered);
+            }
             Stmt::Assign { name, value, .. } => {
                 let lowered =
                     lower_replacement(b, value, &values[name], values, ids, m, layouts);
@@ -3677,43 +3762,19 @@ fn lower_inner(
         }
         Expr::Interpolated(parts, span) => {
             locate_errors(*span);
-            let pieces = StackSlotData::new(
-                StackSlotKind::ExplicitSlot,
-                (parts.len() as u32 * 16).max(16),
-                3,
-            );
-            let pieces = b.create_sized_stack_slot(pieces);
-            let pieces = b.ins().stack_addr(types::I64, pieces, 0);
-            for (index, part) in parts.iter().enumerate() {
-                let piece = match part {
+            let pieces: Vec<_> = parts
+                .iter()
+                .map(|part| match part {
                     InterpolationPart::Text(text) => {
                         lower(b, &Expr::String(text.clone()), v, ids, m, l).0
                     }
                     InterpolationPart::Expr(inner) => {
                         let (value, value_type) = lower_operand(b, inner, v, ids, m, l);
-                        interpolation_text(b, &value, &value_type, v, ids, m, l)
+                        interpolation_text(b, &value, &value_type, v, ids, m, l).to_vec()
                     }
-                };
-                let place = index as i32 * 16;
-                b.ins().store(MemFlags::new(), piece[0], pieces, place);
-                b.ins().store(MemFlags::new(), piece[1], pieces, place + 8);
-            }
-            let out = StackSlotData::new(StackSlotKind::ExplicitSlot, 16, 3);
-            let out = b.create_sized_stack_slot(out);
-            let pointer = b.ins().stack_addr(types::I64, out, 0);
-            let length = b.ins().stack_addr(types::I64, out, 8);
-            let count = b.ins().iconst(types::I64, parts.len() as i64);
-            runtime_call(
-                b,
-                m,
-                "xenith_string_join",
-                vec![AbiParam::new(types::I64); 4],
-                vec![],
-                &[pieces, count, pointer, length],
-            );
-            let joined =
-                [pointer, length].map(|lane| b.ins().load(types::I64, MemFlags::new(), lane, 0));
-            (joined.to_vec(), Type::String)
+                })
+                .collect();
+            (join_pieces(b, &pieces, m), Type::String)
         }
         Expr::String(value) => {
             // A header of zeros comes first, so the runtime leaves the text alone.
@@ -7462,37 +7523,21 @@ fn lower_inner(
             };
             (vec![b.ins().icmp(cc, x, y)], Type::Bool)
         }
+        // One of them is a text, so all of them are.
+        Expr::Binary(_, '+', _, _)
+            if sum_operands(x)
+                .iter()
+                .any(|part| matches!(unlocated(part), Expr::String(_) | Expr::Interpolated(..))) =>
+        {
+            let pieces: Vec<_> =
+                sum_operands(x).into_iter().map(|part| lower_operand(b, part, v, ids, m, l).0).collect();
+            (join_pieces(b, &pieces, m), Type::String)
+        }
         Expr::Binary(a, o, c, span) => {
             let (left, ty) = lower_operand(b, a, v, ids, m, l);
             if ty == Type::String && *o == '+' {
                 let right = lower_operand(b, c, v, ids, m, l).0;
-                let ptr_slot = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let len_slot = b.create_sized_stack_slot(StackSlotData::new(
-                    StackSlotKind::ExplicitSlot,
-                    8,
-                    3,
-                ));
-                let ptr_out = b.ins().stack_addr(types::I64, ptr_slot, 0);
-                let len_out = b.ins().stack_addr(types::I64, len_slot, 0);
-                runtime_call(
-                    b,
-                    m,
-                    "xenith_string_concat",
-                    vec![AbiParam::new(types::I64); 6],
-                    vec![],
-                    &[left[0], left[1], right[0], right[1], ptr_out, len_out],
-                );
-                return (
-                    vec![
-                        b.ins().load(types::I64, MemFlags::new(), ptr_out, 0),
-                        b.ins().load(types::I64, MemFlags::new(), len_out, 0),
-                    ],
-                    Type::String,
-                );
+                return (join_pieces(b, &[left, right], m), Type::String);
             }
             let x = left[0];
             let y = lower(b, c, v, ids, m, l).0[0];

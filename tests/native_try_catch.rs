@@ -226,7 +226,8 @@ fn native_runtime_reports_allocation_failures_without_aborting() {
         void *xenith_list_at(void *, int64_t);
         void *xenith_map_new(int64_t, int64_t);
         void *xenith_closure_new(int64_t);
-        void xenith_string_concat(const unsigned char *, int64_t, const unsigned char *, int64_t, unsigned char **, int64_t *);
+        void xenith_string_join(const int64_t *, int64_t, unsigned char **, int64_t *);
+        void xenith_string_append(int64_t *, int64_t);
         int8_t xenith_error_pending(void);
         const unsigned char *xenith_error_code(void);
         int64_t xenith_error_code_len(void);
@@ -244,8 +245,14 @@ fn native_runtime_reports_allocation_failures_without_aborting() {
             if (!xenith_error_pending() || xenith_error_code_len() != 6) return 3;
             xenith_error_clear();
             unsigned char *out = 0; int64_t length = 0;
-            xenith_string_concat((const unsigned char *)"a", INT64_MAX, (const unsigned char *)"b", 1, &out, &length);
-            return xenith_error_pending() && xenith_error_code_len() == 6 && length == 0 ? 0 : 4;
+            const int64_t text = (int64_t)(intptr_t)"a";
+            int64_t parts[] = {text, 1, text, INT64_MAX};
+            xenith_string_join(parts, 2, &out, &length);
+            if (!xenith_error_pending() || xenith_error_code_len() != 6 || length != 0) return 4;
+            xenith_error_clear();
+            // The text that something is added to stays as it was.
+            xenith_string_append(parts, 2);
+            return xenith_error_pending() && xenith_error_code_len() == 6 && parts[0] == text && parts[1] == 1 ? 0 : 6;
         }
         "#,
     )

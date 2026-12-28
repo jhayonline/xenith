@@ -697,3 +697,101 @@ function main() -> i32 {
     ];
     assert_eq!(output.lines().collect::<Vec<_>>(), expected);
 }
+
+/// `text = text + more` changes the text in place, which nothing else may notice.
+#[test]
+fn a_text_that_grows_changes_no_other() {
+    let printed = run(r#"
+struct Note {
+    text: string
+}
+
+function fails(yes: bool) -> string {
+    if (yes) panic("no");
+
+    return "never{1}";
+}
+
+function longer(mut text: string) -> null {
+    text = text + "+mut{1}";
+}
+
+function grown(text: string) -> string {
+    let mut own = text;
+    for (i in range(0, 40)) own = own + "." + "{i}";
+
+    return own;
+}
+
+function main() -> i32 {
+    # Another variable, a list, a struct and a closure keep what they had.
+    let mut text = "start{1}";
+    let before = text;
+    let kept = [text];
+    let note = Note { text: text };
+    let frozen = text;
+    let read = fn() -> string => frozen;
+    text = text + "-a";
+    text = text + "-b" + "{2}";
+    let middle = text;
+    text += "-c";
+    echo("{before} {kept[0]} {note.text} {read()} {middle} {text}");
+
+    # A text that is added to itself, also when it has to move.
+    let mut twice = "ab{1}";
+    for (i in range(0, 6)) twice = twice + twice + "|" + twice;
+    let has_all = contains(twice, "ab1ab1|ab1");
+    echo("{len(twice)} {has_all}");
+
+    # One from the source, an empty one, and nothing to add.
+    let mut fixed = "fixed";
+    fixed = fixed + "";
+    fixed = fixed + "!";
+    let mut empty = "";
+    empty = empty + "" + "";
+    echo("{fixed} [{empty}] fixed");
+
+    # An error leaves the text as it was.
+    let mut safe = "safe{1}";
+    safe = safe + "-one";
+    try {
+        safe = safe + "-two";
+        safe = safe + "-three" + fails(true);
+    } catch (error) {
+        echo("{error.message}: {safe}");
+    }
+
+    longer(safe);
+    let same = "same{1}";
+    let other = grown(same);
+    echo("{safe} {same} {len(other)}");
+
+    # A loop over the list that the text comes from, and one that leaves early.
+    let parts = ["x{1}", "y{2}", "z{3}"];
+    let mut all = parts[0];
+    for (part in parts) {
+        if (part == "z3") stop;
+        all = part == "x1" ? all : all + part;
+        all = all + part;
+    }
+    echo("{all} {parts[0]} {parts[1]}");
+
+    let mut long = "";
+    for (i in range(0, 20000)) long = long + "line " + "{i}" + "\n";
+    echo("{len(long)}");
+
+    return 0;
+}
+"#);
+
+    assert_eq!(
+        printed,
+        "start1 start1 start1 start1 start1-a-b2 start1-a-b2-c\n\
+         2551 true\n\
+         fixed! [] fixed\n\
+         no: safe1-one-two\n\
+         safe1-one-two+mut1 same1 115\n\
+         x1x1y2y2 x1 y2\n\
+         208890\n"
+    );
+}
