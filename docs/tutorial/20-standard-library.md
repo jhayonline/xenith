@@ -351,7 +351,8 @@ function main() -> i32 {
   exist, and the time doesn't tell anyone that it doesn't.
 - `sha256(data)` and `hmac_sha256(key, data)` give 32 bytes. HMAC signs data: only someone with
   the key can make or check the signature.
-- `sha1(data)` is only for old protocols that ask for it, such as WebSocket. It isn't safe.
+- `sha1(data)` and `md5(data)` are only for old protocols that ask for them, such as WebSocket and
+  the logins of old databases. They aren't safe.
 - `same(left, right)` compares bytes, and takes equally long wherever they differ. Use it for
   signatures and tokens.
 

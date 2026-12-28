@@ -569,7 +569,8 @@ fn standard_native_source(name: &str) -> Option<&'static str> {
              export function gunzip(data: bytes, limit: i64) -> Outcome<bytes, CompressError> { let result: tuple<bytes, string> = host_compress_gunzip(data, limit); if (len(result[1]) != 0) { return Outcome<bytes, CompressError>::Fail(CompressError { code: \"XEN-COMPRESS\", message: result[1], help: \"check that the data is whole gzip data within the limit\" }); } return Outcome<bytes, CompressError>::Pass(result[0]); }",
         ),
         "crypto" => Some(
-            "export function sha1(data: bytes) -> bytes { return host_crypto_sha1(data); }\n\
+            "export function md5(data: bytes) -> bytes { return host_crypto_md5(data); }\n\
+             export function sha1(data: bytes) -> bytes { return host_crypto_sha1(data); }\n\
              export function sha256(data: bytes) -> bytes { return host_crypto_sha256(data); }\n\
              export function hmac_sha256(key: bytes, data: bytes) -> bytes { return host_crypto_hmac_sha256(key, data); }\n\
              export function same(left: bytes, right: bytes) -> bool { return host_crypto_same(left, right); }\n\

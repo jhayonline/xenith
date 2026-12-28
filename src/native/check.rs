@@ -2430,6 +2430,7 @@ fn host_functions() -> Vec<(&'static str, Vec<Type>, Type)> {
         ("host_crypto_hmac_sha256", vec![Type::Bytes, Type::Bytes], Type::Bytes),
         ("host_crypto_same", vec![Type::Bytes, Type::Bytes], Type::Bool),
         ("host_crypto_hash_password", vec![Type::String], Type::String),
+        ("host_crypto_md5", vec![Type::Bytes], Type::Bytes),
         ("host_crypto_check_password", vec![Type::String, Type::String], Type::Bool),
         (
             "host_fs_read_part",

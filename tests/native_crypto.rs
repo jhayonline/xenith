@@ -410,3 +410,32 @@ function main() -> i32 {{
         ]
     );
 }
+
+#[test]
+fn md5_matches_the_published_values() {
+    let source = format!(
+        r#"grab {{ md5 }} from "std::crypto";
+{HELPERS}
+function main() -> i32 {{
+    echo(hex(md5(bytes(""))));
+    echo(hex(md5(bytes("abc"))));
+    for (length in [55, 56, 63, 64, 65, 119, 120, 1000]) echo(hex(md5(many("a", length))));
+    return 0;
+}}"#
+    );
+    assert_eq!(
+        lines(&source),
+        [
+            "d41d8cd98f00b204e9800998ecf8427e",
+            "900150983cd24fb0d6963f7d28e17f72",
+            "ef1772b6dff9a122358552954ad0df65",
+            "3b0c8ac703f828b04c6c197006d17218",
+            "b06521f39153d618550606be297466d5",
+            "014842d480b571495a4a0363793f7367",
+            "c743a45e0d2e6a95cb859adae0248435",
+            "8a7bd0732ed6a28ce75f6dabc90e1613",
+            "5f61c0ccad4cac44c75ff505e1f1e537",
+            "cabe45dcc9ae5b66ba86600cca6b8ba8",
+        ]
+    );
+}
