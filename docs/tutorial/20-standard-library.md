@@ -344,8 +344,7 @@ Positions count bytes, as `len` does. `contains(text, part)` needs no import.
 
 ## Bytes
 
-`bytes(text)` gives the bytes of a text. A literal in the parentheses is taken as it is:
-`bytes("{name}")` is those six characters, so make a text with values in it first.
+`bytes(text)` gives the bytes of a text, also of one with values in it: `bytes("hello {name}")`.
 `+` joins two `bytes`.
 
 **`std::bytes`** has `from_list(numbers)`, `slice(data, start, end)`,
