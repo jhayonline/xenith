@@ -219,8 +219,14 @@ function first<T>(items: list<T>) -> T {
 }
 ```
 
-Where the arguments don't show a type, write it in the call: `deserialize<User>(text)`,
-or `request.read_json<User>()`, which takes one type after a method.
+Where the arguments don't show a type, it comes from what the result is for: the type of a
+variable, a parameter, a field or the function's own result.
+
+```xenith
+let user: User = deserialize(text);
+```
+
+Without any of those, write it in the call: `deserialize<User>(text)`.
 
 Closures can be passed to collection operations and can capture immutable
 locals. Capturing a mutable binding is currently rejected; update mutable state

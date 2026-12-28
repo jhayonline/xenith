@@ -46,10 +46,17 @@ match (parsed) {
 }
 ```
 
-## JSON into a struct
+## Structs and JSON
 
-`deserialize<T>(text)` makes a value of `T` from a JSON document. It needs no import, and
-it takes every type that `serialize` does, in the same form:
+`serialize` writes a value as JSON, and `deserialize` makes one from JSON. The type that you
+write says what it makes. Neither needs an import:
+
+```xenith
+let user: User = deserialize(text);
+let text = serialize(user);
+```
+
+A whole program:
 
 ```xenith
 struct User {
@@ -61,13 +68,16 @@ struct User {
 
 function main() -> i32 {
     let text = "{{\"name\": \"Ama\", \"age\": 30}}";
-    let user = deserialize<User>(text);
+    let user: User = deserialize(text);
 
     echo(user.name);
+    echo(serialize(user));
     return 0;
 }
 ```
 
+- The type can also come from a result, a parameter or a field, as in
+  `return deserialize(text);`. Where nothing says it, write `deserialize<User>(text)`.
 - A field with a default, or of type `Option`, may be missing. Any other has to be there.
 - Fields that the struct doesn't have are ignored.
 - Nothing is converted: `"30"` and `30.5` aren't an `i32`, and neither is a number that
@@ -76,43 +86,6 @@ function main() -> i32 {
   `users[1].name: expected a string, found a number` or `age is missing`. Catch it with
   `try` if the text comes from somewhere else.
 - A document can be nested 128 deep.
-
-## Fields into a struct
-
-In a form, a query or a line of settings, everything is text. `fields_decode<T>(fields)` makes
-a struct from that. It takes a `map<string, list<string>>`, since a form can have a name more
-than once, and needs no import:
-
-```xenith
-struct SignUp {
-    name: string,
-    age: i32,
-    email: Option<string>,
-    newsletter: bool = false,
-    topics: list<string> = []
-}
-
-function main() -> i32 {
-    let person = fields_decode<SignUp>({
-        "name": ["Ama"],
-        "age": ["30"],
-        "newsletter": ["on"],
-        "topics": ["music", "books"]
-    });
-
-    echo("{person.name} {person.age} {len(person.topics)}");
-    return 0;
-}
-```
-
-- As with JSON, a field with a default, or of type `Option`, may be missing, and what the
-  struct doesn't have is ignored.
-- A field is text, a number, a `bool`, an enum whose variants have no values, or an `Option` or
-  a list of those. A list gets every text with its name, and others get the first.
-- For a `bool`, `on`, `true` and `1` are true, and `off`, `false`, `0` and nothing are false.
-- An `Option` with an empty text is `None`. For a number that is an error.
-- What doesn't fit raises an error with the code `XEN-JSON`, such as
-  `age: expected a whole number, found "abc"`.
 
 ## Data and storage
 
@@ -123,7 +96,7 @@ function main() -> i32 {
   string, and one with a value is `{"Name": value}`. Bytes, functions, maps
   with non-string keys and variants with several values have no JSON form.
   `serialize(value)` is the same without the import, and
-  [`deserialize<T>(text)`](#json-into-a-struct) goes the other way. Beyond encoding,
+  [`deserialize(text)`](#structs-and-json) goes the other way. Beyond encoding,
   `std::json` validates JSON, pretty-prints arbitrary JSON with `format`,
   returns a quoted JSON string from `escape`, decodes objects, and converts
   string, integer, floating-point, and boolean scalar values. `parse`, `get`,
