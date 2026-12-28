@@ -48,8 +48,8 @@ match (parsed) {
 
 ## JSON into a struct
 
-`json_decode<T>(text)` makes a value of `T` from a JSON document. It needs no import, and
-it takes every type that `json_encode` does, in the same form:
+`deserialize<T>(text)` makes a value of `T` from a JSON document. It needs no import, and
+it takes every type that `serialize` does, in the same form:
 
 ```xenith
 struct User {
@@ -61,7 +61,7 @@ struct User {
 
 function main() -> i32 {
     let text = "{{\"name\": \"Ama\", \"age\": 30}}";
-    let user = json_decode<User>(text);
+    let user = deserialize<User>(text);
 
     echo(user.name);
     return 0;
@@ -122,8 +122,8 @@ function main() -> i32 {
   `x` and `None` is `null`. An enum variant without a value is its name as a
   string, and one with a value is `{"Name": value}`. Bytes, functions, maps
   with non-string keys and variants with several values have no JSON form.
-  `json_encode(value)` is the same without the import, and
-  [`json_decode<T>(text)`](#json-into-a-struct) goes the other way. Beyond encoding,
+  `serialize(value)` is the same without the import, and
+  [`deserialize<T>(text)`](#json-into-a-struct) goes the other way. Beyond encoding,
   `std::json` validates JSON, pretty-prints arbitrary JSON with `format`,
   returns a quoted JSON string from `escape`, decodes objects, and converts
   string, integer, floating-point, and boolean scalar values. `parse`, `get`,

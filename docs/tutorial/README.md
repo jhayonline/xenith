@@ -211,7 +211,7 @@ function first<T>(items: list<T>) -> T {
 }
 ```
 
-Where the arguments don't show a type, write it in the call: `json_decode<User>(text)`,
+Where the arguments don't show a type, write it in the call: `deserialize<User>(text)`,
 or `request.read_json<User>()`, which takes one type after a method.
 
 Closures can be passed to collection operations and can capture immutable
