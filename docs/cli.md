@@ -84,6 +84,11 @@ osxland = { path = "~/Library/Application Support/OsXLand/xenith/osxland" }
 ```
 
 A path may be absolute, start with `~/`, or be relative to that `xenith.toml`.
+
+A dependency with a version, such as `orm = "1.0"`, is a package that
+[ace](https://github.com/jhayonline/ace) fetches. It puts the packages of a project in
+`.ace/packages`, and the compiler looks for them there, in the project's folder or one above it.
+
 A library package has its own `xenith.toml` and a `src/lib.xen`:
 `grab { bind } from "osxland"` imports from `src/lib.xen`, and
 `grab { ... } from "osxland/keys"` from `src/keys.xen`. Each package resolves

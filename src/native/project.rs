@@ -106,6 +106,12 @@ pub fn resolve_import(from: &Path, import_path: &str) -> Result<PathBuf, String>
         let dependencies = manifest_dependencies(manifest)?;
         if let Some(package) = dependencies.get(head) {
             if !package.join("xenith.toml").is_file() {
+                if package.parent().is_some_and(|parent| parent.ends_with(FETCHED)) {
+                    return Err(format!(
+                        "the package `{head}` isn't here yet: run `ace build`, which fetches what {} needs",
+                        manifest.display()
+                    ));
+                }
                 return Err(format!(
                     "dependency `{head}` points to {}, which is not a Xenith package (it has no xenith.toml)",
                     package.display()
@@ -167,7 +173,8 @@ pub(super) fn dependencies_of(path: &Path) -> HashMap<String, PathBuf> {
 }
 
 /// The `[dependencies]` of a manifest, each resolved to its package directory.
-/// Only path dependencies exist: `name = { path = "..." }`.
+/// `name = { path = "..." }` is that folder. Any other form, such as `name = "1.2"`, is a
+/// package that ace fetched into `.ace/packages`.
 fn manifest_dependencies(manifest: &Path) -> Result<HashMap<String, PathBuf>, String> {
     let text = fs::read_to_string(manifest)
         .map_err(|error| format!("cannot read {}: {error}", manifest.display()))?;
@@ -184,19 +191,38 @@ fn manifest_dependencies(manifest: &Path) -> Result<HashMap<String, PathBuf>, St
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let mut resolved = HashMap::new();
     for (name, entry) in dependencies {
-        let path = entry
-            .as_table()
-            .and_then(|entry| entry.get("path"))
-            .and_then(|path| path.as_str())
-            .ok_or_else(|| {
-                format!(
-                    "dependency `{name}` in {} needs a path, like `{name} = {{ path = \"../{name}\" }}`",
+        let path = match entry {
+            toml::Value::String(_) => None,
+            toml::Value::Table(entry) if entry.contains_key("path") => entry["path"].as_str(),
+            toml::Value::Table(entry) if entry.contains_key("git") => None,
+            _ => {
+                return Err(format!(
+                    "dependency `{name}` in {} needs a version or a path, like `{name} = \"1.0\"` or `{name} = {{ path = \"../{name}\" }}`",
                     manifest.display()
-                )
-            })?;
-        resolved.insert(name.clone(), dependency_directory(path, base, home.as_deref()));
+                ));
+            }
+        };
+        let directory = match path {
+            Some(path) => dependency_directory(path, base, home.as_deref()),
+            None => fetched_package(name, base),
+        };
+        resolved.insert(name.clone(), directory);
     }
     Ok(resolved)
+}
+
+/// Where ace puts the packages of a project, from its folder.
+const FETCHED: &str = ".ace/packages";
+
+/// The folder of a package that ace fetched. The packages of a project lie next to each other
+/// in it, so those that a package needs itself are found further up.
+fn fetched_package(name: &str, manifest_directory: &Path) -> PathBuf {
+    let start = std::path::absolute(manifest_directory).unwrap_or_else(|_| manifest_directory.into());
+    let folders = start.ancestors().map(|folder| folder.join(FETCHED).join(name));
+    folders
+        .clone()
+        .find(|folder| folder.join("xenith.toml").is_file())
+        .unwrap_or_else(|| start.join(FETCHED).join(name))
 }
 
 /// A dependency path: absolute, under the home directory with `~/`, or
