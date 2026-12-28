@@ -1055,9 +1055,13 @@ fn infer_generic_expr(
                 .map(|e| infer_generic_expr(e, env, signatures))
                 .collect::<Option<Vec<_>>>()?,
         )),
-        Expr::Index { base, .. } => match infer_generic_expr(base, env, signatures)? {
+        Expr::Index { base, index, .. } => match infer_generic_expr(base, env, signatures)? {
             Type::List(t) | Type::Map(_, t) => Some(*t),
             Type::Bytes => Some(Type::I32),
+            Type::Tuple(items) => match unlocated(index) {
+                Expr::Int(index, ..) => items.get(usize::try_from(*index).ok()?).cloned(),
+                _ => None,
+            },
             _ => None,
         },
         Expr::Call { name, method, type_arguments, arguments, .. } => {
@@ -1083,6 +1087,7 @@ fn infer_generic_expr(
             .or_else(|| matches!(name, "serialize" | "json_encode").then_some(Type::String))
             .or_else(|| conversion(name))
             .or_else(|| host_result(name))
+            .or_else(|| infer_builtin_call(name, arguments, env, signatures))
             .or_else(|| {
                 let [value] = arguments.as_slice() else { return None };
                 let value = (name == "Some").then(|| infer_generic_expr(value, env, signatures))??;
@@ -1140,6 +1145,33 @@ fn arm_environment(arm: &MatchArm, subject: Option<&Type>, env: &HashMap<String,
         None => env.remove(binding),
     };
     env
+}
+
+/// The type of a call to a function that the compiler provides for lists, maps and texts.
+fn infer_builtin_call(
+    name: &str,
+    arguments: &[Expr],
+    env: &HashMap<String, Type>,
+    signatures: &HashMap<String, FunctionSignature>,
+) -> Option<Type> {
+    let argument = |index: usize| infer_generic_expr(arguments.get(index)?, env, signatures);
+    let given_by_callback = || match argument(1)? {
+        Type::Function(_, result) => Some(*result),
+        _ => None,
+    };
+    match name {
+        "len" | "find" | "remove" => Some(Type::I32),
+        "contains" => Some(Type::Bool),
+        "range" => {
+            let either = argument(0).filter(|ty| *ty == Type::I64).or_else(|| argument(1))?;
+            Some(Type::List(Box::new(either)))
+        }
+        "reduce" => argument(1),
+        "flat_map" => given_by_callback(),
+        "map" if argument(0) == Some(Type::Bytes) => Some(Type::Bytes),
+        "map" => Some(Type::List(Box::new(given_by_callback()?))),
+        _ => None,
+    }
 }
 
 /// The type of a call that has to do with tasks.
@@ -1845,12 +1877,14 @@ fn specialize_wanted(
     errors: &mut Vec<Diagnostic>,
 ) -> Expr {
     match expr {
-        Expr::Located(inner, span) => Expr::Located(
-            Box::new(specialize_wanted(
-                inner, wanted, env, generic, signatures, cache, generated, errors,
-            )),
-            *span,
-        ),
+        Expr::Located(inner, span) => {
+            let known = errors.len();
+            let made = specialize_wanted(inner, wanted, env, generic, signatures, cache, generated, errors);
+            for error in &mut errors[known..] {
+                error.span = error.span.or(Some(*span));
+            }
+            Expr::Located(Box::new(made), *span)
+        }
         Expr::Call {
             name,
             method,
