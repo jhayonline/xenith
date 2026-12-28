@@ -336,6 +336,9 @@ function describe(rule: Rule) -> string {
 }
 ```
 
+`match` is only for the variants of an enum. Compare texts, numbers and bools with `if` and
+`else if`.
+
 ## Error handling
 
 Use `try` and `catch` to recover from runtime errors. The catch binding is an
