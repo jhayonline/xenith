@@ -66,6 +66,8 @@ pub struct Alias {
     /// `type Key<T> = T::Id;` stands for the type of the field in `T` that is declared as an
     /// `Id`. This is that `Id`, and `T` the target.
     pub field: Option<Type>,
+    /// `type Table = const string;`: a field of this type is the same in every value.
+    pub constant: bool,
     pub span: Span,
 }
 #[derive(Debug, Clone)]
@@ -97,6 +99,11 @@ pub struct Field {
     pub ty: Type,
     /// The type as it is written, if it is an alias. Found when the program is linked.
     pub alias: Option<Type>,
+    /// Whether it always has its default, and so isn't a part of what a value says. Found
+    /// when the program is linked.
+    pub constant: bool,
+    /// The span of the field's name.
+    pub span: Span,
     /// `name: type = default`. A struct literal that leaves the field out
     /// gets this value; it must be a constant.
     pub default: Option<Expr>,
@@ -887,6 +894,10 @@ impl Parser {
         let name = self.identifier("type name")?;
         let type_params = self.type_parameter_names()?;
         self.need("=")?;
+        let constant = self.peek() == Some("const");
+        if constant {
+            self.take();
+        }
         let mut target = self.ty()?;
         genericize_type(&mut target, &type_params.iter().cloned().collect());
         let mut field = None;
@@ -895,7 +906,7 @@ impl Parser {
             field = Some(self.ty()?);
         }
         self.semicolon();
-        Ok(Alias { name, exported, type_params, target, field, span })
+        Ok(Alias { name, exported, type_params, target, field, constant, span })
     }
 
     /// `::member` or `::member(...)`, after the name of a type.
@@ -1022,6 +1033,7 @@ impl Parser {
                 self.need("{")?;
                 let mut fields = vec![];
                 while self.peek() != Some("}") && self.peek().is_some() {
+                    let span = self.location();
                     let field = match self.identifier("field name") {
                         Ok(field) => field,
                         Err(mut field_errors) => {
@@ -1066,6 +1078,8 @@ impl Parser {
                         name: field,
                         ty,
                         alias: None,
+                        constant: false,
+                        span,
                         default,
                     });
                     if self.tokens.get(self.i).map(String::as_str) == Some(",") {

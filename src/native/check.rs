@@ -181,7 +181,7 @@ fn check_with_stats(
     } else {
         program
     };
-    names::remember_modules(program);
+    names::remember_structs(program);
     let mut layout_errors = Vec::new();
     let mut layouts = layouts(program, &mut layout_errors);
     TEMPLATES.with(|templates| *templates.borrow_mut() = Templates::of(program));
@@ -5385,6 +5385,10 @@ fn contextual_struct(
             });
         }
         match layout.fields.iter().find(|(name, _)| name == key) {
+            Some(_) if names::is_constant_field(struct_name, key) => errors.push(Diagnostic {
+                message: names::constant_field(&shown, key),
+                span: expression_span(key_expression).or(expression_span(value)),
+            }),
             Some((_, field_type)) => {
                 let actual = field_value_type(value, Some(field_type), names, signatures, layouts, errors);
                 if actual.is_some() && actual.as_ref() != Some(field_type) {
@@ -6011,7 +6015,8 @@ fn encoder_source(ty: &Type, layouts: &HashMap<String, StructLayout>) -> String 
                         "    let mut __out: string = \"{{\";".to_string(),
                         "    let mut __first: bool = true;".to_string(),
                     ];
-                    for (field, field_type) in &layout.fields {
+                    let in_json = |field: &str| !names::is_constant_field(type_name, field);
+                    for (field, field_type) in layout.fields.iter().filter(|(field, _)| in_json(field)) {
                         let separator = "if (__first) { __first = false; } else { __out = __out + \",\"; }";
                         match optional_payload(field_type, layouts) {
                             // An unset optional field is left out.
@@ -6153,7 +6158,8 @@ fn decoder_source(
                     let mut lines = vec!["    host_json_object(__text, __index, __at);".to_string()];
                     let mut given = Vec::new();
                     let mut later = Vec::new();
-                    for (field, field_type) in &layout.fields {
+                    let in_json = |field: &str| !names::is_constant_field(name, field);
+                    for (field, field_type) in layout.fields.iter().filter(|(field, _)| in_json(field)) {
                         let has_default = defaults
                             .get(name)
                             .is_some_and(|defaults| defaults.iter().any(|(known, _)| known == field));
@@ -6423,7 +6429,16 @@ fn check_field_assignment(
         });
     }
     let mut place = unlocated(target);
-    while let Expr::Field { base, .. } = place {
+    while let Expr::Field { base, name } = place {
+        let base_type = expr(base, names, signatures, layouts, &mut Vec::new());
+        if let Some(Type::Named(structure)) = base_type
+            && names::is_constant_field(&structure, name)
+        {
+            errors.push(Diagnostic {
+                message: names::constant_field(&structure, name),
+                span,
+            });
+        }
         place = unlocated(base);
     }
     if let Expr::Index { base, .. } = place {

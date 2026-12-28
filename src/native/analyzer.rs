@@ -1855,7 +1855,8 @@ pub fn alias_detail(alias: &syntax::Alias) -> String {
         names => format!("<{}>", names.join(", ")),
     };
     let field = alias.field.iter().map(|field| format!("::{}", display_type(field))).collect::<String>();
-    format!("type {}{generics} = {}{field}", alias.name, display_type(&alias.target))
+    let constant = if alias.constant { "const " } else { "" };
+    format!("type {}{generics} = {constant}{}{field}", alias.name, display_type(&alias.target))
 }
 
 fn exported_items(program: &Program) -> Vec<(String, String, CompletionItemKind)> {

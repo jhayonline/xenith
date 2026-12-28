@@ -322,12 +322,35 @@ pub fn in_modules_of(ty: &Type, name: &str) -> Vec<String> {
 thread_local! {
     /// `Struct::modules` of the program that is being checked.
     static FIELD_MODULES: std::cell::RefCell<HashMap<String, Vec<String>>> = std::cell::RefCell::default();
+    /// The structs with constant fields, and those fields.
+    static CONSTANT_FIELDS: std::cell::RefCell<HashMap<String, Vec<String>>> = std::cell::RefCell::default();
 }
 
-pub fn remember_modules(program: &Program) {
+/// Keeps what the checker asks about the structs of `program` later.
+pub fn remember_structs(program: &Program) {
     let structs = program.structs.iter().filter(|item| !item.modules.is_empty());
     let modules = structs.map(|item| (item.name.clone(), item.modules.clone())).collect();
     FIELD_MODULES.with(|known| *known.borrow_mut() = modules);
+    let mut constant: HashMap<String, Vec<String>> = HashMap::new();
+    for structure in &program.structs {
+        for field in structure.fields.iter().filter(|field| field.constant) {
+            constant.entry(structure.name.clone()).or_default().push(field.name.clone());
+        }
+    }
+    CONSTANT_FIELDS.with(|known| *known.borrow_mut() = constant);
+}
+
+/// Whether the field is the same in every value of the struct.
+pub fn is_constant_field(structure: &str, field: &str) -> bool {
+    CONSTANT_FIELDS.with(|known| {
+        let known = known.borrow();
+        known.get(generics::base(structure)).is_some_and(|fields| fields.iter().any(|name| name == field))
+    })
+}
+
+/// The error for giving a constant field a value.
+pub fn constant_field(structure: &str, field: &str) -> String {
+    format!("field `{field}` of `{structure}` is constant: its value is the one in the struct")
 }
 
 /// What the function `name` would be called in the modules whose aliases the fields of the
@@ -419,6 +442,19 @@ impl Known {
     fn alias_of<'a>(&self, ty: &'a Type) -> Option<&'a str> {
         let Type::Named(name) = ty else { return None };
         Some(generics::base(name)).filter(|name| self.aliases.contains_key(*name))
+    }
+
+    /// Whether `ty` is an alias that makes a field constant, itself or through another one.
+    fn is_constant(&self, ty: &Type) -> bool {
+        let mut alias = self.alias_of(ty).map(|name| &self.aliases[name]);
+        for _ in 0..DEEPEST {
+            match alias {
+                Some(found) if found.constant => return true,
+                Some(found) => alias = self.alias_of(&found.target).map(|name| &self.aliases[name]),
+                None => return false,
+            }
+        }
+        false
     }
 
     fn expand(&self, ty: &mut Type, depth: usize) -> Result<(), String> {
@@ -520,6 +556,14 @@ impl Resolver<'_> {
                 if let Some(alias) = self.known.alias_of(&field.ty) {
                     structure.modules.extend(module_of(alias).map(str::to_owned));
                     field.alias = Some(field.ty.clone());
+                }
+                field.constant = self.known.is_constant(&field.ty);
+                if field.constant && field.default.is_none() {
+                    let message = format!(
+                        "field `{0}` of `{1}` is constant, so it needs a value here: `{0}: ... = value`",
+                        field.name, structure.name
+                    );
+                    self.diagnostics.push(Diagnostic::at(message, field.span));
                 }
                 self.expand(&mut field.ty);
                 if let Some(default) = &mut field.default {
@@ -905,6 +949,15 @@ impl Resolver<'_> {
             }
             Expr::StructLiteral { name, fields } => {
                 self.type_in_expression(name);
+                if let Some(structure) = self.known.structs.get(generics::base(name)) {
+                    let constant = |name: &str| {
+                        structure.fields.iter().any(|field| field.name == name && self.known.is_constant(&field.ty))
+                    };
+                    for (field, _) in fields.iter().filter(|(field, _)| constant(field)) {
+                        let message = constant_field(&display(name), field);
+                        self.diagnostics.push(Diagnostic { message, span: self.at });
+                    }
+                }
                 fields.iter_mut().for_each(|(_, value)| self.expression(value));
             }
             Expr::EnumVariant { enum_name, arguments, .. } => {
