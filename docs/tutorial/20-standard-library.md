@@ -15,6 +15,7 @@ grab { read_stdin, write_stdout_line, write_stderr_line } from "std::io";
 grab { run as run_process } from "std::process";
 grab { join, split, from_bytes } from "std::text";
 grab { from_list, slice } from "std::bytes";
+grab { gzip, gunzip } from "std::compress";
 grab { spawn, wait_all } from "std::task";
 grab { server, secure } from "std::tls";
 ```
@@ -162,7 +163,7 @@ function main() -> i32 {
   remain boolean checks. `FsError` carries a diagnostic code, message, and help
   text. Match `Outcome::Pass(value)` or `Outcome::Fail(error)` to handle a
   result explicitly. `read_bytes`, `write_bytes` and `append_bytes` are for files that aren't
-  text. `modified(path)` tells when a file last changed, in milliseconds since 1970.
+  text, and `read_part(path, start, length)` reads a piece of a large one. `modified(path)` tells when a file last changed, in milliseconds since 1970.
 - **`std::env`** reads process arguments and environment variables. `get`
   returns `(value, found)` because an unset variable is a normal lookup result;
   `cwd` returns `Outcome<string, EnvError>` when the working directory cannot
@@ -244,6 +245,10 @@ as text, and `from_base64(text)` gives `Some(data)`, or `None` if the text isn't
 `to_base64url` and `from_base64url` do the same with the letters that fit in an address or a
 cookie, and without `=` at the end.
 
+`join(parts)` makes one of a list of `bytes`. When there are many, that is much faster than
+adding them with `+` one after another. `xor(data, key)` combines each byte with one of `key`,
+from the start again when the key ends. That hides data, and doesn't protect it.
+
 ```xenith
 grab { from_bytes } from "std::text";
 
@@ -259,6 +264,13 @@ function main() -> i32 {
     return 0;
 }
 ```
+
+## Compression
+
+**`std::compress`** has `gzip(data)`, and `gunzip(data, limit)` for the way back. Both give an
+`Outcome`. A small file can become a huge one, so `limit` is the most bytes that the result may
+have. They use zlib, which macOS and nearly every Linux system have, and other tasks run while
+they work on large data.
 
 ## Passwords and signatures
 
@@ -284,6 +296,7 @@ function main() -> i32 {
   exist, and the time doesn't tell anyone that it doesn't.
 - `sha256(data)` and `hmac_sha256(key, data)` give 32 bytes. HMAC signs data: only someone with
   the key can make or check the signature.
+- `sha1(data)` is only for old protocols that ask for it, such as WebSocket. It isn't safe.
 - `same(left, right)` compares bytes, and takes equally long wherever they differ. Use it for
   signatures and tokens.
 
@@ -336,6 +349,22 @@ the same listener, and before starting tasks or opening a database:
 let listener = bind("0.0.0.0:8080", 1024i64);
 let number = workers(processors());
 ```
+
+`wait_for_stop()` waits until someone asks the program to stop, with Ctrl-C or as a system does
+when it shuts down. Without it, the program ends at once. With it, there is time to finish:
+
+```xenith
+function main() -> i32 {
+    spawn(work);
+    wait_for_stop();
+
+    save_everything();
+    return 0;
+}
+```
+
+The program goes on until `main` returns. A second signal, more than half a second later, ends it
+at once. With `workers`, each of them gets the signal.
 
 Workers share nothing in memory. One that fails is started again, and stopping the first
 process stops them all.
