@@ -241,6 +241,48 @@ function main() -> i32 {
 }
 ```
 
+A function can belong to a type. It is declared in the same file, with the name of the type
+in front, and called the same way:
+
+```xenith
+struct Point {
+    x: i32,
+    y: i32
+}
+
+function Point::origin() -> Point {
+    return Point { x: 0, y: 0 };
+}
+
+let start = Point::origin();
+```
+
+`User::find()` also calls a generic function `find<T>()`, with `User` as its first type. So
+one function works for every type: `User::find()`, `Post::find()`. The name of a field after a
+type, as in `User::email`, is a `Field<User, string>`: it says which field is meant and what
+it holds, and its `name` is `"email"`. With it a function can take only values that fit:
+
+```xenith
+function equals<S, T>(field: Field<S, T>, value: T) -> string {
+    return field.name + " = " + serialize(value);
+}
+
+User::email.equals("ama@shop.com");
+User::email.equals(3); # an error: a `string` is needed
+```
+
+`type` gives a type another name. Both names mean the same, so an `Id` is used as the number
+that it is:
+
+```xenith
+type Id = i64;
+type Pairs<T> = list<tuple<T, T>>;
+```
+
+A struct can use the functions next to the aliases of its fields as its own. That is how a
+package can give your structs methods without an import for each one. In an alias,
+`type Owner<T> = T::Id;` is the type of the field that `T` declares as an `Id`.
+
 Where the arguments don't show a type, it comes from what the result is for: the type of a
 variable, a parameter, a field or the function's own result.
 
