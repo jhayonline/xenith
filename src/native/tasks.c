@@ -479,7 +479,32 @@ void xenith_host_task_processors(int64_t *out) { long count = sysconf(_SC_NPROCE
 // --- Several processes ---
 
 static volatile sig_atomic_t xenith_asked_to_stop;
-static void xenith_ask_to_stop(int signal) { xenith_asked_to_stop = signal; }
+static volatile sig_atomic_t xenith_stop_count;
+static void xenith_ask_to_stop(int signal) { xenith_asked_to_stop = signal; xenith_stop_count++; }
+
+// `wait_for_stop`. The first signal lets the program finish what it does. Another one ends it
+// at once, unless it comes with the first: Ctrl-C reaches a worker directly and also through
+// the process that started it.
+static int xenith_stop_pipe[2] = {-1, -1};
+static volatile int64_t xenith_stop_began;
+static void xenith_stop_handler(int number) {
+    int saved = errno; int64_t now = xenith_now();
+    if (!xenith_stop_began) { xenith_stop_began = now; (void)!write(xenith_stop_pipe[1], "", 1); }
+    else if (now - xenith_stop_began > 500000000) { signal(number, SIG_DFL); raise(number); }
+    errno = saved;
+}
+void xenith_host_task_wait_for_stop(void) {
+    if (xenith_stop_pipe[0] < 0) {
+        int ends[2]; if (pipe(ends)) { xenith_raise("unable to wait for a signal", "XEN300", "Task Error"); return; }
+        for (int i = 0; i < 2; i++) { fcntl(ends[i], F_SETFD, FD_CLOEXEC); fcntl(ends[i], F_SETFL, O_NONBLOCK); }
+        xenith_stop_pipe[0] = ends[0]; xenith_stop_pipe[1] = ends[1];
+        struct sigaction stop; memset(&stop, 0, sizeof(stop)); stop.sa_handler = xenith_stop_handler; stop.sa_flags = SA_RESTART; sigemptyset(&stop.sa_mask);
+        const int signals[] = {SIGINT, SIGTERM, SIGHUP};
+        // What the program was told to ignore, as `nohup` does, stays ignored.
+        for (int i = 0; i < 3; i++) { struct sigaction before; if (!sigaction(signals[i], NULL, &before) && before.sa_handler != SIG_IGN) sigaction(signals[i], &stop, NULL); }
+    }
+    while (!xenith_stop_began) xenith_wait_socket(xenith_stop_pipe[0], 0, -1);
+}
 // Ends a worker when the process that started it is gone, however that ended.
 static void *xenith_watch_parent(void *argument) { char byte; ssize_t count; do { count = read((int)(intptr_t)argument, &byte, 1); } while (count > 0 || (count < 0 && errno == EINTR)); _exit(1); return NULL; }
 void xenith_host_task_workers(int64_t count, int64_t *out) {
@@ -496,7 +521,7 @@ void xenith_host_task_workers(int64_t count, int64_t *out) {
     sigprocmask(SIG_BLOCK, &blocked, &open);
     struct sigaction child, child_before; child = stop; child.sa_handler = xenith_ignore_signal; sigaction(SIGCHLD, &child, &child_before);
     for (int i = 0; i < 3; i++) sigaction(signals[i], &stop, &before[i]);
-    int64_t running = 0;
+    int64_t running = 0; int passed_on = 0;
     for (;;) {
         int64_t wait = -1, now = xenith_now();
         for (int64_t i = 0; i < count && !xenith_asked_to_stop; i++) {
@@ -519,7 +544,7 @@ void xenith_host_task_workers(int64_t count, int64_t *out) {
             if (pid < 0) { fprintf(stderr, "Xenith: unable to start worker %lld: %s\n", (long long)i + 1, strerror(errno)); wait = 1000000000; continue; }
             workers[i] = pid; running++;
         }
-        if (xenith_asked_to_stop) { for (int64_t i = 0; i < count; i++) if (workers[i] > 0) kill(workers[i], SIGTERM); if (!running) break; wait = -1; }
+        if (xenith_asked_to_stop) { int asked = xenith_stop_count; if (asked != passed_on) for (int64_t i = 0; i < count; i++) if (workers[i] > 0) kill(workers[i], SIGTERM); passed_on = asked; if (!running) break; wait = -1; }
         if (!running && wait < 0) break;
         struct timespec limit = {wait / 1000000000, wait % 1000000000};
         pselect(0, NULL, NULL, NULL, wait < 0 ? NULL : &limit, &open);

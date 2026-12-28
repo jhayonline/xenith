@@ -424,6 +424,72 @@ function main() -> i32 {
     }
 }
 
+/// Starts a program that writes "ready", sends it signals with time between them, and gives how
+/// it ended and what it wrote.
+fn stopped(source: &str, ready: usize, waits: &[u64]) -> (std::process::ExitStatus, String) {
+    let directory = tempfile::tempdir().unwrap();
+    let written = directory.path().join("written");
+    let mut program = Running(
+        Command::new(build(directory.path(), source))
+            .stdout(fs::File::create(&written).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    let start = Instant::now();
+    while fs::read_to_string(&written).unwrap().matches("ready").count() < ready {
+        assert!(start.elapsed() < Duration::from_secs(60));
+        thread::sleep(Duration::from_millis(10));
+    }
+    for wait in waits {
+        thread::sleep(Duration::from_millis(*wait));
+        let sent = Command::new("kill").arg("-TERM").arg(program.0.id().to_string()).status().unwrap();
+        assert!(sent.success());
+    }
+    (program.0.wait().unwrap(), fs::read_to_string(&written).unwrap())
+}
+
+const FINISHES: &str = r#"
+grab { wait_for_stop, workers, spawn } from "std::task";
+grab { sleep_millis } from "std::time";
+grab { write_stdout_line } from "std::io";
+
+function main() -> i32 {
+    WORKERS
+    spawn(fn() -> null {
+        while (true) sleep_millis(20i64);
+    });
+    spawn(fn() -> null {
+        sleep_millis(50i64);
+        write_stdout_line("ready");
+    });
+    wait_for_stop();
+    sleep_millis(LEFTi64);
+    write_stdout_line("done");
+    return 0;
+}
+"#;
+
+#[test]
+fn a_program_finishes_after_a_signal() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let quick = FINISHES.replace("WORKERS", "").replace("LEFT", "200");
+    let (status, written) = stopped(&quick, 1, &[0, 50]);
+    assert_eq!((status.code(), written.as_str()), (Some(0), "ready\ndone\n"));
+
+    // Another signal later ends it at once.
+    let slow = FINISHES.replace("WORKERS", "").replace("LEFT", "60000");
+    let (status, written) = stopped(&slow, 1, &[0, 700]);
+    assert_eq!((status.signal(), written.as_str()), (Some(15), "ready\n"));
+}
+
+#[test]
+fn workers_finish_after_a_signal() {
+    let source = FINISHES.replace("WORKERS", "workers(3);").replace("LEFT", "700");
+    let (_, written) = stopped(&source, 3, &[0]);
+    assert_eq!(written.matches("done").count(), 3, "{written}");
+}
+
 /// A certificate for `localhost` that signs itself. `None` without the `openssl` program.
 fn certificate(directory: &Path) -> Option<()> {
     let config = directory.join("openssl.cnf");
