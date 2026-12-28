@@ -20,8 +20,10 @@ syn keyword xenithDeclaration let mut export const external async
 syn keyword xenithDeclaration struct skipwhite nextgroup=xenithTypeDef
 syn keyword xenithDeclaration enum skipwhite nextgroup=xenithTypeDef
 syn keyword xenithDeclaration function fn skipwhite nextgroup=xenithFunction
+" `type` is an ordinary name anywhere else.
+syn match xenithDeclaration "\%(^\s*\%(export\s\+\)\?\)\@<=type\ze\s\+\u" skipwhite nextgroup=xenithTypeDef
 syn match xenithTypeDef contained "\<\w\+\>"
-syn match xenithFunction contained "\<\w\+\>"
+syn match xenithFunction contained "\<\%(\w\+::\)\?\w\+\>"
 
 syn keyword xenithConditional if else match
 syn keyword xenithRepeat for while in
