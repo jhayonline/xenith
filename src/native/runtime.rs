@@ -1345,6 +1345,27 @@ void xenith_host_bytes_xor(void *raw, void *raw_key, int64_t *out) {
 }
 void xenith_host_bytes_from_list(void *raw, int64_t *out) {
     XenithList *values = raw, *bytes = xenith_list_new(values->length, 1);
+// A whole number as `size` bytes, which hold it with or without a sign.
+void xenith_host_bytes_of_i64(int64_t value, int64_t size, int64_t little, int64_t *out) {
+    out[0] = (int64_t)(intptr_t)&xenith_error_list;
+    if (size < 1 || size > 8) { xenith_raise("a number takes 1 to 8 bytes", "XEN300", "Bytes Error"); return; }
+    if (size < 8 && (value < -((int64_t)1 << (size * 8 - 1)) || value >= (int64_t)1 << (size * 8))) { xenith_raise("the number needs more bytes", "XEN300", "Bytes Error"); return; }
+    XenithList *bytes = xenith_list_new(size, 1); out[0] = (int64_t)(intptr_t)bytes; if (xenith_error_pending()) return;
+    for (int64_t i = 0; i < size; i++) bytes->data[little ? i : size - 1 - i] = (unsigned char)((uint64_t)value >> (8 * i));
+}
+void xenith_host_bytes_to_i64(void *raw, int64_t start, int64_t size, int64_t little, int64_t *out) {
+    XenithList *bytes = raw; out[0] = 0;
+    if (size < 1 || size > 8 || start < 0 || start > bytes->length - size) { xenith_raise("there is no number at this place", "XEN300", "Bytes Error"); return; }
+    uint64_t value = 0;
+    for (int64_t i = 0; i < size; i++) value = value << 8 | bytes->data[start + (little ? size - 1 - i : i)];
+    out[0] = (int64_t)value;
+}
+void xenith_host_bytes_of_float(double value, int64_t little, int64_t *out) { int64_t bits; memcpy(&bits, &value, 8); xenith_host_bytes_of_i64(bits, 8, little, out); }
+void xenith_host_bytes_to_float(void *raw, int64_t start, int64_t size, int64_t little, int64_t *out) {
+    if (size != 4 && size != 8) { out[0] = 0; xenith_raise("a float takes 4 or 8 bytes", "XEN300", "Bytes Error"); return; }
+    xenith_host_bytes_to_i64(raw, start, size, little, out);
+    if (size == 4) { uint32_t bits = (uint32_t)out[0]; float small; memcpy(&small, &bits, 4); double value = small; memcpy(out, &value, 8); }
+}
     out[0] = (int64_t)(intptr_t)bytes;
     if (xenith_error_pending()) return;
     for (int64_t i = 0; i < values->length; i++) { int32_t value; memcpy(&value, values->data + i * 4, 4); if (value < 0 || value > 255) { memset(bytes->data + i, 0, (size_t)(values->length - i)); xenith_raise("a byte must be from 0 to 255", "XEN300", "Bytes Error"); return; } bytes->data[i] = (unsigned char)value; }

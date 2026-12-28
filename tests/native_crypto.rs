@@ -361,3 +361,52 @@ function main() -> i32 {
 }"#;
     assert_eq!(lines(source), ["[012][89][][][]", "the part of the file is invalid", "unable to open file"]);
 }
+
+#[test]
+fn numbers_become_bytes_and_back() {
+    let source = format!(
+        r#"grab {{ to_be_bytes, to_le_bytes, from_be_bytes, from_le_bytes, float_to_be_bytes, float_to_le_bytes, float_from_be_bytes, float_from_le_bytes, from_list }} from "std::bytes";
+{HELPERS}
+function fails(work: fn() -> null) -> null {{
+    try {{
+        work();
+        echo("it worked");
+    }} catch (error) {{
+        echo(error.message);
+    }}
+}}
+function main() -> i32 {{
+    echo("{{hex(to_be_bytes(258i64, 4))}} {{hex(to_le_bytes(258i64, 4))}} {{hex(to_le_bytes(255i64, 1))}} {{hex(to_be_bytes(-1i64, 3))}}");
+    let data = from_list([9, 1, 2, 3, 255]);
+    echo("{{from_be_bytes(data, 1, 3)}} {{from_le_bytes(data, 1, 3)}} {{from_be_bytes(data, 4, 1)}}");
+    for (number in [0i64, -1i64, 9223372036854775807i64]) echo("{{from_be_bytes(to_be_bytes(number, 8), 0, 8)}} {{from_le_bytes(to_le_bytes(number, 8), 0, 8)}}");
+    echo("{{hex(float_to_be_bytes(1.5))}} {{float_from_be_bytes(float_to_be_bytes(-0.1), 0, 8)}} {{float_from_le_bytes(float_to_le_bytes(2.25), 0, 8)}}");
+    echo("{{float_from_le_bytes(from_list([0, 0, 192, 63]), 0, 4)}}");
+    fails(fn() -> null {{ to_be_bytes(256i64, 1); }});
+    fails(fn() -> null {{ to_be_bytes(-129i64, 1); }});
+    fails(fn() -> null {{ to_be_bytes(1i64, 9); }});
+    fails(fn() -> null {{ from_be_bytes(data, 2, 4); }});
+    fails(fn() -> null {{ from_be_bytes(data, -1, 4); }});
+    fails(fn() -> null {{ float_from_be_bytes(data, 0, 3); }});
+    return 0;
+}}"#
+    );
+    assert_eq!(
+        lines(&source),
+        [
+            "00000102 02010000 ff ffffff",
+            "66051 197121 255",
+            "0 0",
+            "-1 -1",
+            "9223372036854775807 9223372036854775807",
+            "3ff8000000000000 -0.1 2.25",
+            "1.5",
+            "the number needs more bytes",
+            "the number needs more bytes",
+            "a number takes 1 to 8 bytes",
+            "there is no number at this place",
+            "there is no number at this place",
+            "a float takes 4 or 8 bytes",
+        ]
+    );
+}

@@ -602,6 +602,14 @@ fn standard_native_source(name: &str) -> Option<&'static str> {
              export function join(parts: list<bytes>) -> bytes { return host_bytes_join(parts); }\n\
              export function xor(data: bytes, key: bytes) -> bytes { return host_bytes_xor(data, key); }\n\
              export function to_base64(data: bytes) -> string { return host_bytes_to_base64(data, false); }\n\
+             export function to_be_bytes(value: i64, size: i32) -> bytes { return host_bytes_of_i64(value, size, false); }\n\
+             export function to_le_bytes(value: i64, size: i32) -> bytes { return host_bytes_of_i64(value, size, true); }\n\
+             export function from_be_bytes(data: bytes, start: i32, size: i32) -> i64 { return host_bytes_to_i64(data, start, size, false); }\n\
+             export function from_le_bytes(data: bytes, start: i32, size: i32) -> i64 { return host_bytes_to_i64(data, start, size, true); }\n\
+             export function float_to_be_bytes(value: float) -> bytes { return host_bytes_of_float(value, false); }\n\
+             export function float_to_le_bytes(value: float) -> bytes { return host_bytes_of_float(value, true); }\n\
+             export function float_from_be_bytes(data: bytes, start: i32, size: i32) -> float { return host_bytes_to_float(data, start, size, false); }\n\
+             export function float_from_le_bytes(data: bytes, start: i32, size: i32) -> float { return host_bytes_to_float(data, start, size, true); }\n\
              export function from_base64(text: string) -> Option<bytes> { let result: tuple<bytes, bool> = host_bytes_from_base64(text, false); if (!result[1]) return None; return Some(result[0]); }\n\
              export function to_base64url(data: bytes) -> string { return host_bytes_to_base64(data, true); }\n\
              export function from_base64url(text: string) -> Option<bytes> { let result: tuple<bytes, bool> = host_bytes_from_base64(text, true); if (!result[1]) return None; return Some(result[0]); }",

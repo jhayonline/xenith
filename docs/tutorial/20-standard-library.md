@@ -298,6 +298,12 @@ adding them with `+` one after another. `xor(data, key)` combines each byte with
 from the start again when the key ends. That hides data, and doesn't protect it.
 
 ```xenith
+Protocols and file formats have numbers in them. `to_be_bytes(value, size)` writes an `i64` as 1
+to 8 bytes with the largest part first, and `to_le_bytes` with the smallest first.
+`from_be_bytes(data, start, size)` and `from_le_bytes` read one, without a sign unless it has all
+8 bytes. For floats there are `float_to_be_bytes(value)`, `float_from_be_bytes(data, start, size)`
+and the same two with `le`.
+
 grab { from_bytes } from "std::text";
 
 function main() -> i32 {
