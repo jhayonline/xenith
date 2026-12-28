@@ -61,7 +61,7 @@ fn left_out_fields_take_their_defaults() {
 #[test]
 fn a_field_without_a_default_is_still_required() {
     let found = errors("struct Config { name: string, gaps: i32 = 4 } fn main() -> i32 { let c: Config = Config { gaps: 1 }; return 0; }");
-    assert!(found.iter().any(|m| m == "missing field `name`"), "{found:?}");
+    assert!(found.iter().any(|m| m == "missing field `name`: it has no default"), "{found:?}");
 }
 
 #[test]
@@ -107,4 +107,39 @@ fn a_nested_literal_of_the_same_struct_gets_its_defaults() {
         "struct Node { value: i32 = 1, kids: list<Node> = [] } fn main() -> i32 { let root: Node = Node { kids: [Node { value: 5 }, Node {}] }; return root.value + root.kids[0].value + root.kids[1].value + len(root.kids[0].kids); }",
     );
     assert_eq!(output.status.code(), Some(7));
+}
+
+#[test]
+fn a_spread_shows_that_the_rest_are_defaults() {
+    let output = run(r#"
+    struct Size { width: i32 = 3, height: i32 = 4 }
+    struct Pair<T> { first: T, second: i32 = 2 }
+    struct Window { title: string, size: Size = {}, tags: list<string> = ["a"] }
+    fn area(size: Size) -> i32 { return size.width * size.height; }
+    fn main() -> i32 {
+        let window = Window { title: "x", ..Default::default() };
+        let all = Size { ..Default::default() };
+        let pair = Pair<string> { first: "p", ..Default::default(), };
+        let nested = Window { title: "y", size: { width: 5, ..Default::default() }, ..Default::default() };
+        echo("{window.title} {area(window.size)} {len(window.tags)} {area(all)} {pair.first}{pair.second}");
+        echo("{area(nested.size)} {area({ ..Default::default() })}");
+        return 0;
+    }"#);
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "x 12 1 12 p2\n20 12\n");
+}
+
+#[test]
+fn a_spread_fills_in_nothing_without_a_default() {
+    let found = errors("struct A { name: string, size: i32 = 1 } fn main() -> i32 { let a = A { ..Default::default() }; return 0; }");
+    assert_eq!(found, ["missing field `name`: it has no default"]);
+}
+
+#[test]
+fn a_spread_is_last_and_only_of_defaults() {
+    let message = |literal: &str| {
+        let source = format!("struct A {{ x: i32 = 1, y: i32 = 2 }} fn main() -> i32 {{ let other = A {{}}; let a = A {{ {literal} }}; return 0; }}");
+        parse(Path::new("main.xen"), &source).err().unwrap()[0].message.clone()
+    };
+    assert!(message("..Default::default(), x: 1").contains("has to be the last part"));
+    assert!(message("x: 1, ..other").contains("only `..Default::default()`"));
 }
