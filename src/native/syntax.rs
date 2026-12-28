@@ -550,6 +550,11 @@ struct Parser {
     waits: bool,
 }
 /// What is wrong when a statement or declaration has no `;`.
+pub const MATCH_ON_VALUE: &str = "`match` is for the variants of an enum, not for texts, numbers or bools";
+/// A text, a number or a bool, as opposed to a name.
+fn is_plain_value(token: &str) -> bool {
+    matches!(token, "true" | "false" | "-") || token.starts_with(|first: char| first == '"' || first.is_ascii_digit())
+}
 pub const MISSING_SEMICOLON: &str = "expected `;`";
 /// What is wrong when a condition isn't in parentheses.
 pub const LET_AS_BODY: &str =
@@ -890,12 +895,19 @@ impl Parser {
         Ok(names)
     }
     fn program(&mut self) -> Result<Program, Vec<Diagnostic>> {
+        let mut errors = vec![];
+        // An error that ends the reading must not hide those before it.
+        self.declarations(&mut errors).map_err(|mut last| {
+            errors.append(&mut last);
+            errors
+        })
+    }
+    fn declarations(&mut self, errors: &mut Vec<Diagnostic>) -> Result<Program, Vec<Diagnostic>> {
         let mut functions = vec![];
         let mut structs = vec![];
         let mut enums = vec![];
         let mut constants = vec![];
         let mut imports = vec![];
-        let mut errors = vec![];
         while self.i < self.tokens.len() {
             if self.peek() == Some("grab") {
                 self.take();
@@ -1233,7 +1245,7 @@ impl Parser {
                 linked: false,
             })
         } else {
-            Err(errors)
+            Err(std::mem::take(errors))
         }
     }
     fn synchronize_statement(&mut self) {
@@ -1258,9 +1270,16 @@ impl Parser {
             self.take();
         }
     }
+    /// Whether a function without a name is next. That is a value, and no declaration.
+    fn at_closure(&self) -> bool {
+        let at = self.i + usize::from(self.peek() == Some("async"));
+        let token = |at: usize| self.tokens.get(at).map(String::as_str);
+        token(at) == Some("fn") && token(at + 1) == Some("(")
+    }
     fn synchronize_top_level(&mut self) {
-        while !matches!(self.peek(), Some("async" | "fn" | "function" | "struct" | "enum" | "const" | "export" | "external"))
-            && self.peek().is_some()
+        while self.peek().is_some()
+            && (self.at_closure()
+                || !matches!(self.peek(), Some("async" | "fn" | "function" | "struct" | "enum" | "const" | "export" | "external")))
         {
             self.take();
         }
@@ -1867,6 +1886,9 @@ impl Parser {
                     self.take();
                     (None, None, None)
                 } else {
+                    if self.peek().is_some_and(is_plain_value) {
+                        return Err(vec![Diagnostic::at(MATCH_ON_VALUE, self.location())]);
+                    }
                     let mut enum_name = self.identifier("enum name")?;
                     let mut type_arguments = Vec::new();
                     if self.peek() == Some("<") {

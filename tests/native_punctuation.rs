@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use xenith::native::syntax::{parse, parse_recovering, MISSING_PARENTHESES, MISSING_SEMICOLON};
+use xenith::native::syntax::{parse, parse_recovering, MATCH_ON_VALUE, MISSING_PARENTHESES, MISSING_SEMICOLON};
 
 /// The message of each error, and the source it points at.
 fn errors(source: &str) -> Vec<(String, &str)> {
@@ -151,4 +151,21 @@ fn bytes_literals_read_escapes_like_text() {
     let program = parse(Path::new("main.xen"), source).unwrap();
     let text = format!("{:?}", program.functions[0].body);
     assert!(text.contains(r#"Bytes("a\r\n\"b\\""#), "{text}");
+}
+
+#[test]
+fn a_match_on_values_is_explained_despite_closures_after_it() {
+    for (value, case) in [("name", "\"a\""), ("3", "3"), ("true", "true")] {
+        let source = format!(
+            "function main() -> i32 {{\n    let first = fn(name: string) -> i32 => match {value} {{\n        {case} => 1\n        _ => 2\n    }};\n    let second = fn(name: string) -> string => name;\n    let third = async fn(name: string) -> string => name;\n    return 0;\n}}\n"
+        );
+        assert_eq!(errors(&source), [(MATCH_ON_VALUE.to_owned(), case)]);
+    }
+}
+
+#[test]
+fn a_later_function_is_still_checked_after_an_error() {
+    let source = "function one() -> i32 {\n    let = 3;\n    let next = fn(a: i32) -> i32 => a;\n    return 0;\n}\nfunction 2() -> i32 { return 0; }\n";
+    let found = errors(source);
+    assert!(found.iter().any(|(_, at)| *at == "="), "{found:?}");
 }

@@ -617,6 +617,11 @@ pub fn diagnostic_help(message: &str) -> Option<(&'static str, Option<&'static s
             "native closures copy captured values when they are created, so mutable captures would become stale",
             Some("capture an immutable value, or pass the changing value as a function argument"),
         ))
+    } else if message == super::syntax::MATCH_ON_VALUE {
+        Some((
+            "each case of a `match` names a variant, or is `_`",
+            Some("compare with `if` and `else if`, or look the value up in a map"),
+        ))
     } else if message == "division by zero" {
         Some((
             "the divisor is known to be zero",
