@@ -219,6 +219,28 @@ function first<T>(items: list<T>) -> T {
 }
 ```
 
+A struct or enum can have type parameters too, and any type can take their place, also one
+of your own. What a function needs to know comes from its arguments:
+
+```xenith
+struct Page<T> {
+    items: list<T>,
+    number: i32 = 1
+}
+
+function next<T>(page: Page<T>, items: list<T>) -> Page<T> {
+    return Page<T> { items: items, number: page.number + 1 };
+}
+
+function main() -> i32 {
+    let users: Page<User> = Page<User> { items: [User { name: "Ama" }] };
+    let more = users.next([User { name: "Kofi" }]);
+
+    echo("{more.number} {more.items[0].name}");
+    return 0;
+}
+```
+
 Where the arguments don't show a type, it comes from what the result is for: the type of a
 variable, a parameter, a field or the function's own result.
 
