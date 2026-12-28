@@ -301,6 +301,7 @@ pub(super) const STANDARD_MODULES: &[(&str, &str)] = &[
     ("outcome", "results that can be a failure"),
     ("process", "subprocess execution"),
     ("random", "random numbers and bytes"),
+    ("shared", "numbers and messages that all workers share"),
     ("task", "running several things at a time"),
     ("text", "splitting, searching and changing text"),
     ("time", "clocks and sleeping"),
@@ -532,6 +533,14 @@ fn standard_native_source(name: &str) -> Option<&'static str> {
              export function from_base64(text: string) -> Option<bytes> { let result: tuple<bytes, bool> = host_bytes_from_base64(text, false); if (!result[1]) return None; return Some(result[0]); }\n\
              export function to_base64url(data: bytes) -> string { return host_bytes_to_base64(data, true); }\n\
              export function from_base64url(text: string) -> Option<bytes> { let result: tuple<bytes, bool> = host_bytes_from_base64(text, true); if (!result[1]) return None; return Some(result[0]); }",
+        ),
+        "shared" => Some(
+            "export function get(name: string) -> i64 { return host_shared_get(name); }\n\
+             export function replace(name: string, expected: i64, value: i64, keep_ms: i64) -> bool { return host_shared_replace(name, expected, value, keep_ms); }\n\
+             export function serial() -> i64 { return host_shared_serial(); }\n\
+             export function publish(channel: string, data: bytes) -> null { return host_shared_publish(channel, data); }\n\
+             export function position() -> i64 { return host_shared_position(); }\n\
+             export function next(channel: string, position: i64) -> tuple<bytes, i64> { return host_shared_next(channel, position); }",
         ),
         "task" => Some(
             "export function spawn(work: fn() -> null) -> i64 { return host_task_spawn(work); }\n\

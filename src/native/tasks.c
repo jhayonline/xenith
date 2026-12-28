@@ -505,6 +505,10 @@ void xenith_host_task_wait_for_stop(void) {
     }
     while (!xenith_stop_began) xenith_wait_socket(xenith_stop_pipe[0], 0, -1);
 }
+// In shared.c.
+static int xenith_shared_before(int64_t count);
+static void xenith_shared_in(int64_t number);
+static void xenith_shared_ended(pid_t pid);
 // Ends a worker when the process that started it is gone, however that ended.
 static void *xenith_watch_parent(void *argument) { char byte; ssize_t count; do { count = read((int)(intptr_t)argument, &byte, 1); } while (count > 0 || (count < 0 && errno == EINTR)); _exit(1); return NULL; }
 void xenith_host_task_workers(int64_t count, int64_t *out) {
@@ -512,7 +516,7 @@ void xenith_host_task_workers(int64_t count, int64_t *out) {
     if (count < 1 || count > 1024) { xenith_raise("the number of workers must be from 1 to 1024", "XEN300", "Task Error"); return; }
     if (xenith_task_count || xenith_helpers) { xenith_raise("start the workers before any task", "XEN300", "Task Error"); return; }
     int alive[2]; pid_t *workers = calloc((size_t)count, sizeof(pid_t)); int64_t *started = calloc((size_t)count, sizeof(int64_t));
-    if (!workers || !started || pipe(alive)) { free(workers); free(started); xenith_raise("unable to start the workers", "XEN300", "Task Error"); return; }
+    if (!workers || !started || !xenith_shared_before(count) || pipe(alive)) { free(workers); free(started); xenith_raise("unable to start the workers", "XEN300", "Task Error"); return; }
     fcntl(alive[0], F_SETFD, FD_CLOEXEC); fcntl(alive[1], F_SETFD, FD_CLOEXEC);
     fflush(NULL);
     const int signals[] = {SIGINT, SIGTERM, SIGHUP}; struct sigaction stop, before[3]; memset(&stop, 0, sizeof(stop)); stop.sa_handler = xenith_ask_to_stop; sigemptyset(&stop.sa_mask);
@@ -538,7 +542,7 @@ void xenith_host_task_workers(int64_t count, int64_t *out) {
                 if (xenith_events >= 0) { close(xenith_events); xenith_events = -1; }
                 if (xenith_helper_done[0] >= 0) { close(xenith_helper_done[0]); close(xenith_helper_done[1]); xenith_helper_done[0] = xenith_helper_done[1] = -1; }
                 pthread_t thread; if (!pthread_create(&thread, NULL, xenith_watch_parent, (void *)(intptr_t)alive[0])) pthread_detach(thread);
-                out[0] = i + 1; return;
+                xenith_shared_in(i); out[0] = i + 1; return;
             }
             started[i] = now;
             if (pid < 0) { fprintf(stderr, "Xenith: unable to start worker %lld: %s\n", (long long)i + 1, strerror(errno)); wait = 1000000000; continue; }
@@ -553,7 +557,7 @@ void xenith_host_task_workers(int64_t count, int64_t *out) {
             if (workers[i] <= 0) continue;
             do { pid = waitpid(workers[i], &status, WNOHANG); } while (pid < 0 && errno == EINTR);
             if (pid != workers[i]) continue;
-            running--; workers[i] = 0;
+            xenith_shared_ended(pid); running--; workers[i] = 0;
             // One that is done stays done. One that failed is started again.
             if (WIFEXITED(status) && WEXITSTATUS(status) == 0) workers[i] = -1;
             else if (!xenith_asked_to_stop) fprintf(stderr, "Xenith: worker %lld ended with %s %d, starting it again\n", (long long)i + 1, WIFSIGNALED(status) ? "signal" : "status", WIFSIGNALED(status) ? WTERMSIG(status) : WEXITSTATUS(status));
