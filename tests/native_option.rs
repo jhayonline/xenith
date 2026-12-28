@@ -183,7 +183,7 @@ fn arms_give_generic_functions_the_type_of_their_binding() {
         return Some(Todo { id: id });
     }
 
-    function encode<T>(value: T) -> string { return json_encode(value); }
+    function encode<T>(value: T) -> string { return serialize(value); }
 
     function show(answer: Answer) -> string {
         return match answer {

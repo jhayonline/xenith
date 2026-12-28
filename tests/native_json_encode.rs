@@ -1,4 +1,4 @@
-//! `json_encode(value)` and `std::json` `encode`: any value whose type has a
+//! `serialize(value)` and `std::json` `encode`: any value whose type has a
 //! JSON form becomes a JSON document, with field names as keys.
 
 use std::{fs, path::Path, process::Command};
@@ -45,7 +45,7 @@ fn a_config_encodes_with_field_names_as_keys() {
             binds: [Bind { mods: "SUPER", key: "1", action: Action::Workspace(1) }, Bind { mods: "SUPER", key: "H", action: Action::MoveFocus(Dir::Left) }, Bind { mods: "SUPER", key: "Q", action: Action::Close }],
             rules: [Rule { app: "Finder" }, Rule { app: "Safari", title: Some("Downloads"), float: true }]
         };
-        echo(json_encode(config));
+        echo(serialize(config));
         return 0;
     }"##);
     let value: serde_json::Value = serde_json::from_str(stdout.trim_end()).unwrap();
@@ -77,12 +77,12 @@ fn scalars_lists_maps_and_optional_values_encode() {
         let something: Option<i32> = Some(4);
         let scores: map<string, i64> = {"a": 1};
         let tree: Node = Node { name: "root", kids: [Node { name: "leaf" }] };
-        echo(json_encode(nothing));
-        echo(json_encode(something));
-        echo(json_encode(scores));
-        echo(json_encode(tree));
-        echo(json_encode("tab\there"));
-        echo(json_encode(true));
+        echo(serialize(nothing));
+        echo(serialize(something));
+        echo(serialize(scores));
+        echo(serialize(tree));
+        echo(serialize("tab\there"));
+        echo(serialize(true));
         return 0;
     }"#);
     let lines: Vec<serde_json::Value> = stdout
@@ -99,11 +99,11 @@ fn scalars_lists_maps_and_optional_values_encode() {
 
 #[test]
 fn types_without_a_json_form_are_reported() {
-    let found = errors(r#"fn main() -> i32 { let data: bytes = bytes("x"); echo(json_encode(data)); return 0; }"#);
+    let found = errors(r#"fn main() -> i32 { let data: bytes = bytes("x"); echo(serialize(data)); return 0; }"#);
     assert!(found.iter().any(|m| m.contains("cannot encode `bytes` as JSON: bytes have no JSON form")), "{found:?}");
-    let found = errors("fn main() -> i32 { let m: map<i32, i32> = {1: 2}; echo(json_encode(m)); return 0; }");
+    let found = errors("fn main() -> i32 { let m: map<i32, i32> = {1: 2}; echo(serialize(m)); return 0; }");
     assert!(found.iter().any(|m| m.contains("JSON object keys are strings")), "{found:?}");
-    let found = errors("enum Shape { Rect(i32, i32) } fn main() -> i32 { echo(json_encode(Shape::Rect(1, 2))); return 0; }");
+    let found = errors("enum Shape { Rect(i32, i32) } fn main() -> i32 { echo(serialize(Shape::Rect(1, 2))); return 0; }");
     assert!(found.iter().any(|m| m.contains("variant `Rect` holds several values")), "{found:?}");
 }
 
@@ -130,4 +130,14 @@ function main() -> i32 {
     link_host(&object, &executable).unwrap();
     let output = Command::new(executable).output().unwrap();
     assert_eq!(String::from_utf8_lossy(&output.stdout), "{\"inner\":4,\"outer\":10}\n");
+}
+
+#[test]
+fn the_names_until_0_8_9_still_work() {
+    let output = run(r#"
+    fn main() -> i32 {
+        echo(json_encode(json_decode<list<i32>>("[1, 2]")));
+        return 0;
+    }"#);
+    assert_eq!(output, "[1,2]\n");
 }

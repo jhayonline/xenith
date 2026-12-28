@@ -399,8 +399,8 @@ fn check_with_stats(
         });
     }
     // Generate the helpers checked code asked for, as Xenith source: a JSON
-    // encoder for each type json_encode is given, a decoder for each that
-    // json_decode makes, and a concatenation for each element type `+` joins lists of. They are checked like any other
+    // encoder for each type serialize is given, a decoder for each that
+    // deserialize makes, and a concatenation for each element type `+` joins lists of. They are checked like any other
     // function, then the calls and operators are pointed at them.
     let encode_calls = JSON_ENCODE_CALLS.with(|calls| std::mem::take(&mut *calls.borrow_mut()));
     let decode_calls = JSON_DECODE_CALLS.with(|calls| std::mem::take(&mut *calls.borrow_mut()));
@@ -914,11 +914,14 @@ thread_local! {
 }
 
 /// Whether the compiler itself provides a function or type of this name.
+/// `json_encode` and `json_decode` are the names that `serialize` and `deserialize` had until
+/// 0.8.9. Programs that use them still compile.
 pub(super) fn is_builtin(name: &str) -> bool {
     matches!(
         name,
         "echo" | "len" | "append" | "remove" | "contains" | "map" | "filter" | "find" | "reduce"
-            | "flat_map" | "range" | "json_encode" | "json_decode" | "fields_decode"
+            | "flat_map" | "range" | "serialize" | "deserialize" | "json_encode" | "json_decode"
+            | "fields_decode"
             | "bytes" | "string" | "Error"
     ) || conversion(name).is_some()
         || host_result(name).is_some()
@@ -1013,7 +1016,8 @@ fn infer_generic_expr(
             signatures
             .get(name)
             .map(|s| s.result.clone())
-            .or_else(|| type_arguments.first().filter(|_| matches!(name, "json_decode" | "fields_decode")).cloned())
+            .or_else(|| type_arguments.first().filter(|_| matches!(name, "deserialize" | "json_decode" | "fields_decode")).cloned())
+            .or_else(|| matches!(name, "serialize" | "json_encode").then_some(Type::String))
             .or_else(|| conversion(name))
             .or_else(|| host_result(name))
             .or_else(|| {
@@ -3888,7 +3892,7 @@ fn expr(
                 name
             };
             // Those of generic functions are gone by now.
-            if !type_arguments.is_empty() && (!matches!(name.as_str(), "json_decode" | "fields_decode") || signatures.contains_key(name)) {
+            if !type_arguments.is_empty() && (!matches!(name.as_str(), "deserialize" | "json_decode" | "fields_decode") || signatures.contains_key(name)) {
                 errors.push(Diagnostic {
                     message: format!("`{name}` takes no type arguments"),
                     span: None,
@@ -3981,10 +3985,10 @@ fn expr(
                 }
                 return Some(Type::I32);
             }
-            if name == "json_encode" && !signatures.contains_key(name) {
+            if matches!(name.as_str(), "serialize" | "json_encode") && !signatures.contains_key(name) {
                 if arguments.len() != 1 {
                     errors.push(Diagnostic {
-                        message: "json_encode takes one value".into(),
+                        message: format!("{name} takes one value"),
                         span: None,
                     });
                     return Some(Type::String);
@@ -4010,10 +4014,10 @@ fn expr(
                 }
                 return Some(Type::String);
             }
-            if name == "json_decode" && !signatures.contains_key(name) {
+            if matches!(name.as_str(), "deserialize" | "json_decode") && !signatures.contains_key(name) {
                 let [ty] = type_arguments.as_slice() else {
                     errors.push(Diagnostic {
-                        message: "json_decode needs the type to make, as in `json_decode<User>(text)`".into(),
+                        message: format!("{name} needs the type to make, as in `{name}<User>(text)`"),
                         span: arguments.first().and_then(expression_span),
                     });
                     return None;
@@ -4024,7 +4028,7 @@ fn expr(
                 };
                 if given != Some(Type::String) {
                     errors.push(Diagnostic {
-                        message: "json_decode takes one string".into(),
+                        message: format!("{name} takes one string"),
                         span: arguments.first().and_then(expression_span),
                     });
                 }
@@ -5701,12 +5705,12 @@ fn field_value_type(
 }
 
 thread_local! {
-    /// `json_encode(value)` calls the checker accepted, by node address, with
+    /// `serialize(value)` calls the checker accepted, by node address, with
     /// the type each one encodes. check_with_stats generates an encoder for
     /// each type and points the calls at them.
     static JSON_ENCODE_CALLS: std::cell::RefCell<HashMap<usize, Type>> =
         std::cell::RefCell::new(HashMap::new());
-    /// The same for `json_decode<T>(text)`, with the type that each one makes.
+    /// The same for `deserialize<T>(text)`, with the type that each one makes.
     static JSON_DECODE_CALLS: std::cell::RefCell<HashMap<usize, Type>> =
         std::cell::RefCell::new(HashMap::new());
     /// The same for `fields_decode<T>(fields)`.

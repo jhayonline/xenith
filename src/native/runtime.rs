@@ -1294,7 +1294,7 @@ void xenith_host_fs_modified(const unsigned char *path, int64_t length, int64_t 
 #endif
     out[0] = (int64_t)changed.tv_sec * 1000 + changed.tv_nsec / 1000000;
 }
-// json_decode<T>: one strict pass over the text makes an index of its values, as bytes that
+// deserialize<T>: one strict pass over the text makes an index of its values, as bytes that
 // the program owns, and the decoders that check.rs writes read values through that. The
 // children of a value are after it, and `next` skips all of them. In an object, each key is
 // a string and its value is the node after it.

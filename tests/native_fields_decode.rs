@@ -42,7 +42,7 @@ function read<T>(fields: map<string, list<string>>) -> T {{
 }}
 function attempt(fields: map<string, list<string>>) -> string {{
     try {{
-        return json_encode(read<Order>(fields));
+        return serialize(read<Order>(fields));
     }} catch (error) {{
         return error.message;
     }}
@@ -124,7 +124,7 @@ fn json_stays_strict() {
 }
 function main() -> i32 {
     try {
-        let user = json_decode<User>("{{\"age\":\"30\"}}");
+        let user = deserialize<User>("{{\"age\":\"30\"}}");
     } catch (error) {
         echo(error.message);
     }

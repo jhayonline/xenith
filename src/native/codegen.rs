@@ -1068,7 +1068,7 @@ fn error_function(
     })
 }
 
-/// Whether check.rs wrote this function for `json_decode` or `fields_decode`. An error in one happens where the
+/// Whether check.rs wrote this function for `deserialize` or `fields_decode`. An error in one happens where the
 /// program called that, not in source that nobody can see.
 fn is_decoder(name: &str) -> bool {
     ["__json_decode_", "__json_read_", "__fields_decode_"].iter().any(|start| name.starts_with(start))

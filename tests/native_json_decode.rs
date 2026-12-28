@@ -1,4 +1,4 @@
-//! `json_decode<T>(text)`: a JSON document becomes a value of `T`, or an error that says
+//! `deserialize<T>(text)`: a JSON document becomes a value of `T`, or an error that says
 //! what doesn't fit and where. Also the types written in a call, `name<T>(...)`.
 
 use std::{fs, path::Path, process::Command};
@@ -35,7 +35,7 @@ grab {{ split }} from "std::text";
 {types}
 function attempt(line: string) -> string {{
     try {{
-        return json_encode(json_decode<{wanted}>(line));
+        return serialize(deserialize<{wanted}>(line));
     }} catch (error) {{
         return "{{error.code}} {{error.message}}";
     }}
@@ -189,7 +189,7 @@ function nested(depth: i32) -> string {
 function depth_of(node: Node) -> i32 { return len(node.kids) == 0 ? 1 : 1 + depth_of(node.kids[0]); }
 function attempt(depth: i32) -> null {
     try {
-        echo("{depth_of(json_decode<Node>(nested(depth)))}");
+        echo("{depth_of(deserialize<Node>(nested(depth)))}");
     } catch (error) {
         echo(error.message);
     }
@@ -210,18 +210,18 @@ fn a_generic_function_passes_its_type_on() {
     let module = r#"
 export struct Pair { left: i32, right: i32 = 7 }
 export struct Body { text: string }
-export function read<T>(body: Body) -> T { return json_decode<T>(body.text); }
+export function read<T>(body: Body) -> T { return deserialize<T>(body.text); }
 export function swapped(text: string) -> Pair {
-    let pair = json_decode<Pair>(text);
+    let pair = deserialize<Pair>(text);
     return Pair { left: pair.right, right: pair.left };
 }
-export function count<T>(text: string) -> i32 { return len(json_decode<list<T>>(text)); }
+export function count<T>(text: string) -> i32 { return len(deserialize<list<T>>(text)); }
 "#;
     let source = r#"grab { read, Body, Pair, count } from "module";
 grab * as other from "module";
 struct Local { name: string }
-function show<T>(value: T) -> string { return json_encode(value); }
-function second<A, B>(text: string) -> B { return json_decode<tuple<A, B>>(text)[1]; }
+function show<T>(value: T) -> string { return serialize(value); }
+function second<A, B>(text: string) -> B { return deserialize<tuple<A, B>>(text)[1]; }
 function pick(first: bool, last: bool) -> string { return "{first} {last}"; }
 struct Point { x: i32 }
 function main() -> i32 {
@@ -233,7 +233,7 @@ function main() -> i32 {
     echo("{count<Local>(items)}");
     echo(second<i32, string>("[1,\"two\"]"));
     echo(show(other.swapped(body.text)));
-    echo("{body.text.json_decode<Local>().name}");
+    echo("{body.text.deserialize<Local>().name}");
     let point = Point { x: 1 };
     let b = 2;
     let c = 3;
@@ -250,9 +250,9 @@ function main() -> i32 {
 
 #[test]
 fn a_function_of_the_program_named_json_decode_comes_first() {
-    let source = r#"function json_decode(text: string) -> i32 { return len(text); }
+    let source = r#"function deserialize(text: string) -> i32 { return len(text); }
 function main() -> i32 {
-    let size = json_decode("abc");
+    let size = deserialize("abc");
     echo("{size}");
     return 0;
 }
@@ -266,13 +266,13 @@ fn mistakes_are_reported() {
         let found = errors(&format!("struct A {{ x: i32 }} {source}"));
         assert!(found.iter().any(|error| error.contains(message)), "{source}: {found:?}");
     };
-    has("fn main() -> i32 { let a = json_decode(\"1\"); return 0; }", "json_decode needs the type to make");
-    has("fn main() -> i32 { let a = json_decode<A, A>(\"1\"); return 0; }", "json_decode needs the type to make");
-    has("fn main() -> i32 { let a = json_decode<A>(1); return 0; }", "json_decode takes one string");
-    has("fn main() -> i32 { let a = json_decode<A>(); return 0; }", "json_decode takes one string");
-    has("fn main() -> i32 { let a = json_decode<bytes>(\"1\"); return 0; }", "cannot decode `bytes` from JSON: bytes have no JSON form");
-    has("fn main() -> i32 { let a = json_decode<map<i32, i32>>(\"1\"); return 0; }", "JSON object keys are strings");
-    has("fn main() -> i32 { let a = json_decode<Nope>(\"1\"); return 0; }", "`Nope` is not a known type");
+    has("fn main() -> i32 { let a = deserialize(\"1\"); return 0; }", "deserialize needs the type to make");
+    has("fn main() -> i32 { let a = deserialize<A, A>(\"1\"); return 0; }", "deserialize needs the type to make");
+    has("fn main() -> i32 { let a = deserialize<A>(1); return 0; }", "deserialize takes one string");
+    has("fn main() -> i32 { let a = deserialize<A>(); return 0; }", "deserialize takes one string");
+    has("fn main() -> i32 { let a = deserialize<bytes>(\"1\"); return 0; }", "cannot decode `bytes` from JSON: bytes have no JSON form");
+    has("fn main() -> i32 { let a = deserialize<map<i32, i32>>(\"1\"); return 0; }", "JSON object keys are strings");
+    has("fn main() -> i32 { let a = deserialize<Nope>(\"1\"); return 0; }", "`Nope` is not a known type");
     has("fn f(x: i32) -> i32 { return x; } fn main() -> i32 { return f<i32>(1); }", "`f` takes no type arguments");
     has("fn f<T>(x: T) -> T { return x; } fn main() -> i32 { return f<i32, i32>(1); }", "`f` has 1 type parameter, but is given 2");
     has("fn f<T>(x: T) -> T { return x; } fn main() -> i32 { return f<string>(1); }", "argument 1");
@@ -285,7 +285,7 @@ fn mistakes_are_reported() {
 fn an_error_nobody_catches_points_at_the_call() {
     let directory = tempfile::tempdir().unwrap();
     let main = directory.path().join("main.xen");
-    let source = "struct A { x: i32 }\nfunction main() -> i32 {\n    let text = \"[]\";\n    let a = json_decode<A>(text);\n    return a.x;\n}\n";
+    let source = "struct A { x: i32 }\nfunction main() -> i32 {\n    let text = \"[]\";\n    let a = deserialize<A>(text);\n    return a.x;\n}\n";
     fs::write(&main, source).unwrap();
     let (program, _) = load_program(&main).unwrap();
     let object = directory.path().join("main.o");

@@ -148,7 +148,7 @@ fn types_of_a_module_go_by_its_name() {
     prints(
         "one 4 one 1 one 7 true\n",
         ["grab * as one from \"one\";", "grab { LIMIT } from \"two\";"],
-        "struct Held {\n    items: list<one.Item> = []\n}\nfunction first(held: Held) -> one.Item { return held.items[0]; }\nfunction less(a: bool, b: bool) -> bool { return a && b; }\nfunction main() -> i32 {\n    let held = Held { items: [one.Item { a: 4 }] };\n    let maybe: Option<one.Item> = Some(one.make());\n    let kept = match maybe { Some(item) => item.show() None => \"none\" };\n    let read = json_decode<one.Item>(\"{{\\\"a\\\": 7}}\");\n    let a = 1;\n    echo(first(held).show() + \" \" + kept + \" \" + read.show() + \" {less(a < read.a, read.a > (LIMIT))}\");\n    return 0;\n}",
+        "struct Held {\n    items: list<one.Item> = []\n}\nfunction first(held: Held) -> one.Item { return held.items[0]; }\nfunction less(a: bool, b: bool) -> bool { return a && b; }\nfunction main() -> i32 {\n    let held = Held { items: [one.Item { a: 4 }] };\n    let maybe: Option<one.Item> = Some(one.make());\n    let kept = match maybe { Some(item) => item.show() None => \"none\" };\n    let read = deserialize<one.Item>(\"{{\\\"a\\\": 7}}\");\n    let a = 1;\n    echo(first(held).show() + \" \" + kept + \" \" + read.show() + \" {less(a < read.a, read.a > (LIMIT))}\");\n    return 0;\n}",
         &[("one", ONE), ("two", TWO)],
     );
 }

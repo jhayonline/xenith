@@ -263,7 +263,7 @@ fn mistakes_are_explained() {
     assert_eq!(main("await plain();"), "nothing to `await`: `plain` isn't an `async` function, and gives a `i32`");
     assert_eq!(main("let one = 1; await one;"), "nothing to `await`: this is a `i32`, not a task");
     assert_eq!(main("let same = load() == load();"), "a `Task<User>` can't be compared: `await` its result first");
-    assert!(main("json_encode(load());").contains("a task has no JSON form"));
+    assert!(main("serialize(load());").contains("a task has no JSON form"));
     assert!(main("let task = async load();").starts_with("`async` belongs before `function` or `fn`"));
 
     let outside = "`await` can only be used in an `async function` or an `async fn`";
