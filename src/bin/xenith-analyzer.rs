@@ -569,6 +569,37 @@ fn insertion_fix(uri: &Url, source: &str, tokens: &[analyzer::NameToken], diagno
     }))
 }
 
+/// Makes a key that looks like a field a text, or the value of the variable.
+fn key_fixes(uri: &Url, source: &str, tokens: &[analyzer::NameToken], diagnostic: &Diagnostic) -> Vec<CodeActionOrCommand> {
+    let start = diagnostic.range.start;
+    let Some(token) = tokens.iter().find(|token| analyzer::range(source, token.span).start == start) else {
+        return Vec::new();
+    };
+    let name = &token.text;
+    [
+        (format!("Use the text `\"{name}\"` as the key"), format!("\"{name}\"")),
+        (format!("Use the value of `{name}` as the key"), format!("({name})")),
+    ]
+    .into_iter()
+    .map(|(title, new_text)| {
+        let edit = TextEdit {
+            range: analyzer::range(source, token.span),
+            new_text,
+        };
+        CodeActionOrCommand::CodeAction(CodeAction {
+            title,
+            kind: Some(CodeActionKind::QUICKFIX),
+            diagnostics: Some(vec![diagnostic.clone()]),
+            edit: Some(WorkspaceEdit {
+                changes: Some(HashMap::from([(uri.clone(), vec![edit])])),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+    })
+    .collect()
+}
+
 /// Imports a name that the file uses without having it.
 fn import_fix(
     uri: &Url,
@@ -1248,6 +1279,10 @@ impl LanguageServer for Backend {
                 continue;
             }
             let first_line = diagnostic.message.lines().next().unwrap_or_default();
+            if first_line.contains("` is written like a field, but this is a map") {
+                actions.extend(key_fixes(&uri, &source, &tokens, &diagnostic));
+                continue;
+            }
             let missing = xenith::native::error::missing_name(first_line)
                 .map(|name| name.rsplit("__").next().unwrap_or(name));
             if let Some(name) = missing {
@@ -1388,6 +1423,29 @@ mod tests {
         assert_eq!(
             added,
             [(28, "(".into()), (32, ")".into()), (45, ";".into())]
+        );
+    }
+
+    #[test]
+    fn a_bare_key_can_become_a_text_or_a_value() {
+        let source = "function main() -> i32 { let name = \"a\"; let ages = { name: 1 }; return 0; }";
+        let uri = Url::parse("file:///main.xen").unwrap();
+        let program = syntax::parse(Path::new("main.xen"), source).unwrap();
+        let error = xenith::native::check::check(&program).unwrap_err().into_iter().next().unwrap();
+        let fixed: Vec<_> = key_fixes(&uri, source, &analyzer::lex(source), &to_lsp(source, error))
+            .into_iter()
+            .map(|action| {
+                let CodeActionOrCommand::CodeAction(action) = action else {
+                    unreachable!()
+                };
+                let edit = action.edit.unwrap().changes.unwrap().remove(&uri).unwrap().remove(0);
+                let (start, end) = (edit.range.start.character as usize, edit.range.end.character as usize);
+                format!("{}{}{}", &source[..start], edit.new_text, &source[end..])
+            })
+            .collect();
+        assert_eq!(
+            fixed,
+            [source.replace("{ name:", "{ \"name\":"), source.replace("{ name:", "{ (name):")]
         );
     }
 
