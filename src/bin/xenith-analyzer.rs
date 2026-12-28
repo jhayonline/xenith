@@ -861,6 +861,17 @@ impl LanguageServer for Backend {
         } else {
             Vec::new()
         };
+        // `User::`, where only what belongs to the type can follow.
+        let type_receiver = match before.as_slice() {
+            [.., ty, first, second] if first.text == ":" && second.text == ":" => Some(ty.text.as_str()),
+            _ => None,
+        };
+        if let Some(ty) = type_receiver.filter(|_| interpolated.is_none()) {
+            let members = self.workspace.read().await.type_members(&path, ty);
+            if !members.is_empty() {
+                return Ok(Some(CompletionResponse::Array(completion_items(members, &prefix, replacement, &[]))));
+            }
+        }
         let mut candidates = analyzer::completion_words(&analysis);
         let scoped =
             self.workspace
@@ -894,6 +905,7 @@ impl LanguageServer for Backend {
             if type_context {
                 return *kind == CompletionItemKind::TYPE_PARAMETER
                     || *kind == CompletionItemKind::STRUCT
+                    || *kind == CompletionItemKind::INTERFACE
                     || *kind == CompletionItemKind::ENUM;
             }
             if *kind != CompletionItemKind::VARIABLE {

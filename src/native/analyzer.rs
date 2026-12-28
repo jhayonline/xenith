@@ -12,6 +12,7 @@ use std::{
 
 use tower_lsp::lsp_types::*;
 
+use super::generics;
 use super::syntax::{self, Enum, Function, Program, Span, Struct, Type};
 
 #[derive(Clone, Debug)]
@@ -554,6 +555,13 @@ impl WorkspaceIndex {
         match (pattern, actual) {
             (Type::Generic(_), _) => true,
             (Type::Named(pattern), Type::Named(actual)) => {
+                let (pattern, patterns) = generics::parts(pattern).unwrap_or((pattern, Vec::new()));
+                let (actual, actuals) = generics::parts(actual).unwrap_or((actual, Vec::new()));
+                if patterns.len() != actuals.len()
+                    || !patterns.iter().zip(&actuals).all(|(pattern, actual)| same(pattern, actual))
+                {
+                    return false;
+                }
                 match (self.declared_type(owner, pattern), self.declared_type(module, actual)) {
                     (Some((left, pattern)), Some((right, actual))) => {
                         left.path == right.path && pattern == actual
@@ -580,7 +588,17 @@ impl WorkspaceIndex {
     fn type_owners<'a>(&'a self, module: &'a IndexedModule, ty: &Type) -> Vec<&'a IndexedModule> {
         match ty {
             Type::Named(name) => {
-                self.declared_type(module, name).map(|(owner, _)| owner).into_iter().collect()
+                let mut owners = Vec::new();
+                if let Some((owner, name)) = self.declared_type(module, name) {
+                    owners.push(owner);
+                    // The functions next to the aliases that its fields use are its own too.
+                    let structure = owner.program.iter().flat_map(|program| &program.structs).find(|item| item.name == name);
+                    let fields = structure.iter().flat_map(|structure| &structure.fields);
+                    owners.extend(fields.filter_map(|field| Some(self.alias(owner, &field.ty)?.0)));
+                }
+                let arguments = generics::parts(name).map(|(_, arguments)| arguments).unwrap_or_default();
+                owners.extend(arguments.iter().flat_map(|argument| self.type_owners(module, argument)));
+                owners
             }
             Type::List(element) | Type::Task(element) => self.type_owners(module, element),
             Type::Map(_, value) => self.type_owners(module, value),
@@ -591,18 +609,188 @@ impl WorkspaceIndex {
         }
     }
 
+    /// The alias that `ty` is written with, and the module that declares it.
+    fn alias<'a>(
+        &'a self,
+        module: &'a IndexedModule,
+        ty: &Type,
+    ) -> Option<(&'a IndexedModule, &'a syntax::Alias)> {
+        let Type::Named(name) = ty else { return None };
+        let name = generics::base(name);
+        let declared = |module: &'a IndexedModule, name: &str| {
+            let aliases = module.program.iter().flat_map(|program| &program.aliases);
+            Some((module, aliases.into_iter().find(|alias| alias.name == name)?))
+        };
+        declared(module, name).or_else(|| {
+            module.imports.iter().find_map(|import| {
+                let binding = import.names.iter().find(|binding| binding.local == name);
+                let original = match binding {
+                    Some(binding) => binding.original.as_str(),
+                    None => name.strip_prefix(import.namespace.as_ref()?)?.strip_prefix("__")?,
+                };
+                let (owner, name) = self.offered(module, &import.path, original, 0)?;
+                declared(owner, &name)
+            })
+        })
+    }
+
+    /// The type that `ty` stands for, with everything as `module` sees it.
+    fn without_alias(&self, module: &IndexedModule, ty: &Type, depth: usize) -> Type {
+        let Some((owner, alias)) = self.alias(module, ty).filter(|_| depth < 16) else {
+            return ty.clone();
+        };
+        let arguments = match ty {
+            Type::Named(name) => generics::parts(name).map(|(_, arguments)| arguments),
+            _ => None,
+        };
+        let arguments = alias.type_params.iter().cloned().zip(arguments.unwrap_or_default()).collect();
+        let target = generics::substitute(&self.seen_from(module, owner, &alias.target), &arguments);
+        let Some(wanted) = &alias.field else {
+            return self.without_alias(module, &target, depth + 1);
+        };
+        let field = || {
+            let Type::Named(name) = &target else { return None };
+            let (declares, name) = self.declared_type(module, name)?;
+            let (_, wanted) = self.alias(owner, wanted)?;
+            let structure = declares.program.as_ref()?.structs.iter().find(|item| item.name == name)?;
+            let field = structure.fields.iter().find(|field| {
+                self.alias(declares, &field.ty).is_some_and(|(_, alias)| std::ptr::eq(alias, wanted))
+            })?;
+            Some(self.seen_from(module, declares, &self.without_alias(declares, &field.ty, depth + 1)))
+        };
+        field().unwrap_or(target)
+    }
+
+    /// What the field of a value of type `ty` holds.
+    fn field_of(&self, module: &IndexedModule, ty: &Type, field: &str) -> Option<Type> {
+        let Type::Named(name) = ty else { return None };
+        let (owner, actual) = self.declared_type(module, name)?;
+        let structure = owner.program.as_ref()?.structs.iter().find(|item| item.name == actual)?;
+        let field = structure.fields.iter().find(|item| item.name == field)?;
+        let arguments = generics::parts(name).map(|(_, arguments)| arguments).unwrap_or_default();
+        let arguments = structure.type_params.iter().cloned().zip(arguments).collect();
+        let field = self.seen_from(module, owner, &self.without_alias(owner, &field.ty, 0));
+        Some(generics::substitute(&field, &arguments))
+    }
+
+    /// What a call returns, as `module` sees it. `given` are the types of the first arguments.
+    fn result_of(
+        &self,
+        module: &IndexedModule,
+        owner: &IndexedModule,
+        function: &Function,
+        given: &[Type],
+        mut known: HashMap<String, Type>,
+    ) -> Type {
+        for (parameter, actual) in function.params.iter().zip(given) {
+            infer_generic_type(&self.seen_from(module, owner, &parameter.ty), actual, &mut known);
+        }
+        generics::substitute(&self.seen_from(module, owner, &called_result(function)), &known)
+    }
+
+    /// The function that `ty::name(...)` calls, and whether it is a generic one, which gets
+    /// the type as its first type argument. The compiler chooses the same way.
+    fn function_of_type<'a>(
+        &'a self,
+        module: &'a IndexedModule,
+        ty: &str,
+        name: &str,
+    ) -> Option<(&'a IndexedModule, &'a Function, bool)> {
+        if let Some((owner, declared)) = self.declared_type(module, ty) {
+            let member = format!("{declared}::{name}");
+            let mut functions = owner.program.iter().flat_map(|program| &program.functions);
+            let own = owner.path == module.path;
+            if let Some(function) = functions.find(|item| item.name == member && (item.exported || own)) {
+                return Some((owner, function, false));
+            }
+        }
+        let owners = self.type_owners(module, &Type::Named(ty.to_owned()));
+        let candidates = owners.into_iter().filter_map(|owner| Some((owner, function_in(owner, name)?)));
+        let (owner, function) = self
+            .function_named(module, name)
+            .into_iter()
+            .chain(candidates)
+            .find(|(_, function)| !function.type_params.is_empty())?;
+        Some((owner, function, true))
+    }
+
+    /// The name of the type in `Name::member`, for the token `member`.
+    fn type_before<'a>(module: &'a IndexedModule, index: usize) -> Option<&'a str> {
+        let tokens = &module.analysis.tokens;
+        let text = |back: usize| Some(tokens.get(index.checked_sub(back)?)?.text.as_str());
+        (text(1)? == ":" && text(2)? == ":").then(|| text(3)).flatten()
+    }
+
+    /// What can follow `ty::`, for completion.
+    pub fn type_members(&self, path: &Path, ty: &str) -> Vec<(String, String, CompletionItemKind)> {
+        let Some(module) = self.modules.get(&canonical_or_original(path)) else {
+            return Vec::new();
+        };
+        let mut items = Vec::new();
+        if let Some((owner, name)) = self.declared_type(module, ty)
+            && let Some(program) = &owner.program
+        {
+            let variants = program.enums.iter().filter(|item| item.name == name).flat_map(|item| &item.variants);
+            items.extend(variants.map(|variant| {
+                (variant.name.clone(), variant_detail(&name, variant), CompletionItemKind::ENUM_MEMBER)
+            }));
+            let fields = program.structs.iter().filter(|item| item.name == name).flat_map(|item| &item.fields);
+            items.extend(fields.map(|field| {
+                let holds = display_type(&self.without_alias(owner, &field.ty, 0));
+                (field.name.clone(), format!("Field<{name}, {holds}>"), CompletionItemKind::FIELD)
+            }));
+            let visible = program.functions.iter().filter(|item| item.exported || owner.path == module.path);
+            let own = visible.filter_map(|function| {
+                let member = function.name.strip_prefix(&name)?.strip_prefix("::")?;
+                Some((member.to_owned(), function_detail(function), CompletionItemKind::FUNCTION))
+            });
+            items.extend(own);
+        }
+        // Generic functions that need to be told the type. The others are methods.
+        let functions = std::iter::once(module)
+            .chain(self.type_owners(module, &Type::Named(ty.to_owned())))
+            .filter_map(|owner| Some((owner, owner.program.as_ref()?)))
+            .flat_map(|(owner, program)| {
+                program.functions.iter().filter(move |item| item.exported || owner.path == module.path)
+            });
+        let imported = module
+            .imports
+            .iter()
+            .flat_map(|import| &import.names)
+            .filter_map(|name| Some(self.function_named(module, &name.local)?.1));
+        for function in functions.chain(imported) {
+            let Some(first) = function.type_params.first() else { continue };
+            let known = HashMap::from([(first.clone(), Type::Null)]);
+            let told = function.params.iter().all(|item| generics::substitute(&item.ty, &known) == item.ty);
+            if told && !function.name.contains("::") {
+                items.push((function.name.clone(), function_detail(function), CompletionItemKind::FUNCTION));
+            }
+        }
+        items.sort_by(|left, right| left.0.cmp(&right.0));
+        items.dedup_by(|left, right| left.0 == right.0);
+        items
+    }
+
     /// `ty`, as written in `owner`, in a way that means the same in `module`, which may
     /// not have a name for it.
     fn seen_from(&self, module: &IndexedModule, owner: &IndexedModule, ty: &Type) -> Type {
         let inner = |ty: &Type| Box::new(self.seen_from(module, owner, ty));
         match ty {
-            Type::Named(_) if self.same_type(owner, ty, module, ty) => ty.clone(),
-            Type::Named(name) => match self.declared_type(owner, name) {
-                Some((declares, name)) => {
-                    Type::Named(format!("{name}{DECLARED_IN}{}", declares.path.display()))
+            Type::Named(name) => {
+                let (base, arguments) = generics::parts(name).unwrap_or((name, Vec::new()));
+                let here = Type::Named(base.to_owned());
+                let base = match self.declared_type(owner, base) {
+                    Some((declares, name)) if !self.same_type(owner, &here, module, &here) => {
+                        format!("{name}{DECLARED_IN}{}", declares.path.display())
+                    }
+                    _ => base.to_owned(),
+                };
+                if arguments.is_empty() {
+                    return Type::Named(base);
                 }
-                None => ty.clone(),
-            },
+                let arguments: Vec<_> = arguments.iter().map(|argument| *inner(argument)).collect();
+                Type::Named(generics::applied(&base, &arguments))
+            }
             Type::List(element) => Type::List(inner(element)),
             Type::Task(result) => Type::Task(inner(result)),
             Type::Map(key, value) => Type::Map(inner(key), inner(value)),
@@ -656,7 +844,7 @@ impl WorkspaceIndex {
                 .map(|field| {
                     (
                         field.name.clone(),
-                        analyzer_type(&field.ty),
+                        analyzer_type(&self.field_of(module, &Type::Named(type_name.clone()), &field.name).unwrap_or(field.ty.clone())),
                         CompletionItemKind::FIELD,
                     )
                 })
@@ -671,8 +859,12 @@ impl WorkspaceIndex {
             .filter(|symbol| {
                 matches!(
                     symbol.kind,
-                    SymbolKind::FUNCTION | SymbolKind::STRUCT | SymbolKind::ENUM | SymbolKind::CONSTANT
-                )
+                    SymbolKind::FUNCTION
+                        | SymbolKind::STRUCT
+                        | SymbolKind::ENUM
+                        | SymbolKind::CONSTANT
+                        | SymbolKind::INTERFACE
+                ) && !is_type_function(symbol)
             })
             .map(|symbol| {
                 (
@@ -815,6 +1007,20 @@ impl WorkspaceIndex {
                 }
             }
         }
+        if let Some(ty) = Self::type_before(module, index) {
+            let called = module.analysis.tokens.get(index + 1).is_some_and(|next| next.text == "(");
+            if !called && let Some((owner, name)) = self.declared_type(module, ty) {
+                return self.field_id(owner, &name, &token.text);
+            }
+            let (owner, function, _) = self.function_of_type(module, ty, &token.text)?;
+            let detail = function_detail(function);
+            let declaration = owner
+                .analysis
+                .symbols
+                .iter()
+                .find(|symbol| symbol.kind == SymbolKind::FUNCTION && symbol.detail == detail)?;
+            return Some(symbol_id(owner, declaration));
+        }
         if let Some(symbol) = module.analysis.definition(&token.text, token.span.start) {
             if symbol.name == token.text && symbol.span == token.span {
                 return Some(symbol_id(module, symbol));
@@ -860,7 +1066,9 @@ impl WorkspaceIndex {
                                 | SymbolKind::STRUCT
                                 | SymbolKind::ENUM
                                 | SymbolKind::CONSTANT
+                                | SymbolKind::INTERFACE
                         )
+                        && !is_type_function(symbol)
                 })
             })
             .map(|symbol| symbol_id(module, symbol))
@@ -918,6 +1126,10 @@ impl WorkspaceIndex {
                         .constants
                         .iter()
                         .any(|item| item.name == name && item.exported),
+                    SymbolKind::INTERFACE => program
+                        .aliases
+                        .iter()
+                        .any(|item| item.name == name && item.exported),
                     _ => false,
                 }
         })?;
@@ -933,7 +1145,7 @@ impl WorkspaceIndex {
         if let Some(symbol) = module.analysis.definition(name, offset) {
             if matches!(
                 symbol.kind,
-                SymbolKind::FUNCTION | SymbolKind::STRUCT | SymbolKind::ENUM | SymbolKind::CONSTANT
+                SymbolKind::FUNCTION | SymbolKind::STRUCT | SymbolKind::ENUM | SymbolKind::CONSTANT | SymbolKind::INTERFACE
             ) {
                 return Some(symbol_id(module, symbol));
             }
@@ -1011,6 +1223,7 @@ impl WorkspaceIndex {
                     || program.enums.iter().any(|item| item.name == name)
             })
         };
+        let name = generics::base(name);
         if let Some((name, path)) = name.split_once(DECLARED_IN) {
             return Some((self.modules.get(Path::new(path))?, name.to_owned()));
         }
@@ -1627,11 +1840,30 @@ fn exports(program: &Program, name: &str) -> bool {
         || program.structs.iter().any(|item| item.name == name && item.exported)
         || program.enums.iter().any(|item| item.name == name && item.exported)
         || program.constants.iter().any(|item| item.name == name && item.exported)
+        || program.aliases.iter().any(|item| item.name == name && item.exported)
+}
+
+/// Whether a symbol is a function such as `User::new`, which isn't known by its name alone.
+fn is_type_function(symbol: &Symbol) -> bool {
+    symbol.kind == SymbolKind::FUNCTION
+        && symbol.detail.split('(').next().is_some_and(|before| before.contains("::"))
+}
+
+pub fn alias_detail(alias: &syntax::Alias) -> String {
+    let generics = match alias.type_params.as_slice() {
+        [] => String::new(),
+        names => format!("<{}>", names.join(", ")),
+    };
+    let field = alias.field.iter().map(|field| format!("::{}", display_type(field))).collect::<String>();
+    format!("type {}{generics} = {}{field}", alias.name, display_type(&alias.target))
 }
 
 fn exported_items(program: &Program) -> Vec<(String, String, CompletionItemKind)> {
     let mut items = Vec::new();
-    for function in program.functions.iter().filter(|item| item.exported) {
+    for alias in program.aliases.iter().filter(|item| item.exported) {
+        items.push((alias.name.clone(), alias_detail(alias), CompletionItemKind::INTERFACE));
+    }
+    for function in program.functions.iter().filter(|item| item.exported && !item.name.contains("::")) {
         items.push((
             function.name.clone(),
             function_detail(function),
@@ -2026,6 +2258,12 @@ fn infer_receiver_type(
         let callee = opening_parenthesis(tokens, index)?.checked_sub(1)?;
         let name = &tokens[callee].text;
         if callee < 2 || tokens[callee - 1].text != "." {
+            if let Some(ty) = WorkspaceIndex::type_before(module, callee) {
+                let (owner, function, generic) = workspace.function_of_type(module, ty, name)?;
+                let first = function.type_params.first().filter(|_| generic);
+                let known = first.map(|first| (first.clone(), Type::Named(ty.to_owned())));
+                return Some(workspace.result_of(module, owner, function, &[], known.into_iter().collect()));
+            }
             let (owner, function) = workspace.function_named(module, name)?;
             if !function.type_params.is_empty() {
                 return None;
@@ -2041,16 +2279,16 @@ fn infer_receiver_type(
         }
         let receiver = infer_receiver_type(workspace, module, callee - 2, offset, depth + 1)?;
         let (owner, function) = workspace.method(module, &receiver, name)?;
-        return Some(workspace.seen_from(module, owner, &called_result(function)));
+        return Some(workspace.result_of(module, owner, function, &[receiver], HashMap::new()));
     }
     if index >= 2 && tokens[index - 1].text == "." {
         let base_type = infer_receiver_type(workspace, module, index - 2, offset, depth + 1)?;
-        let Type::Named(type_name) = base_type else {
-            return None;
-        };
-        let (owner, actual_type) = workspace.declared_type(module, &type_name)?;
-        let ty = field_type(owner, &actual_type, &token.text)?;
-        return Some(workspace.seen_from(module, owner, &ty));
+        return workspace.field_of(module, &base_type, &token.text);
+    }
+    if let Some(ty) = WorkspaceIndex::type_before(module, index) {
+        let ty = Type::Named(ty.to_owned());
+        let holds = workspace.field_of(module, &ty, &token.text)?;
+        return Some(Type::Named(generics::applied(super::names::FIELD, &[ty, holds])));
     }
     infer_variable_type(module, &token.text, offset, Some(workspace))
 }
@@ -2080,19 +2318,6 @@ fn opening_parenthesis(tokens: &[NameToken], close: usize) -> Option<usize> {
         }
         depth == 0
     })
-}
-
-fn field_type(module: &IndexedModule, type_name: &str, field_name: &str) -> Option<Type> {
-    module
-        .program
-        .as_ref()?
-        .structs
-        .iter()
-        .find(|structure| structure.name == type_name)?
-        .fields
-        .iter()
-        .find(|field| field.name == field_name)
-        .map(|field| field.ty.clone())
 }
 
 fn token_is_struct_literal_field(tokens: &[NameToken], index: usize) -> bool {
@@ -2246,7 +2471,7 @@ fn infer_expression_type(
                 return None;
             }
         }
-        return Some(substitute_inferred_type(
+        return Some(generics::substitute(
             &called_result(&called_function),
             &substitutions,
         ));
@@ -2261,12 +2486,7 @@ fn infer_expression_type(
         let mut member = index + 1;
         while tokens.get(member).is_some_and(|next| next.text == ".") {
             let name = tokens.get(member + 1)?;
-            let Type::Named(type_name) = ty else {
-                return None;
-            };
-            let workspace = workspace?;
-            let (owner, actual_type) = workspace.declared_type(module, &type_name)?;
-            ty = field_type(owner, &actual_type, &name.text)?;
+            ty = workspace?.field_of(module, &ty, &name.text)?;
             member += 2;
         }
         return Some(ty);
@@ -2287,6 +2507,19 @@ fn infer_generic_type(
     substitutions: &mut HashMap<String, Type>,
 ) -> bool {
     match (pattern, actual) {
+        (Type::Named(pattern), Type::Named(actual)) => {
+            match (generics::parts(pattern), generics::parts(actual)) {
+                (Some((pattern, patterns)), Some((actual, actuals))) => {
+                    pattern == actual
+                        && patterns.len() == actuals.len()
+                        && patterns
+                            .iter()
+                            .zip(&actuals)
+                            .all(|(pattern, actual)| infer_generic_type(pattern, actual, substitutions))
+                }
+                _ => pattern == actual,
+            }
+        }
         (Type::Generic(name), actual) => {
             if let Some(existing) = substitutions.get(name) {
                 existing == actual
@@ -2318,39 +2551,6 @@ fn infer_generic_type(
                 && infer_generic_type(pattern_result, actual_result, substitutions)
         }
         _ => pattern == actual,
-    }
-}
-
-fn substitute_inferred_type(ty: &Type, substitutions: &HashMap<String, Type>) -> Type {
-    match ty {
-        Type::Generic(name) => substitutions
-            .get(name)
-            .cloned()
-            .unwrap_or_else(|| ty.clone()),
-        Type::List(element) => {
-            Type::List(Box::new(substitute_inferred_type(element, substitutions)))
-        }
-        Type::Task(result) => {
-            Type::Task(Box::new(substitute_inferred_type(result, substitutions)))
-        }
-        Type::Map(key, value) => Type::Map(
-            Box::new(substitute_inferred_type(key, substitutions)),
-            Box::new(substitute_inferred_type(value, substitutions)),
-        ),
-        Type::Tuple(elements) => Type::Tuple(
-            elements
-                .iter()
-                .map(|element| substitute_inferred_type(element, substitutions))
-                .collect(),
-        ),
-        Type::Function(parameters, result) => Type::Function(
-            parameters
-                .iter()
-                .map(|parameter| substitute_inferred_type(parameter, substitutions))
-                .collect(),
-            Box::new(substitute_inferred_type(result, substitutions)),
-        ),
-        _ => ty.clone(),
     }
 }
 
@@ -2744,6 +2944,25 @@ fn index_program(program: &Program, tokens: &[NameToken], source: &str) -> Analy
         }
     }
 
+    for alias in &program.aliases {
+        let detail = alias_detail(alias);
+        symbols.push(Symbol {
+            name: alias.name.clone(),
+            detail: detail.clone(),
+            kind: SymbolKind::INTERFACE,
+            span: alias.span,
+            full_span: alias.span,
+        });
+        document_symbols.push(document_symbol(
+            alias.name.clone(),
+            detail,
+            SymbolKind::INTERFACE,
+            alias.span,
+            alias.span,
+            Vec::new(),
+        ));
+    }
+
     for constant in &program.constants {
         let detail = constant_detail(constant);
         symbols.push(Symbol {
@@ -2770,7 +2989,7 @@ fn index_program(program: &Program, tokens: &[NameToken], source: &str) -> Analy
             let full_span = function_span(tokens, function.span.start, source.len());
             let detail = function_detail(function);
             symbols.push(Symbol {
-                name: function.name.clone(),
+                name: function.name.rsplit("::").next().unwrap_or(&function.name).to_owned(),
                 detail: detail.clone(),
                 kind: SymbolKind::FUNCTION,
                 span: name_span,
@@ -3006,11 +3225,24 @@ pub fn display_type(ty: &Type) -> String {
                 .join(", "),
             display_type(result)
         ),
-        Type::Named(name) | Type::Generic(name) => name.clone(),
+        Type::Named(name) | Type::Generic(name) => match generics::parts(name) {
+            Some((base, arguments)) => {
+                let arguments = arguments.iter().map(display_type).collect::<Vec<_>>().join(", ");
+                format!("{base}<{arguments}>")
+            }
+            None => name.clone(),
+        },
     }
 }
 
 fn name_after(tokens: &[NameToken], keyword: &str, name: &str, start: usize) -> Option<Span> {
+    if let Some((ty, name)) = name.split_once("::") {
+        let found = tokens.windows(5).find(|five| {
+            five[0].span.start >= start
+                && five.iter().map(|token| token.text.as_str()).eq([keyword, ty, ":", ":", name])
+        });
+        return found.map(|five| five[4].span);
+    }
     tokens
         .windows(2)
         .find(|pair| pair[0].text == keyword && pair[0].span.start >= start && pair[1].text == name)
@@ -3262,6 +3494,7 @@ pub fn completion_words(analysis: &Analysis) -> Vec<(String, String, CompletionI
         ),
         ("struct", "struct declaration", CompletionItemKind::KEYWORD),
         ("enum", "enum declaration", CompletionItemKind::KEYWORD),
+        ("type", "another name for a type", CompletionItemKind::KEYWORD),
         ("let", "local binding", CompletionItemKind::KEYWORD),
         ("mut", "mutable binding", CompletionItemKind::KEYWORD),
         ("if", "conditional", CompletionItemKind::KEYWORD),
@@ -3387,6 +3620,8 @@ fn completion_kind(kind: SymbolKind) -> CompletionItemKind {
         CompletionItemKind::VARIABLE
     } else if kind == SymbolKind::CONSTANT {
         CompletionItemKind::CONSTANT
+    } else if kind == SymbolKind::INTERFACE {
+        CompletionItemKind::INTERFACE
     } else {
         CompletionItemKind::TEXT
     }
@@ -3831,6 +4066,45 @@ mod tests {
         };
         assert_eq!(names("request", "request."), ["path", "query", "run"]);
         assert_eq!(names("app", "echo(app."), ["last", "add"]);
+    }
+
+    #[test]
+    fn members_of_a_type_are_known() {
+        let orm = "export type Key<T> = T;\nexport type BelongsTo<T> = T::Key;\nexport struct Select<T> {\n    limit: i32\n}\nexport struct Condition<T> {\n    sql: string\n}\nexport function find<T>() -> Select<T> { return Select<T> { limit: 1 }; }\nexport function filter<T>(query: Select<T>, condition: Condition<T>) -> Select<T> { return query; }\nexport function eq<T, V>(field: Field<T, V>, value: V) -> Condition<T> { return Condition<T> { sql: field.name }; }\nexport async function all<T>(query: Select<T>) -> list<T> { return []; }\n";
+        let main = "grab { Key, BelongsTo } from \"orm\";\nstruct User {\n    id: Key<i64>,\n    name: string\n}\nstruct Post {\n    user_id: BelongsTo<User>\n}\nfunction User::new(name: string) -> User { return User { id: 1, name: name }; }\nfunction main() -> i32 {\n    let query = User::find().filter(User::name.eq(\"Ama\"));\n    User::new(\"Ama\").name.len();\n    let post = Post { user_id: 1 };\n    echo(post.user_id);\n    return 0;\n}\n";
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("xenith.toml"), "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2028\"\n").unwrap();
+        fs::create_dir_all(root.path().join("src")).unwrap();
+        fs::write(root.path().join("src/orm.xen"), orm).unwrap();
+        let path = root.path().join("src/main.xen");
+        fs::write(&path, main).unwrap();
+        let index = WorkspaceIndex::from_roots(&[root.path().to_owned()], &HashMap::new());
+
+        let declared = |text: &str| {
+            let offset = main.find(text).unwrap() + text.rfind([':', '.']).unwrap() + 1;
+            let id = index.symbol_at(&path, offset).unwrap_or_else(|| panic!("{text}"));
+            index.definition(&id).unwrap().1.detail.clone()
+        };
+        assert!(declared("User::find").starts_with("function find<T>("));
+        assert!(declared("find().filter").starts_with("function filter<T>("));
+        assert!(declared("name.eq").starts_with("function eq<T, V>("));
+        assert_eq!(declared("(User::name"), "name: string");
+        assert_eq!(declared("    User::new"), "function User::new(name: string) -> User");
+        assert_eq!(declared("(\"Ama\").name"), "name: string");
+
+        let members = index.type_members(&path, "User");
+        let names: Vec<_> = members.iter().map(|(name, _, _)| name.as_str()).collect();
+        assert_eq!(names, ["find", "id", "name", "new"]);
+        assert_eq!(members[1].1, "Field<User, i64>");
+        let offered = |receiver: &str, before: &str| -> Vec<(String, String)> {
+            let offset = main.find(before).unwrap() + before.len();
+            let items = index.completion_symbols(&path, Some(receiver), offset);
+            items.into_iter().map(|(name, detail, _)| (name, detail)).collect()
+        };
+        let query: Vec<_> = offered(")", "User::find().").into_iter().map(|(name, _)| name).collect();
+        assert_eq!(query, ["limit", "all", "filter"]);
+        assert_eq!(offered("post", "echo(post.")[0], ("user_id".to_owned(), "i64".to_owned()));
+        assert!(index.completion_symbols(&path, None, main.len()).iter().all(|(name, _, _)| name != "new"));
     }
 
     #[test]
