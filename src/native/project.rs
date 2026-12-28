@@ -629,6 +629,16 @@ impl Project {
             target_dir: root.join("target"),
         }
     }
+
+    /// What a package offers to others.
+    pub fn library_path(&self) -> PathBuf {
+        self.root.join("src/lib.xen")
+    }
+
+    /// Whether this is a package for others to use, and not a program.
+    pub fn is_package(&self) -> bool {
+        !self.main_path.is_file() && self.library_path().is_file()
+    }
 }
 /// This compiler's version, as `xenith --version` prints it.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

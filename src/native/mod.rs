@@ -15,7 +15,13 @@ pub mod runtime;
 mod shadow;
 pub mod syntax;
 pub use error::NativeError;
-use std::{collections::HashMap, ffi::OsString, fs, path::PathBuf, process::Command};
+use std::{
+    collections::HashMap,
+    ffi::OsString,
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
 pub struct BuildArtifact {
     /// The program, or the library if there is no `main`.
     pub executable: PathBuf,
@@ -25,38 +31,60 @@ pub struct BuildArtifact {
 pub fn check_project(p: &project::Project) -> Result<check::TypedProgram, NativeError> {
     let (a, paths) = project::load_program(&p.main_path)?;
     let root_source = fs::read_to_string(&p.main_path).map_err(NativeError::io)?;
-    check::check_incremental_with_files(&a, None).map_err(|errors| {
-        let mut entries = vec![(p.main_path.clone(), root_source.clone(), Vec::new())];
-        for located in errors {
-            let mut diagnostic = located.diagnostic;
-            let source_path = located.file.map(PathBuf::from);
-            let is_standard_source = source_path
-                .as_ref()
-                .is_some_and(|path| path.to_string_lossy().starts_with("std::"));
-            let (path, source) = source_path
-                .filter(|path| !is_standard_source && paths.iter().any(|known| known == path))
-                .and_then(|path| fs::read_to_string(&path).ok().map(|source| (path, source)))
-                .unwrap_or_else(|| {
-                    if is_standard_source {
-                        diagnostic.span = None;
-                    }
-                    (p.main_path.clone(), root_source.clone())
-                });
-            if let Some((_, _, diagnostics)) = entries
-                .iter_mut()
-                .find(|(entry_path, _, _)| *entry_path == path)
-            {
-                diagnostics.push(diagnostic);
-            } else {
-                entries.push((path, source, vec![diagnostic]));
-            }
+    check::check_incremental_with_files(&a, None)
+        .map_err(|errors| located_diagnostics(errors, &p.main_path, &root_source, &paths))
+}
+
+/// Checks a package for others to use, which has `src/lib.xen` and no program.
+pub fn check_package(p: &project::Project) -> Result<(), NativeError> {
+    let library = p.library_path();
+    let (a, paths) = project::load_program(&library)?;
+    let source = fs::read_to_string(&library).map_err(NativeError::io)?;
+    let Err(mut errors) = check::check_incremental_with_files(&a, None) else { return Ok(()) };
+    errors.retain(|error| error.diagnostic.message != check::MISSING_MAIN);
+    if errors.is_empty() {
+        return Ok(());
+    }
+    Err(located_diagnostics(errors, &library, &source, &paths))
+}
+
+/// The errors with the file that each one is in.
+fn located_diagnostics(
+    errors: Vec<check::LocatedDiagnostic>,
+    main_path: &Path,
+    root_source: &str,
+    paths: &[PathBuf],
+) -> NativeError {
+    let mut entries = vec![(main_path.to_path_buf(), root_source.to_owned(), Vec::new())];
+    for located in errors {
+        let mut diagnostic = located.diagnostic;
+        let source_path = located.file.map(PathBuf::from);
+        let is_standard_source = source_path
+            .as_ref()
+            .is_some_and(|path| path.to_string_lossy().starts_with("std::"));
+        let (path, source) = source_path
+            .filter(|path| !is_standard_source && paths.iter().any(|known| known == path))
+            .and_then(|path| fs::read_to_string(&path).ok().map(|source| (path, source)))
+            .unwrap_or_else(|| {
+                if is_standard_source {
+                    diagnostic.span = None;
+                }
+                (main_path.to_path_buf(), root_source.to_owned())
+            });
+        if let Some((_, _, diagnostics)) = entries
+            .iter_mut()
+            .find(|(entry_path, _, _)| *entry_path == path)
+        {
+            diagnostics.push(diagnostic);
+        } else {
+            entries.push((path, source, vec![diagnostic]));
         }
-        entries.retain(|(_, _, diagnostics)| !diagnostics.is_empty());
-        for (_, source, diagnostics) in &mut entries {
-            attach_name_spans(source, diagnostics);
-        }
-        NativeError::diagnostics_many(entries)
-    })
+    }
+    entries.retain(|(_, _, diagnostics)| !diagnostics.is_empty());
+    for (_, source, diagnostics) in &mut entries {
+        attach_name_spans(source, diagnostics);
+    }
+    NativeError::diagnostics_many(entries)
 }
 
 fn attach_name_spans(source: &str, diagnostics: &mut [syntax::Diagnostic]) {

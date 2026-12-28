@@ -111,7 +111,14 @@ fn main() {
             let result = env::current_dir()
                 .map_err(NativeError::io)
                 .and_then(|root| native::project::Project::discover(&root))
-                .and_then(|project| native::check_project(&project).map(|_| project));
+                .and_then(|project| {
+                    if project.is_package() {
+                        native::check_package(&project)?;
+                    } else {
+                        native::check_project(&project)?;
+                    }
+                    Ok(project)
+                });
             match (result, format) {
                 (Ok(project), MessageFormat::Human) => {
                     println!("Checked {}", project.root.display())

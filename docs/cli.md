@@ -3,7 +3,7 @@
 | Command | What it does |
 |---|---|
 | `xenith new <name>` | Create a project folder with `xenith.toml` and `src/main.xen` |
-| `xenith check` | Check the project for errors without building |
+| `xenith check` | Check the project, or a package with only `src/lib.xen`, for errors without building |
 | `xenith build` | Build the project's executable |
 | `xenith run [args...]` | Build, then run with the arguments |
 | `xenith doctor` | Check that this machine can build Xenith programs |

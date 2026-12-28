@@ -455,3 +455,20 @@ function main() -> i32 {
     assert_eq!(String::from_utf8_lossy(&output.stdout), "before\nXEN-PROCESS\ntwo words\n");
     assert_eq!(output.status.code(), Some(7));
 }
+
+#[test]
+fn a_package_without_a_program_can_be_checked() {
+    let directory = tempfile::tempdir().unwrap();
+    let source = "export function first<T>(items: list<T>) -> T { return items[0]; }\n";
+    let library = package(directory.path(), "tools", &[], &[("lib.xen", source)]);
+    let checked = xenith(&library, &["check"]);
+    assert!(checked.status.success(), "{}", String::from_utf8_lossy(&checked.stderr));
+
+    let wrong = "grab { half } from \"numbers\";\nexport function none() -> i32 { return half(\"text\"); }\n";
+    let numbers = "export function half(number: i32) -> i32 { return number / 2; }\n";
+    let library = package(directory.path(), "tools", &[], &[("lib.xen", wrong), ("numbers.xen", numbers)]);
+    let checked = xenith(&library, &["check"]);
+    let message = String::from_utf8_lossy(&checked.stderr).into_owned();
+    assert!(!checked.status.success());
+    assert!(message.contains("lib.xen:2:") && !message.contains("exactly one main"), "{message}");
+}
