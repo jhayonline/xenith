@@ -1323,6 +1323,10 @@ impl WorkspaceIndex {
                 if tokens[open].text != "{" {
                     return None;
                 }
+                // The values there aren't those of the fields.
+                if self.values_for_fields(module, open, depth + 1).is_some() {
+                    return None;
+                }
                 let (owner, name) = self.literal_struct(module, open, depth + 1)?;
                 let field = struct_in(owner, &name)?
                     .fields
@@ -1432,6 +1436,67 @@ impl WorkspaceIndex {
         }
     }
 
+    /// The struct whose fields the `{` token `open` gives values for, as a `Fields<User, V>` of
+    /// `std::types` or an alias of it.
+    fn values_for_fields<'a>(
+        &'a self,
+        module: &'a IndexedModule,
+        open: usize,
+        depth: usize,
+    ) -> Option<(&'a IndexedModule, String)> {
+        let (owner, ty) = self.argument_of_method(module, open).or_else(|| {
+            let (owner, ty) = self.expected_type(module, open, depth + 1)?;
+            Some((owner, self.owner_of_values(owner, &ty, 0)?))
+        })?;
+        let Type::Named(name) = ty else { return None };
+        let (owner, name) = self.declared_type(owner, &name)?;
+        struct_in(owner, &name)?;
+        Some((owner, name))
+    }
+
+    /// `T` in `Fields<T, V>`, also behind aliases, for a type written in `module`.
+    fn owner_of_values(&self, module: &IndexedModule, ty: &Type, depth: usize) -> Option<Type> {
+        let Type::Named(name) = ty else { return None };
+        let (base, arguments) = generics::parts(name)?;
+        let binding = module.imports.iter().find_map(|import| {
+            let binding = import.names.iter().find(|binding| binding.local == base)?;
+            Some((import, &binding.original))
+        });
+        if let Some((import, original)) = binding
+            && import.path == "std::types"
+        {
+            return (original == "Fields").then(|| arguments.into_iter().next())?;
+        }
+        if depth > 16 {
+            return None;
+        }
+        let (owner, base) = match binding {
+            Some((import, original)) => self.offered(module, &import.path, original, 0)?,
+            None => (self.modules.get(&module.path)?, base.to_owned()),
+        };
+        let alias = owner.program.as_ref()?.aliases.iter().find(|alias| alias.name == base)?;
+        let known = alias.type_params.iter().cloned().zip(arguments).collect();
+        self.owner_of_values(owner, &generics::substitute(&alias.target, &known), depth + 1)
+    }
+
+    /// The struct of the receiver, where `open` starts an argument of `value.name(...)` that
+    /// takes values for its fields.
+    fn argument_of_method<'a>(&'a self, module: &'a IndexedModule, open: usize) -> Option<TypeIn<'a>> {
+        let tokens = &module.analysis.tokens;
+        let call = enclosing_opener(tokens, open)?;
+        let dot = call.checked_sub(2)?;
+        if tokens[call].text != "(" || tokens[dot].text != "." || !matches!(tokens[open - 1].text.as_str(), "(" | ",") {
+            return None;
+        }
+        let commas = (call + 1..open)
+            .filter(|index| tokens[*index].text == "," && enclosing_opener(tokens, *index) == Some(call))
+            .count();
+        let receiver = infer_receiver_type(self, module, dot.checked_sub(1)?, tokens[dot].span.start, 0)?;
+        let (owner, function) = self.method(module, &receiver, &tokens[call - 1].text)?;
+        let taken = self.owner_of_values(owner, &function.params.get(commas + 1)?.ty, 0)?;
+        (taken == function.params[0].ty && matches!(taken, Type::Generic(_))).then_some((module, receiver))
+    }
+
     /// The struct a literal opening at the `{` token `open` builds, whether it
     /// is named (`General { ... }`) or takes its type from where it stands.
     fn literal_struct<'a>(
@@ -1442,7 +1507,8 @@ impl WorkspaceIndex {
     ) -> Option<(&'a IndexedModule, String)> {
         let tokens = &module.analysis.tokens;
         let (owner, name) = match open.checked_sub(1).map(|index| &tokens[index]) {
-            Some(name) if is_identifier(&name.text) => {
+            // `return { ... }` takes its type from the function.
+            Some(name) if is_identifier(&name.text) && name.text != "return" => {
                 let declaration = open >= 2
                     && matches!(tokens[open - 2].text.as_str(), ">" | "struct" | "enum");
                 if declaration || KEYWORDS.contains(&name.text.as_str()) {
@@ -1455,6 +1521,7 @@ impl WorkspaceIndex {
                 };
                 (module, name)
             }
+            _ if let Some(found) = self.values_for_fields(module, open, depth) => return Some(found),
             _ => match self.expected_type(module, open, depth + 1)? {
                 (owner, Type::Named(name)) => (owner, name),
                 _ => return None,
@@ -1515,7 +1582,8 @@ impl WorkspaceIndex {
                 && matches!(tokens[index - 1].text.as_str(), "{" | ",")
                 && enclosing_opener(tokens, index) == Some(open)
         });
-        if !has_spread && left.iter().any(|field| field.default.is_some()) {
+        let builds = self.values_for_fields(module, open, 0).is_none();
+        if builds && !has_spread && left.iter().any(|field| field.default.is_some()) {
             offered.push((SPREAD.into(), "the defaults of all other fields".into(), CompletionItemKind::SNIPPET));
         }
         Some(offered)
@@ -1746,6 +1814,10 @@ fn enclosing_return_type(tokens: &[NameToken], start: usize) -> Option<Type> {
         if text(at).is_some_and(is_identifier) {
             at += 1;
         }
+        // `function User::new(`
+        if text(at) == Some(":") && text(at + 1) == Some(":") {
+            at += 3;
+        }
         if text(at) != Some("(") {
             continue;
         }
@@ -1823,6 +1895,18 @@ fn parse_type_tokens(tokens: &[NameToken], at: &mut usize) -> Option<Type> {
                 Type::Null
             };
             Type::Function(parameters, Box::new(result))
+        }
+        _ if text(*at) == Some("<") && name.starts_with(char::is_uppercase) => {
+            let mut arguments = Vec::new();
+            while text(*at) != Some(">") {
+                *at += 1;
+                arguments.push(parse_type_tokens(tokens, at)?);
+                if !matches!(text(*at), Some("," | ">")) {
+                    return None;
+                }
+            }
+            *at += 1;
+            Type::Named(generics::applied(&name, &arguments))
         }
         "null" => Type::Null,
         _ if is_identifier(&name) && !KEYWORDS.contains(&name.as_str()) => {
@@ -4143,6 +4227,27 @@ mod tests {
         assert_eq!(query, ["limit", "all", "filter"]);
         assert_eq!(offered("post", "echo(post.")[0], ("user_id".to_owned(), "i64".to_owned()));
         assert!(index.completion_symbols(&path, None, main.len()).iter().all(|(name, _, _)| name != "new"));
+    }
+
+    #[test]
+    fn values_for_fields_offer_the_fields() {
+        let library = "grab { Fields } from \"std::types\";\nexport type Rules<T> = Fields<T, i32>;\nexport function validate<T>(data: T, rules: Rules<T>) -> T { return data; }\n";
+        let main = "grab { validate, Rules } from \"lib\";\nstruct User {\n    name: string,\n    email: string = \"\"\n}\nfunction User::rules() -> Rules<User> {\n    return { name: 1, email: 2 };\n}\nfunction main() -> i32 {\n    let data: User = User { name: \"a\" };\n    let right = data.validate({ email: 3 });\n    return 0;\n}\n";
+        let root = tempfile::tempdir().unwrap();
+        fs::write(root.path().join("lib.xen"), library).unwrap();
+        let path = root.path().join("main.xen");
+        fs::write(&path, main).unwrap();
+        let index = WorkspaceIndex::from_roots(&[root.path().to_owned()], &HashMap::new());
+
+        let offered = |before: &str| -> Vec<String> {
+            let offset = main.find(before).unwrap() + before.len();
+            let fields = index.literal_fields(&path, offset).unwrap_or_else(|| panic!("{before}"));
+            fields.into_iter().map(|field| field.0).collect()
+        };
+        assert_eq!(offered("name: 1, "), ["email"]);
+        assert_eq!(offered("validate({ "), ["name", "email"]);
+        let id = index.symbol_at(&path, main.find("email: 3").unwrap()).unwrap();
+        assert_eq!(index.definition(&id).unwrap().1.detail, "email: string");
     }
 
     #[test]
