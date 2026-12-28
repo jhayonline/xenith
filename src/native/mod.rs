@@ -295,10 +295,8 @@ pub fn build(p: &project::Project) -> Result<BuildArtifact, NativeError> {
             reused: true,
         });
     }
-    let t = check::check(&program).map_err(|mut e| {
-        attach_name_spans(&s, &mut e);
-        NativeError::diagnostics(p.main_path.clone(), s, e)
-    })?;
+    let t = check::check_incremental_with_files(&program, None)
+        .map_err(|errors| located_diagnostics(errors, &p.main_path, &s, &sources))?;
     let o = d.join("main.o.tmp");
     let tmp = d.join(format!("{n}.tmp"));
     codegen::emit_object(&t, &o)?;

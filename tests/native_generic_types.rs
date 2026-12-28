@@ -220,8 +220,12 @@ fn errors_in_another_package_say_its_file() {
     let app = directory.path().join("app");
     let check = |main: &str| {
         fs::write(app.join("src/main.xen"), main).unwrap();
-        let output = Command::new(env!("CARGO_BIN_EXE_xenith")).arg("check").current_dir(&app).output().unwrap();
-        String::from_utf8_lossy(&output.stderr).into_owned()
+        let [checked, run] = ["check", "run"].map(|command| {
+            let output = Command::new(env!("CARGO_BIN_EXE_xenith")).arg(command).current_dir(&app).output().unwrap();
+            String::from_utf8_lossy(&output.stderr).into_owned()
+        });
+        assert_eq!(checked, run);
+        checked
     };
     let errors = check("grab { first } from \"lib\";\nfunction main() -> i32 { return first([\"a\"]); }\n");
     assert!(errors.contains("lib.xen:2:") && errors.contains("return items[0];"), "{errors}");
