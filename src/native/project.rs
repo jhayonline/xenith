@@ -371,7 +371,8 @@ fn standard_native_source(name: &str) -> Option<&'static str> {
             "export struct ProcessOutput { status: i32, stdout: string, stderr: string }\n\
              export struct ProcessError { code: string, message: string, help: string }\n\
              grab { Outcome } from \"std::outcome\";\n\
-             export function run(program: string, arguments: list<string>) -> Outcome<ProcessOutput, ProcessError> { let result: tuple<i32, string, string, string> = process_run(program, arguments); if (len(result[3]) != 0) { return Outcome<ProcessOutput, ProcessError>::Fail(ProcessError { code: \"XEN-PROCESS\", message: result[3], help: \"check that the program exists and can be started\" }); } return Outcome<ProcessOutput, ProcessError>::Pass(ProcessOutput { status: result[0], stdout: result[1], stderr: result[2] }); }",
+             export function run(program: string, arguments: list<string>) -> Outcome<ProcessOutput, ProcessError> { let result: tuple<i32, string, string, string> = process_run(program, arguments); if (len(result[3]) != 0) { return Outcome<ProcessOutput, ProcessError>::Fail(ProcessError { code: \"XEN-PROCESS\", message: result[3], help: \"check that the program exists and can be started\" }); } return Outcome<ProcessOutput, ProcessError>::Pass(ProcessOutput { status: result[0], stdout: result[1], stderr: result[2] }); }\n\
+             export function become(program: string, arguments: list<string>) -> ProcessError { return ProcessError { code: \"XEN-PROCESS\", message: process_become(program, arguments), help: \"check that the program exists and can be started\" }; }",
         ),
         "config" => Some(
             "export function load_config(path: string) -> i64 { return config_load(path); }\n\

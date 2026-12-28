@@ -560,22 +560,27 @@ static int xenith_process_capture(int out_fd, int err_fd, unsigned char **out, i
     return !captures[0].overflow && !captures[1].overflow;
 }
 static void xenith_process_error(unsigned char **error, int64_t *length, const char *message) { xenith_text(message, (int64_t)strlen(message), error, length); }
-void xenith_process_run(const unsigned char *program, int64_t program_len, void *raw, int32_t *status, unsigned char **out, int64_t *out_len, unsigned char **err_out, int64_t *err_len, unsigned char **error, int64_t *error_len) {
-    *status=-1; *out=*err_out=*error=xenith_empty_text; *out_len=*err_len=*error_len=0;
-    if (!program || program_len <= 0 || program_len > INT32_MAX || memchr(program,0,(size_t)program_len)) { xenith_process_error(error,error_len,"invalid subprocess program name"); return; }
-    XenithList *arguments=raw;
-    if (!arguments || arguments->width < 16 || arguments->length < 0) { xenith_process_error(error,error_len,"invalid subprocess argument list"); return; }
-    char *name=malloc((size_t)program_len+1);
+static void xenith_command_free(char **argv) { for (char **word = argv; *word; word++) free(*word); free(argv); }
+// The words of a command as C wants them, or NULL after an error. The first is the program.
+static char **xenith_command(const unsigned char *program, int64_t program_len, XenithList *arguments, unsigned char **error, int64_t *error_len) {
+    if (!program || program_len <= 0 || program_len > INT32_MAX || memchr(program,0,(size_t)program_len)) { xenith_process_error(error,error_len,"invalid subprocess program name"); return NULL; }
+    if (!arguments || arguments->width < 16 || arguments->length < 0) { xenith_process_error(error,error_len,"invalid subprocess argument list"); return NULL; }
     char **argv=calloc((size_t)arguments->length+2,sizeof(char *));
-    if(!name||!argv){free(name);free(argv);xenith_allocation_failure();return;}
-    memcpy(name,program,(size_t)program_len);name[program_len]=0;argv[0]=name;
+    if(!argv||!(argv[0]=malloc((size_t)program_len+1))){free(argv);xenith_allocation_failure();return NULL;}
+    memcpy(argv[0],program,(size_t)program_len);argv[0][program_len]=0;
     int valid=1;
     for(int64_t i=0;i<arguments->length;i++){
         unsigned char *value=NULL;int64_t length=0;memcpy(&value,arguments->data+i*arguments->width,8);memcpy(&length,arguments->data+i*arguments->width+8,8);
         if(length<0||length>INT32_MAX||(!value&&length)||(length&&memchr(value,0,(size_t)length))){valid=0;break;}
         argv[i+1]=malloc((size_t)length+1);if(!argv[i+1]){valid=0;break;}if(length)memcpy(argv[i+1],value,(size_t)length);argv[i+1][length]=0;
     }
-    if(!valid){for(int64_t i=1;i<=arguments->length;i++)free(argv[i]);free(argv);free(name);if(!xenith_error_pending())xenith_process_error(error,error_len,"invalid or unavailable subprocess argument");return;}
+    if(!valid){xenith_command_free(argv);if(!xenith_error_pending())xenith_process_error(error,error_len,"invalid or unavailable subprocess argument");return NULL;}
+    return argv;
+}
+void xenith_process_run(const unsigned char *program, int64_t program_len, void *raw, int32_t *status, unsigned char **out, int64_t *out_len, unsigned char **err_out, int64_t *err_len, unsigned char **error, int64_t *error_len) {
+    *status=-1; *out=*err_out=*error=xenith_empty_text; *out_len=*err_len=*error_len=0;
+    char **argv=xenith_command(program,program_len,raw,error,error_len);
+    if(!argv)return;
     int stdout_pipe[2]={-1,-1},stderr_pipe[2]={-1,-1};
     if(pipe(stdout_pipe)||pipe(stderr_pipe)){if(stdout_pipe[0]>=0){close(stdout_pipe[0]);close(stdout_pipe[1]);}if(stderr_pipe[0]>=0){close(stderr_pipe[0]);close(stderr_pipe[1]);}xenith_process_error(error,error_len,"unable to create subprocess pipes");goto cleanup;}
     posix_spawn_file_actions_t actions;int rc=posix_spawn_file_actions_init(&actions);int actions_ready=rc==0;
@@ -583,7 +588,7 @@ void xenith_process_run(const unsigned char *program, int64_t program_len, void 
     if(!rc)rc=posix_spawn_file_actions_adddup2(&actions,stderr_pipe[1],STDERR_FILENO);
     if(!rc)rc=posix_spawn_file_actions_addclose(&actions,stdout_pipe[0]);
     if(!rc)rc=posix_spawn_file_actions_addclose(&actions,stderr_pipe[0]);
-    pid_t child=-1;if(!rc)rc=posix_spawnp(&child,name,&actions,NULL,argv,environ);
+    pid_t child=-1;if(!rc)rc=posix_spawnp(&child,argv[0],&actions,NULL,argv,environ);
     if(actions_ready)posix_spawn_file_actions_destroy(&actions);
     close(stdout_pipe[1]);close(stderr_pipe[1]);stdout_pipe[1]=stderr_pipe[1]=-1;
     if(rc){close(stdout_pipe[0]);close(stderr_pipe[0]);xenith_process_error(error,error_len,strerror(rc));goto cleanup;}
@@ -595,7 +600,22 @@ void xenith_process_run(const unsigned char *program, int64_t program_len, void 
     *status=WIFEXITED(wait_status)?WEXITSTATUS(wait_status):WIFSIGNALED(wait_status)?128+WTERMSIG(wait_status):-1;
     if(!captured)xenith_process_error(error,error_len,"subprocess output exceeded 64 MiB or could not be read");
 cleanup:
-    for(int64_t i=1;i<=arguments->length;i++)free(argv[i]);free(argv);free(name);
+    xenith_command_free(argv);
+}
+// Puts another program in the place of this one. It only comes back when that fails.
+void xenith_process_become(const unsigned char *program, int64_t program_len, void *raw, unsigned char **error, int64_t *error_len) {
+    *error=xenith_empty_text; *error_len=0;
+    char **argv=xenith_command(program,program_len,raw,error,error_len);
+    if(!argv)return;
+    fflush(NULL);
+    // Signals that are ignored or blocked here would stay so in the other program.
+    void (*broken_pipe)(int)=signal(SIGPIPE,SIG_DFL);
+    sigset_t none,before;sigemptyset(&none);pthread_sigmask(SIG_SETMASK,&none,&before);
+    execvp(argv[0],argv);
+    int reason=errno;
+    pthread_sigmask(SIG_SETMASK,&before,NULL);signal(SIGPIPE,broken_pipe);
+    xenith_process_error(error,error_len,strerror(reason));
+    xenith_command_free(argv);
 }
 extern char **environ;
 void *xenith_env_vars(void) { int64_t count = 0; for (char **item = environ; item && *item; item++) count++; XenithMap *map = xenith_map_new(count, 16); if (xenith_error_pending()) return map; xenith_set_descriptor(map, &xenith_text_elements); int64_t slot = 0; for (char **item = environ; item && *item; item++, slot++) { unsigned char *equals = (unsigned char *)strchr(*item, '='); if (!equals) continue; int64_t key_len = (int64_t)(equals - (unsigned char *)*item); const unsigned char *key = (const unsigned char *)*item; const unsigned char *value = equals + 1; int64_t value_len = (int64_t)strlen((const char *)value); unsigned char pair[16]; xenith_put_text(pair, value, value_len); xenith_map_put(map, slot, key, key_len, pair); } return map; }

@@ -2582,6 +2582,11 @@ fn signatures(
             vec![Type::String, Type::List(Box::new(Type::String))],
             Type::Tuple(vec![Type::I32, Type::String, Type::String, Type::String]),
         ),
+        (
+            "process_become",
+            vec![Type::String, Type::List(Box::new(Type::String))],
+            Type::String,
+        ),
         ("config_load", vec![Type::String], Type::I64),
         (
             "config_get_string",

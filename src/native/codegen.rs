@@ -6536,6 +6536,18 @@ fn lower_inner(
                 };
                 return (values, ty);
             }
+            if name == "process_become" {
+                let mut args = lower_operand(b, &arguments[0], v, ids, m, l).0;
+                args.push(lower_operand(b, &arguments[1], v, ids, m, l).0[0]);
+                let slots = [(); 2].map(|()| {
+                    b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 8, 3))
+                });
+                args.extend(slots.map(|slot| b.ins().stack_addr(types::I64, slot, 0)));
+                let signature = vec![AbiParam::new(types::I64); args.len()];
+                let _ = runtime_call(b, m, "xenith_process_become", signature, vec![], &args);
+                let error = slots.map(|slot| b.ins().stack_load(types::I64, slot, 0));
+                return (error.to_vec(), Type::String);
+            }
             if name == "process_run" {
                 let program = lower_operand(b, &arguments[0], v, ids, m, l).0;
                 let argv = lower_operand(b, &arguments[1], v, ids, m, l).0[0];

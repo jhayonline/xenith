@@ -153,7 +153,9 @@ function main() -> i32 {
 - **`std::process`** runs a program directly with an argument list (without a
   shell), captures stdout and stderr, and reports its exit status. `run` returns
   `Outcome<ProcessOutput, ProcessError>`; a nonzero child exit status is a
-  normal result in `ProcessOutput.status`.
+  normal result in `ProcessOutput.status`. `become(program, arguments)` puts the program in
+  the place of this one, with the same terminal. Nothing after it runs, so it only gives a
+  value, a `ProcessError`, if the program can't be started.
 - **`std::net`** provides raw TCP listeners and connections, byte reads and
   writes, timeouts, and local and peer addresses. Fallible operations raise
   catchable errors; successful writes and timeout changes return `null`. It
