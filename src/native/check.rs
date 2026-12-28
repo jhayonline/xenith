@@ -2441,6 +2441,7 @@ fn host_functions() -> Vec<(&'static str, Vec<Type>, Type)> {
         ),
         ("host_fs_modified", vec![Type::String], Type::Tuple(vec![Type::I64, Type::String])),
     ]
+        ("host_fs_rename", vec![Type::String, Type::String], Type::String),
 }
 
 /// What the decoders that `decoder_source` writes are made of. A text comes with its index,

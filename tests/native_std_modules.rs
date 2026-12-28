@@ -27,7 +27,7 @@ fn std_fs_round_trips_text_bytes_and_directories() {
     let source = format!(
         r#"
 grab {{ Outcome }} from "std::outcome";
-grab {{ FsError, read, write, append, read_bytes, write_bytes, append_bytes, remove, exists, is_file, is_dir, size, list_dir, create_dir, remove_dir }} from "std::fs";
+grab {{ FsError, read, write, append, read_bytes, write_bytes, append_bytes, remove, exists, is_file, is_dir, size, list_dir, create_dir, remove_dir, rename }} from "std::fs";
 function take_text(result: Outcome<string, FsError>) -> string {{ return match result {{ Outcome<string, FsError>::Pass(value) => value Outcome<string, FsError>::Fail(error) => "" }}; }}
 function take_bytes(result: Outcome<bytes, FsError>) -> bytes {{ return match result {{ Outcome<bytes, FsError>::Pass(value) => value Outcome<bytes, FsError>::Fail(error) => bytes("") }}; }}
 function take_count(result: Outcome<i64, FsError>) -> i64 {{ return match result {{ Outcome<i64, FsError>::Pass(value) => value Outcome<i64, FsError>::Fail(error) => 0i64 }}; }}
@@ -58,6 +58,14 @@ function main() -> i32 {{
     let listed_result = list_dir("{folder}");
     let listed: list<string> = take_names(listed_result);
     if (len(listed) != 2) {{ return 41; }}
+
+    take_done(rename("{folder}/note.txt", "{folder}/new.txt"));
+    if (exists("{folder}/note.txt")) {{ return 42; }}
+    take_done(rename("{folder}/new.txt", "{folder}/note.txt"));
+    take_done(create_dir("{folder}/empty"));
+    let refused: bool = match rename("{folder}/empty", "{folder}") {{ Pass(value) => false Fail(error) => error.message == "unable to rename path" }};
+    if (!refused) {{ return 43; }}
+    take_done(remove_dir("{folder}/empty"));
 
     take_done(remove("{folder}/note.txt"));
     take_done(remove("{folder}/blob.bin"));

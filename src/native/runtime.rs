@@ -1314,6 +1314,13 @@ void xenith_host_fs_modified(const unsigned char *path, int64_t length, int64_t 
 #endif
     out[0] = (int64_t)changed.tv_sec * 1000 + changed.tv_nsec / 1000000;
 }
+void xenith_host_fs_rename(const unsigned char *from, int64_t from_length, const unsigned char *to, int64_t to_length, int64_t *out) {
+    out[0] = (int64_t)(intptr_t)xenith_empty_text; out[1] = 0;
+    char *old = xenith_fs_path(from, from_length); if (!old) return;
+    char *new = xenith_fs_path(to, to_length); if (!new) { free(old); return; }
+    if (rename(old, new) != 0) xenith_host_text(out, "unable to rename path", 21);
+    free(old); free(new);
+}
 // deserialize<T>: one strict pass over the text makes an index of its values, as bytes that
 // the program owns, and the decoders that check.rs writes read values through that. The
 // children of a value are after it, and `next` skips all of them. In an object, each key is

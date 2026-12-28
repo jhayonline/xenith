@@ -138,6 +138,8 @@ function main() -> i32 {
   text. Match `Outcome::Pass(value)` or `Outcome::Fail(error)` to handle a
   result explicitly. `read_bytes`, `write_bytes` and `append_bytes` are for files that aren't
   text, and `read_part(path, start, length)` reads a piece of a large one. `modified(path)` tells when a file last changed, in milliseconds since 1970.
+  `rename(path, new_path)` moves a file or directory in one step: others see either the old
+  or the new one, and never half of it. It replaces a file, but not a directory with files.
 - **`std::env`** reads process arguments and environment variables. `get`
   returns `(value, found)` because an unset variable is a normal lookup result;
   `cwd` returns `Outcome<string, EnvError>` when the working directory cannot
