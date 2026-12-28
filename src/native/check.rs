@@ -188,15 +188,7 @@ fn check_with_stats(
     TEMPLATES.with(|templates| *templates.borrow_mut() = Templates::of(program));
     let mut program = match monomorphize(program, &layouts) {
         Ok(program) => program,
-        Err(errors) => {
-            return Err(errors
-                .into_iter()
-                .map(|diagnostic| LocatedDiagnostic {
-                    file: None,
-                    diagnostic,
-                })
-                .collect());
-        }
+        Err(errors) => return Err(errors),
     };
     complete_layouts(&mut program, &mut layouts);
     errors.extend(super::reflect::answer(&mut program));
@@ -634,7 +626,7 @@ fn function_fingerprint(function: &Function) -> String {
 /// Expand generic functions at their call sites before the ordinary checker and
 /// native backend see them. Native code generation therefore only ever receives
 /// concrete signatures and does not need a runtime type system.
-fn monomorphize(program: &Program, layouts: &HashMap<String, StructLayout>) -> Result<Program, Vec<Diagnostic>> {
+fn monomorphize(program: &Program, layouts: &HashMap<String, StructLayout>) -> Result<Program, Vec<LocatedDiagnostic>> {
     let generic: HashMap<_, _> = program
         .functions
         .iter()
@@ -657,13 +649,14 @@ fn monomorphize(program: &Program, layouts: &HashMap<String, StructLayout>) -> R
     }
     let mut generated = Vec::new();
     let mut cache = HashMap::<(String, String), String>::new();
-    let mut errors = Vec::new();
+    let mut located = Vec::new();
     let mut output = Vec::new();
     for function in &program.functions {
         if !function.type_params.is_empty() {
             continue;
         }
         let mut env = function_environment(function);
+        let mut errors = Vec::new();
         let body = specialize_statements(
             &function.body,
             &mut env,
@@ -674,11 +667,16 @@ fn monomorphize(program: &Program, layouts: &HashMap<String, StructLayout>) -> R
             &mut errors,
         );
         let mut function = function.clone();
+        located.extend(errors.into_iter().map(|diagnostic| LocatedDiagnostic {
+            file: Some(function.file.clone()),
+            diagnostic,
+        }));
         function.body = body;
         output.push(function);
     }
     while let Some(function) = generated.pop() {
         let mut env = function_environment(&function);
+        let mut errors = Vec::new();
         let body = specialize_statements(
             &function.body,
             &mut env,
@@ -689,19 +687,31 @@ fn monomorphize(program: &Program, layouts: &HashMap<String, StructLayout>) -> R
             &mut errors,
         );
         let mut function = function;
+        located.extend(errors.into_iter().map(|diagnostic| LocatedDiagnostic {
+            file: Some(function.file.clone()),
+            diagnostic,
+        }));
         function.body = body;
         output.push(function);
     }
-    if errors.is_empty() {
+    if located.is_empty() {
         let mut program = program.clone();
         program.functions = output;
         Ok(program)
     } else {
-        Err(errors)
+        // A call whose argument is wrong has no type, so what uses its result can't be made
+        // concrete either. Only the first of these is worth reading.
+        let follows = |error: &LocatedDiagnostic| error.diagnostic.message.starts_with(CANNOT_INFER);
+        if !located.iter().all(follows) {
+            located.retain(|error| !follows(error));
+        }
+        Err(located)
     }
 }
 
 /// What `specialize_statements` calls the type that a `return` has to give. No variable can
+const CANNOT_INFER: &str = "cannot infer all type arguments";
+
 /// have this name.
 const RESULT: &str = "return";
 
@@ -1237,7 +1247,7 @@ fn specialize_call(
             format!("write them, as in `{shown}<string>(...)`")
         };
         errors.push(Diagnostic {
-            message: format!("cannot infer all type arguments for `{shown}`: {help}"),
+            message: format!("{CANNOT_INFER} for `{shown}`: {help}"),
             span: None,
         });
         return name.into();
@@ -4058,6 +4068,7 @@ fn expr(
                 return Some(Type::I32);
             }
             if matches!(name.as_str(), "serialize" | "json_encode") && !signatures.contains_key(name) {
+                                    name.split("__generic__").next().unwrap_or(name),
                 if arguments.len() != 1 {
                     errors.push(Diagnostic {
                         message: format!("{name} takes one value"),
@@ -4529,6 +4540,7 @@ fn expr(
                 for (_, value) in fields {
                     expr(value, names, signatures, layouts, errors);
                 }
+                                name.split("__generic__").next().unwrap_or(name),
                 return None;
             };
             let mut given = HashMap::new();

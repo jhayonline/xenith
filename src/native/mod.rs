@@ -65,7 +65,7 @@ fn located_diagnostics(
             .as_ref()
             .is_some_and(|path| path.to_string_lossy().starts_with("std::"));
         let (path, source) = source_path
-            .filter(|path| !is_standard_source && paths.iter().any(|known| known == path))
+            .filter(|path| !is_standard_source && (paths.contains(path) || path.is_file()))
             .and_then(|path| fs::read_to_string(&path).ok().map(|source| (path, source)))
             .unwrap_or_else(|| {
                 if is_standard_source {
