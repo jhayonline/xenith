@@ -590,35 +590,148 @@ static void xenith_sqlite_run(sqlite3 *database, void (*run)(void *), void *argu
     *place = guard.next;
     for (XenithTask *task = guard.waiting, *next; task; task = next) { next = task->next; xenith_make_ready(task); }
 }
-typedef struct { sqlite3 *database; sqlite3_stmt *statement; const char *sql; char ***rows; int *row_count, *column_count; char **message; int result; } XenithSqlite;
+typedef struct { sqlite3 *database; sqlite3_stmt *statement; const char *sql; char ***rows; int *row_count, *column_count; char **message; int result; int64_t took; } XenithSqlite;
 #undef sqlite3_step
 #undef sqlite3_exec
 #undef sqlite3_get_table
 #undef sqlite3_prepare_v2
 #undef sqlite3_close
+#undef sqlite3_finalize
 #undef sqlite3_open
-static void xenith_sqlite_do_step(void *raw) { XenithSqlite *work = raw; work->result = sqlite3_step(work->statement); }
+static void xenith_sqlite_do_step(void *raw) { XenithSqlite *work = raw; int64_t start = xenith_now(); work->result = sqlite3_step(work->statement); work->took = xenith_now() - start; }
 static void xenith_sqlite_do_exec(void *raw) { XenithSqlite *work = raw; work->result = sqlite3_exec(work->database, work->sql, NULL, NULL, work->message); }
 static void xenith_sqlite_do_table(void *raw) { XenithSqlite *work = raw; work->result = sqlite3_get_table(work->database, work->sql, work->rows, work->row_count, work->column_count, work->message); }
+// How long SQLite waits for another process that writes, in milliseconds.
+#define XENITH_SQLITE_PATIENCE 5000
+
+// Statements that were used before, so that SQLite doesn't have to read their text again. Each
+// connection has its own, the ones used last first.
+#define XENITH_STATEMENTS 32
+#define XENITH_STATEMENT_LENGTH 4096
+typedef struct XenithStatement {
+    sqlite3_stmt *statement; char *sql; int length, in_use;
+    // Whether it only reads, and how long it took to its first row the last time, or -1.
+    int reads; int64_t took;
+    struct XenithStatement *next;
+} XenithStatement;
+typedef struct XenithStatements { sqlite3 *database; XenithStatement *first; int count, own_patience; struct XenithStatements *next; } XenithStatements;
+static XenithStatements *xenith_statements;
+static XenithStatements *xenith_statements_of(sqlite3 *database, int make) {
+    XenithStatements *all = xenith_statements;
+    while (all && all->database != database) all = all->next;
+    if (!all && make && (all = calloc(1, sizeof(*all)))) { all->database = database; all->next = xenith_statements; xenith_statements = all; }
+    return all;
+}
+static XenithStatement *xenith_statement_of(sqlite3_stmt *statement) {
+    XenithStatements *all = statement && sqlite3_db_handle ? xenith_statements_of(sqlite3_db_handle(statement), 0) : NULL;
+    XenithStatement *known = all ? all->first : NULL;
+    while (known && known->statement != statement) known = known->next;
+    return known;
+}
+static int xenith_sql_starts(const char *sql, int length, const char *word) { int size = (int)strlen(word); return length > size && !strncasecmp(sql, word, (size_t)size) && strchr(" \t\r\n", sql[size]); }
+// The columns of `*` change with the table, so SQLite has to look at them each time.
+static int xenith_sql_is_kept(const char *sql, int length) {
+    if (length > XENITH_STATEMENT_LENGTH || !sqlite3_clear_bindings || !sqlite3_reset || !sqlite3_db_handle) return 0;
+    if (!xenith_sql_starts(sql, length, "SELECT") && !xenith_sql_starts(sql, length, "INSERT") && !xenith_sql_starts(sql, length, "UPDATE") && !xenith_sql_starts(sql, length, "DELETE")) return 0;
+    for (int i = 1; i < length; i++) if (sql[i] == '*' && sql[i - 1] != '(') return 0;
+    return 1;
+}
+// Makes room for one more, by giving up the one that wasn't used for the longest time.
+static int xenith_statements_room(XenithStatements *all) {
+    if (all->count < XENITH_STATEMENTS) return 1;
+    XenithStatement **oldest = NULL;
+    for (XenithStatement **place = &all->first; *place; place = &(*place)->next) if (!(*place)->in_use) oldest = place;
+    if (!oldest) return 0;
+    XenithStatement *gone = *oldest; *oldest = gone->next; all->count--;
+    sqlite3_finalize(gone->statement); free(gone->sql); free(gone);
+    return 1;
+}
+
+// A read that was this fast the last time, in nanoseconds, runs right here. Handing it to a
+// thread would take longer. One that turns out to be slow is stopped, and starts again there.
+#define XENITH_QUICK 200000
+#define XENITH_QUICK_OPERATIONS 500
+static int64_t xenith_quick_until;
+static int xenith_no_longer_quick(void *unused) { (void)unused; return xenith_now() > xenith_quick_until; }
+static int xenith_sqlite_quick(sqlite3 *database, XenithStatement *known, int *result) {
+    XenithStatements *all = xenith_statements_of(database, 0);
+    if (!known || !all || all->own_patience || !known->reads || known->took < 0 || known->took > XENITH_QUICK || !sqlite3_progress_handler || !sqlite3_busy_timeout) return 0;
+    int64_t start = xenith_now(); xenith_quick_until = start + 2 * XENITH_QUICK;
+    sqlite3_progress_handler(database, XENITH_QUICK_OPERATIONS, xenith_no_longer_quick, NULL); sqlite3_busy_timeout(database, 0);
+    *result = sqlite3_step(known->statement);
+    sqlite3_progress_handler(database, 0, NULL, NULL); sqlite3_busy_timeout(database, XENITH_SQLITE_PATIENCE);
+    known->took = xenith_now() - start;
+    int code = *result & 255;
+    if (code != SQLITE_INTERRUPT && code != SQLITE_BUSY && code != SQLITE_LOCKED) return 1;
+    sqlite3_reset(known->statement); known->took = -1;
+    return 0;
+}
 static int xenith_sqlite_step(sqlite3_stmt *statement) {
     // Sorting, grouping and waiting for a lock happen before the first row. The rows after
     // it come quickly, and handing over each would take longer than they do.
     if (!xenith_task_count || !sqlite3_stmt_busy || !sqlite3_db_handle) return sqlite3_step(statement);
-    sqlite3 *database = sqlite3_db_handle(statement);
-    if (sqlite3_stmt_busy(statement)) { xenith_sqlite_wait(database); return sqlite3_step(statement); }
-    XenithSqlite work = {.database = database, .statement = statement}; xenith_sqlite_run(database, xenith_sqlite_do_step, &work); return work.result;
+    sqlite3 *database = sqlite3_db_handle(statement); int result;
+    xenith_sqlite_wait(database);
+    if (sqlite3_stmt_busy(statement)) return sqlite3_step(statement);
+    XenithStatement *known = xenith_statement_of(statement);
+    if (xenith_sqlite_quick(database, known, &result)) return result;
+    XenithSqlite work = {.database = database, .statement = statement}; xenith_sqlite_run(database, xenith_sqlite_do_step, &work);
+    if (known) known->took = work.took;
+    return work.result;
 }
-static int xenith_sqlite_exec(sqlite3 *database, const char *sql, void *callback, void *argument, char **message) { XenithSqlite work = {.database = database, .sql = sql, .message = message}; xenith_sqlite_run(database, xenith_sqlite_do_exec, &work); return work.result; }
-static int xenith_sqlite_table(sqlite3 *database, const char *sql, char ***rows, int *row_count, int *column_count, char **message) { XenithSqlite work = {database, NULL, sql, rows, row_count, column_count, message, 0}; xenith_sqlite_run(database, xenith_sqlite_do_table, &work); return work.result; }
-static int xenith_sqlite_prepare(sqlite3 *database, const char *sql, int length, sqlite3_stmt **statement, const char **rest) { xenith_sqlite_wait(database); return sqlite3_prepare_v2(database, sql, length, statement, rest); }
+static void xenith_sqlite_patience(sqlite3 *, const char *, int);
+static int xenith_sqlite_exec(sqlite3 *database, const char *sql, void *callback, void *argument, char **message) { if (strlen(sql) < 200) xenith_sqlite_patience(database, sql, (int)strlen(sql)); XenithSqlite work = {.database = database, .sql = sql, .message = message}; xenith_sqlite_run(database, xenith_sqlite_do_exec, &work); return work.result; }
+static int xenith_sqlite_table(sqlite3 *database, const char *sql, char ***rows, int *row_count, int *column_count, char **message) { XenithSqlite work = {.database = database, .sql = sql, .rows = rows, .row_count = row_count, .column_count = column_count, .message = message}; xenith_sqlite_run(database, xenith_sqlite_do_table, &work); return work.result; }
+// Whoever changes how long SQLite waits for others has to keep that.
+static void xenith_sqlite_patience(sqlite3 *database, const char *sql, int length) {
+    for (int i = 0; i + 4 <= length; i++) if (!strncasecmp(sql + i, "busy", 4)) { XenithStatements *all = xenith_statements_of(database, 1); if (all) all->own_patience = 1; return; }
+}
+static int xenith_sqlite_prepare(sqlite3 *database, const char *sql, int length, sqlite3_stmt **statement, const char **rest) {
+    xenith_sqlite_wait(database);
+    int is_kept = xenith_sql_is_kept(sql, length);
+    if (!is_kept) { if (length < 200) xenith_sqlite_patience(database, sql, length); return sqlite3_prepare_v2(database, sql, length, statement, rest); }
+    XenithStatements *all = xenith_statements_of(database, 1);
+    for (XenithStatement **place = all ? &all->first : NULL; place && *place; place = &(*place)->next) {
+        XenithStatement *known = *place;
+        if (known->in_use || known->length != length || memcmp(known->sql, sql, (size_t)length)) continue;
+        *place = known->next; known->next = all->first; all->first = known;
+        known->in_use = 1; *statement = known->statement;
+        return SQLITE_OK;
+    }
+    int result = sqlite3_prepare_v2(database, sql, length, statement, rest);
+    if (result != SQLITE_OK || !*statement || !all || !xenith_statements_room(all)) return result;
+    XenithStatement *made = calloc(1, sizeof(*made)); char *text = malloc((size_t)length);
+    if (!made || !text) { free(made); free(text); return result; }
+    memcpy(text, sql, (size_t)length);
+    *made = (XenithStatement){.statement = *statement, .sql = text, .length = length, .in_use = 1, .took = -1, .next = all->first};
+    made->reads = sqlite3_stmt_readonly && sqlite3_stmt_readonly(*statement) && xenith_sql_starts(sql, length, "SELECT");
+    all->first = made; all->count++;
+    return result;
+}
+static int xenith_sqlite_finalize(sqlite3_stmt *statement) {
+    XenithStatement *known = xenith_statement_of(statement);
+    if (!known) return sqlite3_finalize(statement);
+    known->in_use = 0; int result = sqlite3_reset(statement); sqlite3_clear_bindings(statement);
+    return result;
+}
 // The helper threads use a connection that this one may look at, so it needs its own lock.
 // Another process that writes is waited for, a few seconds at most.
 static int xenith_sqlite_open(const char *path, sqlite3 **database) {
     int result = sqlite3_open_v2 ? sqlite3_open_v2(path, database, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, NULL) : sqlite3_open(path, database);
-    if (result == SQLITE_OK && sqlite3_busy_timeout) sqlite3_busy_timeout(*database, 5000);
+    if (result == SQLITE_OK && sqlite3_busy_timeout) sqlite3_busy_timeout(*database, XENITH_SQLITE_PATIENCE);
     return result;
 }
-static int xenith_sqlite_close(sqlite3 *database) { xenith_sqlite_wait(database); return sqlite3_close(database); }
+static int xenith_sqlite_close(sqlite3 *database) {
+    xenith_sqlite_wait(database);
+    XenithStatements **place = &xenith_statements; while (*place && (*place)->database != database) place = &(*place)->next;
+    XenithStatements *all = *place;
+    if (all) {
+        *place = all->next;
+        for (XenithStatement *known = all->first, *next; known; known = next) { next = known->next; if (!known->in_use) sqlite3_finalize(known->statement); free(known->sql); free(known); }
+        free(all);
+    }
+    return sqlite3_close(database);
+}
 
 // --- TLS ---
 

@@ -39,6 +39,10 @@ const SOURCE: &str = concat!(
 #pragma weak sqlite3_busy_timeout
 #pragma weak sqlite3_stmt_busy
 #pragma weak sqlite3_db_handle
+#pragma weak sqlite3_clear_bindings
+#pragma weak sqlite3_progress_handler
+#pragma weak sqlite3_stmt_readonly
+#include <strings.h>
 #include <sys/stat.h>
 #if defined(__APPLE__)
 #include <crt_externs.h>
@@ -646,12 +650,14 @@ static int xenith_sqlite_exec(sqlite3 *, const char *, void *, void *, char **);
 static int xenith_sqlite_table(sqlite3 *, const char *, char ***, int *, int *, char **);
 static int xenith_sqlite_prepare(sqlite3 *, const char *, int, sqlite3_stmt **, const char **);
 static int xenith_sqlite_close(sqlite3 *);
+static int xenith_sqlite_finalize(sqlite3_stmt *);
 static int xenith_sqlite_open(const char *, sqlite3 **);
 #define sqlite3_step(...) xenith_sqlite_step(__VA_ARGS__)
 #define sqlite3_exec(...) xenith_sqlite_exec(__VA_ARGS__)
 #define sqlite3_get_table(...) xenith_sqlite_table(__VA_ARGS__)
 #define sqlite3_prepare_v2(...) xenith_sqlite_prepare(__VA_ARGS__)
 #define sqlite3_close(...) xenith_sqlite_close(__VA_ARGS__)
+#define sqlite3_finalize(...) xenith_sqlite_finalize(__VA_ARGS__)
 #define sqlite3_open(...) xenith_sqlite_open(__VA_ARGS__)
 static void xenith_json_append(char **out, int64_t *length, int64_t *capacity, const char *text);
 static int xenith_db_identifier(const unsigned char *value, int64_t length) { if (length <= 0 || length > 128) return 0; for (int64_t i = 0; i < length; i++) if (!((value[i] >= 'a' && value[i] <= 'z') || (value[i] >= 'A' && value[i] <= 'Z') || (value[i] >= '0' && value[i] <= '9') || value[i] == '_')) return 0; return 1; }
