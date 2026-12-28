@@ -279,6 +279,30 @@ type Id = i64;
 type Pairs<T> = list<tuple<T, T>>;
 ```
 
+With `const`, a field of the type is the same in every value. Its value stands in the struct,
+nothing can change it, and JSON doesn't have it:
+
+```xenith
+type Table = const string;
+
+struct User {
+    table: Table = "users",
+    name: string
+}
+
+echo(serialize(User { name: "Ama" }));
+```
+
+In a terminal this prints JSON with a line for each part, however it is printed:
+
+```json
+{
+  "name": "Ama"
+}
+```
+
+In a file or for another program the text stays as it is, on one line.
+
 A struct can use the functions next to the aliases of its fields as its own. That is how a
 package can give your structs methods without an import for each one. In an alias,
 `type Owner<T> = T::Id;` is the type of the field that `T` declares as an `Id`.
