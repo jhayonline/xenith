@@ -162,6 +162,8 @@ void xenith_host_shared_next(const unsigned char *channel, int64_t channel_lengt
         if (problem) { xenith_raise(problem, "XEN300", "Shared Error"); return; }
         if (found) { out[0] = (int64_t)(intptr_t)found; out[1] = position; return; }
         int bell = xenith_shared_bells[xenith_shared_self][0]; xenith_wait_socket(bell, 0, -1);
-        char bytes[64]; while (read(bell, bytes, sizeof(bytes)) == (ssize_t)sizeof(bytes)) {}
+        char bytes[64]; ssize_t count, rang = 0; while ((count = read(bell, bytes, sizeof(bytes))) > 0) rang = 1;
+        // It may have rung for another task here that hasn't heard it yet, and never would now.
+        if (rang) xenith_wake_socket(bell, 1, 0, 1);
     }
 }

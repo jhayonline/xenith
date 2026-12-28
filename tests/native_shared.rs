@@ -52,7 +52,7 @@ function main() -> i32 {
 /// Adds to a number that all workers share, and waits until it is high enough.
 const COUNTING: &str = r#"
 grab { get, replace, publish, position, next, serial } from "std::shared";
-grab { workers, spawn, wait } from "std::task";
+grab { workers, spawn, wait_all } from "std::task";
 grab { sleep_millis } from "std::time";
 grab { is_file } from "std::fs";
 
@@ -109,23 +109,21 @@ function hear(count: i32) -> null {{
 
 function main() -> i32 {{
     let number = workers(3);
-    # Two tasks that wait for the same thing.
-    let first = spawn(fn() -> null => hear(3000));
-    let second = spawn(fn() -> null => hear(3000));
+    # Several tasks of a worker wait for the same thing, and none may miss that it came.
+    for (i in range(0, 5)) spawn(fn() -> null => hear(3000));
     sleep_millis(1i64);
-    until("ready", 6i64);
+    until("ready", 15i64);
     for (i in range(0, 1000)) {{
         publish("other", bytes("not for them"));
         publish("news", bytes("{{number}} {{i}},"));
         if (i - i / 100 * 100 == 0) sleep_millis(1i64);
     }}
-    wait(first);
-    wait(second);
+    wait_all();
     return 0;
 }}"#
     );
     let found = lines(&source);
-    assert_eq!(found.len(), 6);
+    assert_eq!(found.len(), 15);
     assert!(found.iter().all(|line| *line == found[0] && line.starts_with("3000 ")), "{found:?}");
 }
 
