@@ -570,7 +570,7 @@ The standard modules currently offer `std::fs`, `std::env`, `std::config`,
 `std::cli`, `std::io`, `std::process`, `std::json`, `std::db`, `std::net`,
 `std::tls`, `std::task`, `std::time`, `std::random`, `std::crypto`,
 `std::compress`, `std::shared`, `std::text`, `std::bytes`, `std::decimal`,
-`std::uuid` and `std::types`. See
+`std::regex`, `std::uuid` and `std::types`. See
 [standard modules](20-standard-library.md).
 
 A name means what the file that uses it says it means: a variable, a declaration of the

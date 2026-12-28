@@ -179,6 +179,7 @@ function main() -> i32 {
   `DateTime`. See [Money, dates and identifiers](#money-dates-and-identifiers).
 - **`std::decimal`** and **`std::uuid`** provide `Decimal` and `Uuid`. See
   [Money, dates and identifiers](#money-dates-and-identifiers).
+- **`std::regex`** finds what fits a pattern. See [Patterns](#patterns).
 - **`std::types`** says what a type is made of. See [Types](#types).
 - **`std::random`** provides uniformly distributed inclusive integer ranges
   and random bytes from the operating system's random source. Integer bounds
@@ -195,6 +196,47 @@ integers from `start` up to, not including, `end`.
 `flat_map(items, callback)` calls `callback` on each item and joins the lists
 it returns, in order. Any built-in can be called as a method on a value, so
 `range(1, 4).flat_map(f)` is `flat_map(range(1, 4), f)`.
+
+## Patterns
+
+**`std::regex`** has `Regex`, a regular expression. Write its pattern in `raw("...")`, where a
+backslash needs no second one:
+
+```xenith
+grab { Regex } from "std::regex";
+
+let code = Regex::new(raw("^[A-Z]{3}-\d+$"));
+if (code.matches("ABC-42")) echo("a product code");
+
+let date = Regex::new(raw("(?<year>\d{4})-(?<month>\d\d)"));
+for (found in date.find_all("from 2026-12 to 2027-03")) echo("{found.text} at {found.start}");
+
+echo(date.replace("due 2026-12", "$month/$year")); # due 12/2026
+```
+
+| Function | Result |
+|---|---|
+| `Regex::new(pattern)` | for a pattern you wrote yourself; a wrong one raises an error |
+| `Regex::from_text(pattern)` | an `Outcome`, for a pattern from outside; its error says what is wrong and where |
+| `regex.matches(text)` | whether it matches anywhere; use `^` and `$` for the whole text |
+| `regex.find(text)` | the first `Match`, or `None` |
+| `regex.find_all(text)` | the list of all matches |
+| `regex.replace(text, with)` | the text with every match replaced; `$1`, `$name` and `${name}` are its groups, and `$$` is a `$` |
+| `regex.replace_with(text, make)` | the same, with what `make(match)` returns |
+| `regex.split(text)` | the parts between the matches |
+
+A `Match` has `text`, `start` and `end`. `found.group(1)` and `found.named("year")` give the
+text of a group, or `None` if that group wasn't part of the match.
+
+Patterns look like those of other languages: `.`, `[a-z]`, `[^a-z]`, `\d`, `\w`, `\s`, `\b`, `^`,
+`$`, `|`, `(...)`, `(?:...)`, `*`, `+`, `?`, `{2,5}`, and `*?` for as few as possible. `(?i)` at the
+start ignores the case of the letters A to Z, `(?m)` lets `^` and `$` match at each line, and
+`(?s)` lets `.` match a line break. `\d`, `\w`, `\s` and `\b` only know ASCII. For a `"` write
+`\x22`.
+
+The time a pattern takes grows evenly with the text, so no text can make one hang. That is why
+a pattern can't look ahead or behind, or refer back to a group. Patterns are prepared once and
+kept, so it is fine to call `Regex::new` where you need it.
 
 ## Money, dates and identifiers
 
