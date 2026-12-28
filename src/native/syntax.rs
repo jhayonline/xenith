@@ -1684,6 +1684,33 @@ impl Parser {
         Ok(types)
     }
 
+    fn is_spread(&self, at: usize) -> bool {
+        [at, at + 1].iter().all(|at| self.tokens.get(*at).is_some_and(|token| token == "."))
+    }
+    /// Takes `..Default::default()` at the end of a struct literal, and says whether it was
+    /// there. Fields that are left out get their defaults anyway; this shows the reader that
+    /// there are some.
+    fn rest_by_default(&mut self) -> Result<bool, Vec<Diagnostic>> {
+        if !self.is_spread(self.i) {
+            return Ok(false);
+        }
+        let start = self.location();
+        self.take();
+        self.take();
+        for expected in ["Default", "::", "default", "(", ")"] {
+            if self.peek() != Some(expected) {
+                return Err(vec![Diagnostic::at("only `..Default::default()` can follow the fields of a struct", start)]);
+            }
+            self.take();
+        }
+        if self.peek() == Some(",") {
+            self.take();
+        }
+        if self.peek() != Some("}") {
+            return Err(vec![Diagnostic::at("`..Default::default()` has to be the last part of a struct", start)]);
+        }
+        Ok(true)
+    }
     fn has_generic_suffix(&self) -> bool {
         matches!(self.after_types(self.i), Some(("(" | "{" | "::" | ".", _)))
     }
@@ -2033,6 +2060,11 @@ impl Parser {
         if s == "{" {
             let mut pairs = vec![];
             while self.peek() != Some("}") {
+                // Only a struct has defaults, and the keys of one are names.
+                let is_struct = pairs.iter().all(|(key, _)| matches!(unlocated(key), Expr::Name(_)));
+                if is_struct && self.rest_by_default()? {
+                    break;
+                }
                 let key = self.expr()?;
                 self.need(":")?;
                 let value = self.expr()?;
@@ -2235,6 +2267,9 @@ impl Parser {
                 self.take();
                 let mut fields = vec![];
                 while self.peek() != Some("}") {
+                    if self.rest_by_default()? {
+                        break;
+                    }
                     let field = self.identifier("field name")?;
                     self.need(":")?;
                     let value = self.expr()?;
@@ -2256,12 +2291,15 @@ impl Parser {
                 // `Name {}` builds a struct from its defaults. Only a
                 // capitalised name counts, since a condition such as
                 // `if ready {}` is followed by an empty block.
-                || self.tokens.get(self.i + 1).map(String::as_str) == Some("}")
+                || (self.tokens.get(self.i + 1).map(String::as_str) == Some("}") || self.is_spread(self.i + 1))
                     && s.starts_with(|first: char| first.is_ascii_uppercase()))
         {
             self.take();
             let mut fields = vec![];
             while self.tokens.get(self.i).map(String::as_str) != Some("}") {
+                if self.rest_by_default()? {
+                    break;
+                }
                 let field = self.identifier("field name")?;
                 self.need(":")?;
                 let value = self.expr()?;
