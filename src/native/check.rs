@@ -1045,6 +1045,8 @@ fn infer_generic_expr(
             env,
             signatures,
         )?))),
+        // With names as keys it is a struct, and which one depends on its place.
+        Expr::Map(items, _) if items.first().is_some_and(|(key, _)| bare_key(key).is_some()) => None,
         Expr::Map(items, _) => Some(Type::Map(
             Box::new(infer_generic_expr(&items.first()?.0, env, signatures)?),
             Box::new(infer_generic_expr(&items.first()?.1, env, signatures)?),
@@ -5502,6 +5504,16 @@ fn contextual_struct(
         return None;
     };
     let keys = struct_literal_keys(pairs)?;
+    let build = || {
+        ANONYMOUS_STRUCTS.with(|structs| {
+            structs.borrow_mut().insert(node as *const Expr as usize, struct_name.clone())
+        });
+        Some(Type::Named(struct_name.clone()))
+    };
+    if let Some((owner, value_type)) = values_for_fields(struct_name) {
+        check_values_for_fields(&owner, &value_type, &keys, pairs, names, signatures, layouts, errors);
+        return build();
+    }
     let shown = super::analyzer::display_type(&Type::Named(struct_name.clone()));
     let mut given = HashSet::new();
     for (key, (key_expression, value)) in keys.iter().zip(pairs) {
@@ -5544,12 +5556,87 @@ fn contextual_struct(
             });
         }
     }
-    ANONYMOUS_STRUCTS.with(|structs| {
-        structs
-            .borrow_mut()
-            .insert(node as *const Expr as usize, struct_name.clone())
-    });
-    Some(Type::Named(struct_name.clone()))
+    build()
+}
+
+/// `Fields<T, V>` of `std::types` holds a `V` for some fields of `T`. Its literal has the names
+/// of those fields: `{ name: 1, email: 2 }`. This gives `T` and `V`.
+fn values_for_fields(name: &str) -> Option<(Type, Type)> {
+    let (base, arguments) = generics::parts(name)?;
+    let [owner, value] = <[Type; 2]>::try_from(arguments).ok()?;
+    (base == "Fields$std~types$").then_some((owner, value))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_values_for_fields(
+    owner: &Type,
+    value_type: &Type,
+    keys: &[String],
+    pairs: &[(Expr, Expr)],
+    names: &HashMap<String, (Type, bool)>,
+    signatures: &HashMap<String, FunctionSignature>,
+    layouts: &HashMap<String, StructLayout>,
+    errors: &mut Vec<Diagnostic>,
+) {
+    let shown = super::analyzer::display_type;
+    let structure = match owner {
+        Type::Named(name) => layouts.get(name).filter(|layout| layout.variants.is_none()).map(|layout| (name, layout)),
+        _ => None,
+    };
+    let Some((owner, layout)) = structure else {
+        errors.push(Diagnostic {
+            message: format!("`{}` has no fields to give values for: it isn't a struct", shown(owner)),
+            span: pairs.first().and_then(|(key, _)| expression_span(key)),
+        });
+        return;
+    };
+    let mut given = HashSet::new();
+    for (key, (key_expression, value)) in keys.iter().zip(pairs) {
+        let place = expression_span(key_expression).or(expression_span(value));
+        if !given.insert(key) {
+            errors.push(Diagnostic { message: format!("duplicate field `{key}`"), span: place });
+        }
+        if !layout.fields.iter().any(|(name, _)| name == key) {
+            errors.push(Diagnostic { message: unknown_field(key, owner, layout), span: place });
+        }
+        let actual = field_value_type(value, Some(value_type), names, signatures, layouts, errors);
+        if actual.is_some() && actual.as_ref() != Some(value_type) {
+            errors.push(Diagnostic {
+                message: format!(
+                    "the value for `{key}` has to be `{}`, but is `{}`",
+                    shown(value_type),
+                    display_optional_type(actual.as_ref()),
+                ),
+                span: expression_span(value),
+            });
+        }
+    }
+}
+
+/// The struct that `{ field: value }` stands for.
+fn named_literal(name: &str, pairs: Vec<(Expr, Expr)>) -> Option<Expr> {
+    let keys = struct_literal_keys(&pairs)?;
+    let values = pairs.into_iter().map(|(_, value)| value);
+    let fields = match values_for_fields(name) {
+        Some((_, value_type)) => {
+            let span = Span::new(0, 0);
+            let pairs: Vec<_> = keys.into_iter().map(Expr::String).zip(values).collect();
+            let values = if pairs.is_empty() {
+                Expr::Call {
+                    name: EMPTY_LITERAL.into(),
+                    method: false,
+                    type_arguments: vec![Type::Map(Box::new(Type::String), Box::new(value_type))],
+                    arguments: Vec::new(),
+                    span,
+                }
+            } else {
+                Expr::Map(pairs, span)
+            };
+            vec![("values".into(), values)]
+        }
+        None => keys.into_iter().zip(values).collect(),
+    };
+    Some(Expr::StructLiteral { name: name.into(), fields })
 }
 
 fn unlocated_mut(expression: &mut Expr) -> &mut Expr {
@@ -5571,16 +5658,10 @@ fn name_anonymous_structs(expression: &mut Expr, ty: &Type, layouts: &HashMap<St
             match &layout.variants {
                 None => {
                     if let Expr::Map(pairs, _) = node
-                        && let Some(keys) = struct_literal_keys(pairs)
+                        && struct_literal_keys(pairs).is_some()
+                        && let Some(named) = named_literal(type_name, std::mem::take(pairs))
                     {
-                        let fields = keys
-                            .into_iter()
-                            .zip(std::mem::take(pairs).into_iter().map(|(_, value)| value))
-                            .collect();
-                        *node = Expr::StructLiteral {
-                            name: type_name.clone(),
-                            fields,
-                        };
+                        *node = named;
                     }
                     if let Expr::StructLiteral { name, fields } = node
                         && name == type_name
@@ -6570,16 +6651,9 @@ fn apply_rewrite(expression: &mut Expr, rewrites: &Rewrites, defaults: &HashMap<
     }
     if let Some(struct_name) = rewrites.anonymous.get(&address)
         && let Expr::Map(pairs, _) = expression
-        && let Some(keys) = struct_literal_keys(pairs)
+        && let Some(named) = named_literal(struct_name, std::mem::take(pairs))
     {
-        let fields = keys
-            .into_iter()
-            .zip(std::mem::take(pairs).into_iter().map(|(_, value)| value))
-            .collect();
-        *expression = Expr::StructLiteral {
-            name: struct_name.clone(),
-            fields,
-        };
+        *expression = named;
         let _ = fill_struct_defaults(expression, defaults, &mut Vec::new());
     }
 }

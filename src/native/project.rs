@@ -555,6 +555,7 @@ fn standard_native_source(name: &str) -> Option<&'static str> {
         "types" => Some(
             "export struct AliasInfo { name: string, arguments: list<string> }\n\
              export struct FieldInfo { name: string, holds: string, aliases: list<AliasInfo>, constant: bool, default: Option<string> }\n\
+             export struct Fields<T, V> { values: map<string, V> }\n\
              export function fields_of<T>() -> list<FieldInfo> { return type_fields<T>(); }\n\
              export function name_of<T>() -> string { return type_name<T>(); }\n\
              export function id_of<T>() -> string { return type_id<T>(); }",
