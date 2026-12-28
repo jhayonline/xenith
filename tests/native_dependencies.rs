@@ -423,6 +423,34 @@ fn a_dependency_with_a_version_is_a_package_that_ace_fetched() {
     assert_eq!(String::from_utf8_lossy(&output.stdout), "shop!\n");
 }
 
+/// A package from a folder was built by itself before, so it has fetched packages too.
+#[test]
+fn a_program_has_one_copy_of_a_fetched_package() {
+    let directory = tempfile::tempdir().unwrap();
+    let project = directory.path().join("shop");
+    let web = directory.path().join("web");
+    let manifest = |name: &str, dependencies: &str| {
+        format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2028\"\n\n[dependencies]\n{dependencies}\n")
+    };
+    let store = |place: &str| format!("export struct Store {{\n    name: string\n}}\n\nexport function place() -> string {{ return \"{place}\"; }}\n");
+    let page = "grab { Store, place } from \"store\";\nexport function show(store: Store) -> string { return store.name + \" from \" + place(); }\n";
+    let main = "grab { Store } from \"store\";\ngrab { show } from \"web\";\nfunction main() -> i32 { echo(show(Store { name: \"kente\" })); return 0; }\n";
+
+    package(&web, "web", &[], &[("lib.xen", page)]);
+    fs::write(web.join("xenith.toml"), manifest("web", "store = \"1.0\"")).unwrap();
+    package(&web.join(".ace/packages/store"), "store", &[], &[("lib.xen", &store("web"))]);
+    package(&project, "shop", &[], &[("main.xen", main)]);
+    fs::write(project.join("xenith.toml"), manifest("shop", "web = { path = \"../web\" }\nstore = \"1.0\"")).unwrap();
+    package(&project.join(".ace/packages/store"), "store", &[], &[("lib.xen", &store("shop"))]);
+
+    let output = build_and_run(&project, "shop");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "kente from shop\n");
+
+    // By itself, it still uses its own.
+    let checked = xenith(&web, &["check"]);
+    assert!(checked.status.success(), "{}", String::from_utf8_lossy(&checked.stderr));
+}
+
 #[test]
 fn a_dependency_needs_a_version_or_a_path() {
     let directory = tempfile::tempdir().unwrap();

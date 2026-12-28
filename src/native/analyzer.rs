@@ -89,6 +89,20 @@ impl WorkspaceIndex {
         index
     }
 
+    fn projects(&self) -> Vec<&Path> {
+        self.roots.iter().map(PathBuf::as_path).collect()
+    }
+
+    /// The same resolution the compiler uses, so editor features follow
+    /// `[dependencies]` in `xenith.toml` exactly as a build does.
+    fn resolve_import_path(&self, from: &Path, import_path: &str) -> Option<PathBuf> {
+        if import_path.starts_with("std::") {
+            return None;
+        }
+        let path = super::project::resolve_import(&self.projects(), from, import_path).ok()?;
+        Some(canonical_or_original(&path))
+    }
+
     pub fn upsert(&mut self, path: PathBuf, source: String) {
         self.upsert_module(path, source);
         self.load_imported_modules();
@@ -105,7 +119,7 @@ impl WorkspaceIndex {
                 continue;
             };
             for import in &imports {
-                let Some(target) = resolve_import_path(&path, &import.path) else {
+                let Some(target) = self.resolve_import_path(&path, &import.path) else {
                     continue;
                 };
                 if self.modules.contains_key(&target) {
@@ -384,7 +398,7 @@ impl WorkspaceIndex {
                 continue;
             };
             for import in &program.imports {
-                let Some(target_path) = resolve_import_path(&importer.path, &import.path) else {
+                let Some(target_path) = self.resolve_import_path(&importer.path, &import.path) else {
                     continue;
                 };
                 if target_path != id.path {
@@ -450,7 +464,7 @@ impl WorkspaceIndex {
         from: &IndexedModule,
         import_path: &str,
     ) -> Vec<(String, String, CompletionItemKind)> {
-        let target = resolve_import_path(&from.path, import_path)
+        let target = self.resolve_import_path(&from.path, import_path)
             .and_then(|path| self.modules.get(&path));
         let Some(target) = target else {
             return standard_items(import_path);
@@ -1105,7 +1119,7 @@ impl WorkspaceIndex {
         name: &str,
         depth: usize,
     ) -> Option<(&'a IndexedModule, String)> {
-        let module = self.modules.get(&resolve_import_path(&from.path, import_path)?)?;
+        let module = self.modules.get(&self.resolve_import_path(&from.path, import_path)?)?;
         let program = module.program.as_ref();
         if program.is_some_and(|program| exports(program, name)) {
             return Some((module, name.to_owned()));
@@ -1663,7 +1677,7 @@ impl WorkspaceIndex {
         let imported = module
             .imports
             .iter()
-            .filter_map(|import| self.modules.get(&resolve_import_path(&module.path, &import.path)?))
+            .filter_map(|import| self.modules.get(&self.resolve_import_path(&module.path, &import.path)?))
             .filter_map(|target| Some((target, target.program.as_ref()?)))
             .flat_map(|(target, program)| {
                 program
@@ -2033,10 +2047,10 @@ impl WorkspaceIndex {
             return Vec::new();
         };
         let mut modules: Vec<String> = Vec::new();
-        let dependencies = super::project::dependencies_of(&path);
+        let dependencies = super::project::dependencies_of(&self.projects(), &path);
         for module in self.modules.values().filter(|module| module.path != path) {
             for import in import_paths(&path, &module.path, &dependencies) {
-                let same = resolve_import_path(&path, &import).as_ref() == Some(&module.path);
+                let same = self.resolve_import_path(&path, &import).as_ref() == Some(&module.path);
                 if same && self.offered(from, &import, name, 0).is_some() {
                     modules.push(import);
                 }
@@ -2265,16 +2279,6 @@ fn import_name_spans(
 
 fn canonical_or_original(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
-}
-
-/// The same resolution the compiler uses, so editor features follow
-/// `[dependencies]` in `xenith.toml` exactly as a build does.
-fn resolve_import_path(from: &Path, import_path: &str) -> Option<PathBuf> {
-    if import_path.starts_with("std::") {
-        return None;
-    }
-    let path = super::project::resolve_import(from, import_path).ok()?;
-    Some(canonical_or_original(&path))
 }
 
 fn infer_variable_type(

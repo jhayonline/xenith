@@ -60,7 +60,9 @@ fn load_program_inner(
     if !main_path.is_file() && !source_overrides.contains_key(main_path) {
         return Err(NativeError::NotImplemented("missing src/main.xen".into()));
     }
+    let start = main_path.canonicalize().unwrap_or_else(|_| main_path.to_path_buf());
     let mut loader = Loader {
+        project: start.parent().unwrap_or(Path::new(".")).to_path_buf(),
         source_overrides,
         modules: Vec::new(),
         positions: HashMap::new(),
@@ -94,16 +96,20 @@ fn load_program_inner(
 /// manifest of the package it lives in, so a library's own dependencies and
 /// relative imports keep working wherever it is installed.
 ///
+/// `projects` are the folders of what is built. A package that ace fetched for
+/// them is the one that every other package gets too, so that a program never
+/// has two copies of one, with types that don't fit each other.
+///
 /// The compiler and xenith-analyzer both resolve imports here, so editor
 /// features always see the modules a build would load. `std::` imports are the
 /// caller's to handle.
-pub fn resolve_import(from: &Path, import_path: &str) -> Result<PathBuf, String> {
+pub fn resolve_import(projects: &[&Path], from: &Path, import_path: &str) -> Result<PathBuf, String> {
     let directory = from.parent().unwrap_or(Path::new("."));
     let local = directory.join(import_path).with_extension("xen");
     let manifest = find_manifest(directory);
     let head = import_path.split('/').next().unwrap_or(import_path);
     if let Some(manifest) = &manifest {
-        let dependencies = manifest_dependencies(manifest)?;
+        let dependencies = manifest_dependencies(projects, manifest)?;
         if let Some(package) = dependencies.get(head) {
             if !package.join("xenith.toml").is_file() {
                 if package.parent().is_some_and(|parent| parent.ends_with(FETCHED)) {
@@ -166,16 +172,16 @@ fn find_manifest(directory: &Path) -> Option<PathBuf> {
 }
 
 /// The packages that the file at `path` can import from, by name.
-pub(super) fn dependencies_of(path: &Path) -> HashMap<String, PathBuf> {
+pub(super) fn dependencies_of(projects: &[&Path], path: &Path) -> HashMap<String, PathBuf> {
     find_manifest(path.parent().unwrap_or(Path::new(".")))
-        .and_then(|manifest| manifest_dependencies(&manifest).ok())
+        .and_then(|manifest| manifest_dependencies(projects, &manifest).ok())
         .unwrap_or_default()
 }
 
 /// The `[dependencies]` of a manifest, each resolved to its package directory.
 /// `name = { path = "..." }` is that folder. Any other form, such as `name = "1.2"`, is a
 /// package that ace fetched into `.ace/packages`.
-fn manifest_dependencies(manifest: &Path) -> Result<HashMap<String, PathBuf>, String> {
+fn manifest_dependencies(projects: &[&Path], manifest: &Path) -> Result<HashMap<String, PathBuf>, String> {
     let text = fs::read_to_string(manifest)
         .map_err(|error| format!("cannot read {}: {error}", manifest.display()))?;
     let table: toml::Table = text
@@ -204,7 +210,7 @@ fn manifest_dependencies(manifest: &Path) -> Result<HashMap<String, PathBuf>, St
         };
         let directory = match path {
             Some(path) => dependency_directory(path, base, home.as_deref()),
-            None => fetched_package(name, base),
+            None => fetched_package(projects, name, base),
         };
         resolved.insert(name.clone(), directory);
     }
@@ -215,12 +221,16 @@ fn manifest_dependencies(manifest: &Path) -> Result<HashMap<String, PathBuf>, St
 const FETCHED: &str = ".ace/packages";
 
 /// The folder of a package that ace fetched. The packages of a project lie next to each other
-/// in it, so those that a package needs itself are found further up.
-fn fetched_package(name: &str, manifest_directory: &Path) -> PathBuf {
+/// in it, so those that a package needs itself are found further up. Those of `projects` come
+/// first.
+fn fetched_package(projects: &[&Path], name: &str, manifest_directory: &Path) -> PathBuf {
     let start = std::path::absolute(manifest_directory).unwrap_or_else(|_| manifest_directory.into());
-    let folders = start.ancestors().map(|folder| folder.join(FETCHED).join(name));
-    folders
-        .clone()
+    projects
+        .iter()
+        .copied()
+        .chain([start.as_path()])
+        .flat_map(Path::ancestors)
+        .map(|folder| folder.join(FETCHED).join(name))
         .find(|folder| folder.join("xenith.toml").is_file())
         .unwrap_or_else(|| start.join(FETCHED).join(name))
 }
@@ -236,6 +246,8 @@ fn dependency_directory(path: &str, manifest_directory: &Path, home: Option<&Pat
 
 /// Reads the files of a program, each after the modules that it imports.
 struct Loader<'a> {
+    /// The folder of the file that the program starts with.
+    project: PathBuf,
     source_overrides: &'a HashMap<PathBuf, String>,
     modules: Vec<Module>,
     /// Where each module is in `modules`.
@@ -287,7 +299,7 @@ impl Loader<'_> {
             let imported = if import.path.starts_with("std::") {
                 PathBuf::from(&import.path)
             } else {
-                resolve_import(&path, &import.path).map_err(|message| {
+                resolve_import(&[&self.project], &path, &import.path).map_err(|message| {
                     let problem = Diagnostic {
                         message,
                         span: None,
