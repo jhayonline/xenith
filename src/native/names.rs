@@ -512,7 +512,10 @@ impl Known {
                 let mut target = generics::substitute(&alias.target, &arguments);
                 if let Some(wanted) = &alias.field {
                     self.expand(&mut target, depth + 1)?;
-                    target = self.field_declared_as(&target, wanted)?;
+                    target = match self.alias_of(wanted) {
+                        Some(alias) if matches!(target, Type::Generic(_)) => generics::field_of(&target, alias),
+                        _ => self.field_declared_as(&target, wanted)?,
+                    };
                 }
                 *ty = target;
                 self.expand(ty, depth + 1)
@@ -581,9 +584,17 @@ impl Resolver<'_> {
             let identity = &own.types[&structure.name];
             for (field, named) in structure.fields.iter_mut().zip(&self.known.structs[identity].fields.clone()) {
                 field.ty = named.ty.clone();
-                if let Some(alias) = self.known.alias_of(&field.ty) {
+                // `Option<BelongsTo<User>>` is declared as a `BelongsTo` too, one that can be empty.
+                let inside = match &field.ty {
+                    Type::Named(name) => generics::parts(name)
+                        .filter(|(base, given)| *base == "Option" && given.len() == 1)
+                        .and_then(|(_, mut given)| given.pop()),
+                    _ => None,
+                };
+                let declared = inside.unwrap_or_else(|| field.ty.clone());
+                if let Some(alias) = self.known.alias_of(&declared) {
                     structure.modules.extend(module_of(alias).map(str::to_owned));
-                    field.alias = Some(field.ty.clone());
+                    field.alias = Some(declared);
                 }
                 field.constant = self.known.is_constant(&field.ty);
                 if field.constant && field.default.is_none() {
@@ -594,6 +605,9 @@ impl Resolver<'_> {
                     self.diagnostics.push(Diagnostic::at(message, field.span));
                 }
                 self.expand(&mut field.ty);
+                let mut types = Vec::new();
+                generics::names_in(&field.ty, &mut types);
+                self.uses.extend(types.iter().map(|name| generics::base(name).to_owned()));
                 if let Some(default) = &mut field.default {
                     self.expression(default);
                 }
@@ -605,9 +619,6 @@ impl Resolver<'_> {
         }
         for enumeration in &mut program.enums {
             self.type_parameters.clone_from(&enumeration.type_params);
-                let mut types = Vec::new();
-                generics::names_in(&field.ty, &mut types);
-                self.uses.extend(types.iter().map(|name| generics::base(name).to_owned()));
             for payload in enumeration.variants.iter_mut().flat_map(|variant| &mut variant.payload) {
                 self.ty(payload);
             }

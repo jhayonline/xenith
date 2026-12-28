@@ -183,6 +183,7 @@ fn check_with_stats(
         program
     };
     names::remember_structs(program);
+    generics::remember_fields(program);
     let mut layout_errors = Vec::new();
     let mut layouts = layouts(program, &mut layout_errors);
     TEMPLATES.with(|templates| *templates.borrow_mut() = Templates::of(program));
@@ -655,8 +656,8 @@ fn monomorphize(program: &Program, layouts: &HashMap<String, StructLayout>) -> R
         if !function.type_params.is_empty() {
             continue;
         }
-        let mut env = function_environment(function);
         let mut errors = Vec::new();
+        let mut env = function_environment(function);
         let body = specialize_statements(
             &function.body,
             &mut env,
@@ -666,17 +667,17 @@ fn monomorphize(program: &Program, layouts: &HashMap<String, StructLayout>) -> R
             &mut generated,
             &mut errors,
         );
-        let mut function = function.clone();
         located.extend(errors.into_iter().map(|diagnostic| LocatedDiagnostic {
             file: Some(function.file.clone()),
             diagnostic,
         }));
+        let mut function = function.clone();
         function.body = body;
         output.push(function);
     }
     while let Some(function) = generated.pop() {
-        let mut env = function_environment(&function);
         let mut errors = Vec::new();
+        let mut env = function_environment(&function);
         let body = specialize_statements(
             &function.body,
             &mut env,
@@ -686,11 +687,11 @@ fn monomorphize(program: &Program, layouts: &HashMap<String, StructLayout>) -> R
             &mut generated,
             &mut errors,
         );
-        let mut function = function;
         located.extend(errors.into_iter().map(|diagnostic| LocatedDiagnostic {
             file: Some(function.file.clone()),
             diagnostic,
         }));
+        let mut function = function;
         function.body = body;
         output.push(function);
     }
@@ -709,9 +710,9 @@ fn monomorphize(program: &Program, layouts: &HashMap<String, StructLayout>) -> R
     }
 }
 
-/// What `specialize_statements` calls the type that a `return` has to give. No variable can
 const CANNOT_INFER: &str = "cannot infer all type arguments";
 
+/// What `specialize_statements` calls the type that a `return` has to give. No variable can
 /// have this name.
 const RESULT: &str = "return";
 
@@ -1179,7 +1180,7 @@ fn specialize_call(
     let Some(template) = generic.get(name) else {
         return name.into();
     };
-    if !type_arguments.is_empty() && type_arguments.len() != template.type_params.len() {
+    if type_arguments.len() > template.type_params.len() {
         errors.push(Diagnostic {
             message: format!(
                 "`{name}` has {} type parameter{}, but is given {}",
@@ -1191,8 +1192,9 @@ fn specialize_call(
         });
         return name.into();
     }
-    // With its types written out, nothing has to be found from the arguments.
-    let written = !type_arguments.is_empty() && !type_arguments.contains(&names::to_infer());
+    // With its types written out, nothing has to be found from the arguments. Those after the
+    // last one that is written are found, as in `user.find_related<Post>()`.
+    let written = type_arguments.len() == template.type_params.len() && !type_arguments.contains(&names::to_infer());
     if !written && arguments.len() != template.params.len() {
         return name.into();
     }
@@ -1202,8 +1204,16 @@ fn specialize_call(
     for (param, argument) in template.params.iter().zip(arguments).filter(|_| !written) {
         // The type of an argument may not be known yet, and may not matter either.
         let Some(actual) = infer_generic_expr(argument, env, signatures) else { continue };
+        // The result of a call that couldn't be made concrete, which is an error already.
+        if generics::has_parameters(&actual) {
+            continue;
+        }
         let known = substitutions.clone();
-        if !unify_generic(&param.ty, &actual, &mut substitutions) {
+        let pattern = generics::substitute(&param.ty, &known);
+        if generics::missing_field(&pattern).is_some() {
+            continue;
+        }
+        if !unify_generic(&pattern, &actual, &mut substitutions) {
             let expected = generics::substitute(&param.ty, &known);
             if expected == Type::I64 && flexible_integer(argument) {
                 substitutions = known;
@@ -1270,6 +1280,15 @@ fn specialize_call(
         p.ty = generics::substitute(&p.ty, &substitutions);
     }
     specialized.result = generics::substitute(&specialized.result, &substitutions);
+    let types = specialized.params.iter().map(|param| &param.ty).chain([&specialized.result]);
+    if let Some((ty, alias)) = types.filter_map(generics::missing_field).next() {
+        let shown = super::analyzer::display_type(&ty);
+        errors.push(Diagnostic {
+            message: format!("`{shown}` has no field that is a `{}`", names::plain(&alias)),
+            span: None,
+        });
+        return name.into();
+    }
     signatures.insert(
         specialized.name.clone(),
         FunctionSignature {
@@ -1671,64 +1690,70 @@ fn specialize_statements(
                 names,
                 iterable,
                 body,
-            } => Stmt::ForIn {
-                names: names.clone(),
-                iterable: specialize_expr(
-                    iterable, env, generic, signatures, cache, generated, errors,
-                ),
-                body: specialize_statements(
-                    body,
-                    &mut env.clone(),
-                    generic,
-                    signatures,
-                    cache,
-                    generated,
-                    errors,
-                ),
-            },
+            } => {
+                let iterable = specialize_expr(iterable, env, generic, signatures, cache, generated, errors);
+                let types = match infer_generic_expr(&iterable, env, signatures) {
+                    Some(Type::List(element)) => vec![*element],
+                    Some(Type::Map(key, value)) => vec![*key, *value],
+                    _ => Vec::new(),
+                };
+                let mut inside = env.clone();
+                for name in names {
+                    inside.remove(name);
+                }
+                inside.extend(names.iter().cloned().zip(types));
+                Stmt::ForIn {
+                    names: names.clone(),
+                    iterable,
+                    body: specialize_statements(body, &mut inside, generic, signatures, cache, generated, errors),
+                }
+            }
             Stmt::For {
                 init,
                 condition,
                 step,
                 body,
-            } => Stmt::For {
-                init: Box::new(
-                    specialize_statements(
-                        std::slice::from_ref(&**init),
+            } => {
+                let env = &mut env.clone();
+                Stmt::For {
+                    init: Box::new(
+                        specialize_statements(
+                            std::slice::from_ref(&**init),
+                            env,
+                            generic,
+                            signatures,
+                            cache,
+                            generated,
+                            errors,
+                        )
+                        .remove(0),
+                    ),
+                    condition: specialize_expr(
+                        condition, env, generic, signatures, cache, generated, errors,
+                    ),
+                    step: Box::new(
+                        specialize_statements(
+                            std::slice::from_ref(&**step),
+                            &mut env.clone(),
+                            generic,
+                            signatures,
+                            cache,
+                            generated,
+                            errors,
+                        )
+                        .remove(0),
+                    ),
+                    body: specialize_statements(
+                        body,
                         &mut env.clone(),
                         generic,
                         signatures,
                         cache,
                         generated,
                         errors,
-                    )
-                    .remove(0),
-                ),
-                condition: specialize_expr(
-                    condition, env, generic, signatures, cache, generated, errors,
-                ),
-                step: Box::new(
-                    specialize_statements(
-                        std::slice::from_ref(&**step),
-                        &mut env.clone(),
-                        generic,
-                        signatures,
-                        cache,
-                        generated,
-                        errors,
-                    )
-                    .remove(0),
-                ),
-                body: specialize_statements(
-                    body,
-                    &mut env.clone(),
-                    generic,
-                    signatures,
-                    cache,
-                    generated,
-                    errors,
-                ),
-            },
+                    ),
+                }
+            }
             Stmt::TryCatch {
                 body,
                 binding,
@@ -4041,8 +4066,9 @@ fn expr(
                         if actual.as_ref() != Some(expected) {
                             errors.push(Diagnostic {
                                 message: format!(
-                                    "argument {} to `{name}` has type `{}`, but the parameter expects `{}`",
+                                    "argument {} to `{}` has type `{}`, but the parameter expects `{}`",
                                     index + 1,
+                                    name.split("__generic__").next().unwrap_or(name),
                                     display_optional_type(actual.as_ref()),
                                     super::analyzer::display_type(expected),
                                 ),
@@ -4068,7 +4094,6 @@ fn expr(
                 return Some(Type::I32);
             }
             if matches!(name.as_str(), "serialize" | "json_encode") && !signatures.contains_key(name) {
-                                    name.split("__generic__").next().unwrap_or(name),
                 if arguments.len() != 1 {
                     errors.push(Diagnostic {
                         message: format!("{name} takes one value"),
@@ -4263,10 +4288,7 @@ fn expr(
                 if let (Some(Type::List(element)), Some(Type::Function(parameters, result))) =
                     (list_type, callback_type)
                 {
-                    if parameters != vec![*element.clone()]
-                        || *result != Type::Bool
-                        || !callback_collection_supported(&element, layouts)
-                    {
+                    if parameters != vec![*element.clone()] || *result != Type::Bool {
                         errors.push(Diagnostic {
                             message: format!(
                                 "filter callback must take `{}` and return `bool`",
@@ -4274,6 +4296,8 @@ fn expr(
                             ),
                             span: expression_span(&arguments[1]),
                         });
+                    } else if !callback_collection_supported(&element, layouts) {
+                        remember_list_call(expression, "filter", &element, &result);
                     }
                     return Some(Type::List(element));
                 }
@@ -4307,17 +4331,12 @@ fn expr(
                         message: "find on bytes expects an i32 -> bool predicate".into(),
                         span: None,
                     });
-                    } else if !callback_collection_supported(&element, layouts) {
-                        remember_list_call(expression, "filter", &element, &result);
                     return Some(Type::I32);
                 }
                 if let (Some(Type::List(element)), Some(Type::Function(parameters, result))) =
                     (list_type, callback_type)
                 {
-                    if parameters != vec![*element.clone()]
-                        || *result != Type::Bool
-                        || !callback_collection_supported(&element, layouts)
-                    {
+                    if parameters != vec![*element.clone()] || *result != Type::Bool {
                         errors.push(Diagnostic {
                             message: format!(
                                 "find callback must take `{}` and return `bool`",
@@ -4325,6 +4344,8 @@ fn expr(
                             ),
                             span: expression_span(&arguments[1]),
                         });
+                    } else if !callback_collection_supported(&element, layouts) {
+                        remember_list_call(expression, "find", &element, &result);
                     }
                     return Some(Type::I32);
                 }
@@ -4355,8 +4376,6 @@ fn expr(
                         || *element != initial
                         || parameters != vec![initial.clone(), initial.clone()]
                         || *result != initial
-                    } else if !callback_collection_supported(&element, layouts) {
-                        remember_list_call(expression, "find", &element, &result);
                     {
                         errors.push(Diagnostic { message: "reduce requires a list and matching bool, i32, or i64 accumulator callback types".into(), span: None });
                     }
@@ -4519,8 +4538,9 @@ fn expr(
                     if *argument_type != Some(parameter_type.clone()) {
                         errors.push(Diagnostic {
                             message: format!(
-                                "argument {} to `{name}` has type `{}`, but the parameter expects `{}`",
+                                "argument {} to `{}` has type `{}`, but the parameter expects `{}`",
                                 index + 1,
+                                name.split("__generic__").next().unwrap_or(name),
                                 display_optional_type(argument_type.as_ref()),
                                 super::analyzer::display_type(parameter_type),
                             ),
@@ -4540,7 +4560,6 @@ fn expr(
                 for (_, value) in fields {
                     expr(value, names, signatures, layouts, errors);
                 }
-                                name.split("__generic__").next().unwrap_or(name),
                 return None;
             };
             let mut given = HashMap::new();

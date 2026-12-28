@@ -53,6 +53,10 @@ pub fn is_open(name: &str) -> bool {
     name.contains(PARAMETER)
 }
 
+pub fn has_parameters(ty: &Type) -> bool {
+    is_open(&written(ty))
+}
+
 /// The two parts of a name that `applied` made.
 pub fn parts(name: &str) -> Option<(&str, Vec<Type>)> {
     let (base, rest) = name.split_once('<')?;
@@ -135,6 +139,54 @@ pub fn change_arguments(name: &mut String, mut change: impl FnMut(&mut Type)) {
     }
 }
 
+/// The type of a field of `ty`, by the alias that the field is declared with, where `ty` is
+/// still a type parameter: `T::PrimaryKey`. `substitute` puts the real type in its place.
+pub fn field_of(ty: &Type, alias: &str) -> Type {
+    Type::Named(applied(&format!("{FIELD_OF}{alias}"), std::slice::from_ref(ty)))
+}
+
+/// If `ty` is still such a field, the type that has no field with that alias, and the alias.
+pub fn missing_field(ty: &Type) -> Option<(Type, String)> {
+    let Type::Named(name) = ty else { return None };
+    let (base, mut arguments) = parts(name)?;
+    let alias = base.strip_prefix(FIELD_OF)?;
+    Some((arguments.pop()?, alias.to_owned()))
+}
+
+const FIELD_OF: &str = "::";
+
+/// A struct's type parameters, and the type of its first field with each alias.
+type Declared = (Vec<String>, HashMap<String, Type>);
+
+thread_local! {
+    static DECLARED: std::cell::RefCell<HashMap<String, Declared>> = std::cell::RefCell::default();
+}
+
+/// Has to be called before generic functions are made concrete.
+pub fn remember_fields(program: &Program) {
+    let declared = program.structs.iter().map(|structure| {
+        let mut fields = HashMap::new();
+        for field in &structure.fields {
+            if let Some(Type::Named(alias)) = &field.alias {
+                fields.entry(base(alias).to_owned()).or_insert_with(|| field.ty.clone());
+            }
+        }
+        (structure.name.clone(), (structure.type_params.clone(), fields))
+    });
+    let declared = declared.collect();
+    DECLARED.with(|known| *known.borrow_mut() = declared);
+}
+
+fn declared_field(ty: &Type, alias: &str) -> Option<Type> {
+    let Type::Named(name) = ty else { return None };
+    let (base, given) = parts(name).unwrap_or((name, Vec::new()));
+    DECLARED.with(|known| {
+        let known = known.borrow();
+        let (parameters, fields) = known.get(base)?;
+        Some(substitute(fields.get(alias)?, &parameters.iter().cloned().zip(given).collect()))
+    })
+}
+
 /// `ty` with the arguments in the place of the type parameters.
 pub fn substitute(ty: &Type, arguments: &HashMap<String, Type>) -> Type {
     let all = |types: &[Type]| types.iter().map(|ty| substitute(ty, arguments)).collect();
@@ -144,7 +196,9 @@ pub fn substitute(ty: &Type, arguments: &HashMap<String, Type>) -> Type {
         Type::Named(name) => {
             let mut name = name.clone();
             change_arguments(&mut name, |ty| *ty = substitute(ty, arguments));
-            Type::Named(name)
+            let ty = Type::Named(name);
+            let field = missing_field(&ty).and_then(|(owner, alias)| declared_field(&owner, &alias));
+            field.unwrap_or(ty)
         }
         Type::List(element) => Type::List(one(element)),
         Type::Task(result) => Type::Task(one(result)),
