@@ -3547,6 +3547,7 @@ fn lower_inner(
             enum_name,
             variant,
             arguments,
+            ..
         } => {
             let layout = &l[enum_name];
             let tag = layout

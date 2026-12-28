@@ -75,6 +75,9 @@ pub fn check_incremental_with_files(
 /// absent. A program that declares its own `Option` keeps it.
 const OPTION_SOURCE: &str = "enum Option<T> { Some(T), None }";
 
+/// `User::email` is a `Field<User, string>`: which field of which struct, and what it holds.
+const FIELD_SOURCE: &str = "struct Field<S, T> { name: string }";
+
 fn declares_type(program: &Program, name: &str) -> bool {
     program.structs.iter().any(|structure| structure.name == name)
         || program.enums.iter().any(|enumeration| enumeration.name == name)
@@ -85,6 +88,14 @@ fn with_option_enum(program: &Program) -> Program {
     let prelude = parse(std::path::Path::new("std::option"), OPTION_SOURCE)
         .expect("the Option declaration parses");
     program.enums.extend(prelude.enums);
+    program
+}
+
+fn with_field_struct(program: &Program) -> Program {
+    let mut program = program.clone();
+    let prelude = parse(std::path::Path::new("std::field"), FIELD_SOURCE)
+        .expect("the Field declaration parses");
+    program.structs.extend(prelude.structs);
     program
 }
 
@@ -156,6 +167,13 @@ fn check_with_stats(
         with_option = with_option_enum(program);
         &with_option
     };
+    let with_field;
+    let program = if declares_type(program, names::FIELD) {
+        program
+    } else {
+        with_field = with_field_struct(program);
+        &with_field
+    };
     let started;
     let program = if program.functions.iter().any(|function| function.asynchronous) {
         started = with_starters(program);
@@ -163,6 +181,7 @@ fn check_with_stats(
     } else {
         program
     };
+    names::remember_modules(program);
     let mut layout_errors = Vec::new();
     let mut layouts = layouts(program, &mut layout_errors);
     TEMPLATES.with(|templates| *templates.borrow_mut() = Templates::of(program));
@@ -953,7 +972,8 @@ fn method_of(
         return Some(name.to_owned());
     }
     let plain = names::plain(name);
-    let functions = names::in_modules_of(receiver, plain);
+    let mut functions = names::in_modules_of(receiver, plain);
+    functions.extend(names::in_modules_of_fields(receiver, plain));
     if let Some(function) = functions.into_iter().find(|name| takes(name)) {
         return Some(function);
     }
@@ -1153,19 +1173,32 @@ fn specialize_call(
         return name.into();
     }
     // With its types written out, nothing has to be found from the arguments.
-    let written = !type_arguments.is_empty();
+    let written = !type_arguments.is_empty() && !type_arguments.contains(&names::to_infer());
     if !written && arguments.len() != template.params.len() {
         return name.into();
     }
     let mut substitutions: HashMap<String, Type> =
         template.type_params.iter().cloned().zip(type_arguments.iter().cloned()).collect();
+    substitutions.retain(|_, ty| *ty != names::to_infer());
     for (param, argument) in template.params.iter().zip(arguments).filter(|_| !written) {
         // The type of an argument may not be known yet, and may not matter either.
         let Some(actual) = infer_generic_expr(argument, env, signatures) else { continue };
+        let known = substitutions.clone();
         if !unify_generic(&param.ty, &actual, &mut substitutions) {
+            let expected = generics::substitute(&param.ty, &known);
+            if expected == Type::I64 && flexible_integer(argument) {
+                substitutions = known;
+                continue;
+            }
+            let shown = super::analyzer::display_type;
             errors.push(Diagnostic {
-                message: format!("type arguments for `{name}` do not agree"),
-                span: None,
+                message: format!(
+                    "type arguments for `{name}` do not agree: `{}` has to be `{}`, but is `{}`",
+                    param.name,
+                    shown(&expected),
+                    shown(&actual)
+                ),
+                span: expression_span(argument),
             });
             return name.into();
         }
@@ -2004,7 +2037,9 @@ fn specialize_wanted(
             enum_name,
             variant,
             arguments,
+            called,
         } => Expr::EnumVariant {
+            called: *called,
             enum_name: enum_name.clone(),
             variant: variant.clone(),
             arguments: arguments
@@ -3720,6 +3755,7 @@ fn expr(
             enum_name,
             variant,
             arguments,
+            ..
         } => {
             let Some(layout) = layouts.get(enum_name) else {
                 errors.push(Diagnostic {
@@ -6273,11 +6309,13 @@ fn apply_rewrite(expression: &mut Expr, rewrites: &Rewrites, defaults: &HashMap<
                 enum_name: enum_name.clone(),
                 variant: std::mem::take(name),
                 arguments: std::mem::take(arguments),
+                called: true,
             },
             Expr::Name(name) => Expr::EnumVariant {
                 enum_name: enum_name.clone(),
                 variant: std::mem::take(name),
                 arguments: Vec::new(),
+                called: false,
             },
             _ => return,
         };

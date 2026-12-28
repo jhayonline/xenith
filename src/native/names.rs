@@ -12,7 +12,7 @@
 
 use super::check::{children_mut, is_builtin, visit_expr_post_mut, visit_statement_roots_mut};
 use super::generics;
-use super::syntax::{Diagnostic, Expr, Program, Stmt, Type, unlocated};
+use super::syntax::{Alias, Diagnostic, Enum, Expr, Program, Span, Stmt, Struct, Type, unlocated};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -43,6 +43,25 @@ struct Names {
     types: HashMap<String, String>,
 }
 
+/// The type of `User::email`, which is built in.
+pub const FIELD: &str = "Field";
+
+/// What stands in a call for a type argument that has to be found from the other arguments.
+/// `User::find_by_id(1)` only gives the first one of `find_by_id`.
+pub fn to_infer() -> Type {
+    Type::Generic("?".into())
+}
+
+/// The declarations of the files that are resolved already, and of the current one.
+#[derive(Default)]
+struct Known {
+    structs: HashMap<String, Struct>,
+    enums: HashMap<String, Enum>,
+    aliases: HashMap<String, Alias>,
+    /// How many type parameters each function has.
+    functions: HashMap<String, usize>,
+}
+
 /// Something that can't be resolved, and the module it is in.
 pub struct Failure {
     pub module: usize,
@@ -55,6 +74,7 @@ pub fn link(mut modules: Vec<Module>) -> Result<Program, Failure> {
     let mut offered: Vec<Names> = Vec::new();
     let mut taken = HashSet::new();
     let mut uses = HashMap::new();
+    let mut known = Known::default();
     for module in &mut modules {
         for function in &mut module.program.functions {
             taken.extend(function.params.iter().map(|parameter| parameter.name.clone()));
@@ -91,9 +111,14 @@ pub fn link(mut modules: Vec<Module>) -> Result<Program, Failure> {
             .structs
             .iter()
             .map(|item| (&item.name, item.exported))
-            .chain(program.enums.iter().map(|item| (&item.name, item.exported)));
+            .chain(program.enums.iter().map(|item| (&item.name, item.exported)))
+            .chain(program.aliases.iter().map(|item| (&item.name, item.exported)));
         for (name, exported) in types {
-            let identity = identity(name, exported, &taken);
+            let mut identity = identity(name, exported, &taken);
+            if index == main && identity == FIELD {
+                // So that the built-in one can be used next to it.
+                identity.push_str(MAIN);
+            }
             if exported {
                 offers.types.insert(name.clone(), identity.clone());
             }
@@ -152,6 +177,8 @@ pub fn link(mut modules: Vec<Module>) -> Result<Program, Failure> {
             type_parameters: Vec::new(),
             taken: &mut taken,
             uses: HashSet::new(),
+            known: &mut known,
+            at: None,
             diagnostics,
         };
         resolver.program(&mut modules[index].program, &own, &mut uses);
@@ -175,6 +202,7 @@ pub fn link(mut modules: Vec<Module>) -> Result<Program, Failure> {
         enums: vec![],
         functions: vec![],
         constants: vec![],
+        aliases: vec![],
         linked: true,
     };
     // A constant may use those before it, so modules come before the files that import them.
@@ -291,6 +319,29 @@ pub fn in_modules_of(ty: &Type, name: &str) -> Vec<String> {
     }
 }
 
+thread_local! {
+    /// `Struct::modules` of the program that is being checked.
+    static FIELD_MODULES: std::cell::RefCell<HashMap<String, Vec<String>>> = std::cell::RefCell::default();
+}
+
+pub fn remember_modules(program: &Program) {
+    let structs = program.structs.iter().filter(|item| !item.modules.is_empty());
+    let modules = structs.map(|item| (item.name.clone(), item.modules.clone())).collect();
+    FIELD_MODULES.with(|known| *known.borrow_mut() = modules);
+}
+
+/// What the function `name` would be called in the modules whose aliases the fields of the
+/// type use, as those of `struct User { id: PrimaryKey<i64> }` do.
+pub fn in_modules_of_fields(ty: &Type, name: &str) -> Vec<String> {
+    let mut types = Vec::new();
+    generics::names_in(ty, &mut types);
+    FIELD_MODULES.with(|known| {
+        let known = known.borrow();
+        let modules = types.iter().filter_map(|ty| known.get(generics::base(ty))).flatten();
+        modules.map(|module| format!("{name}{module}")).collect()
+    })
+}
+
 /// `text` with names as they are written in source. If that makes two of them the same,
 /// those of modules are followed by the module: `Item (one)`.
 pub fn display(text: &str) -> String {
@@ -355,6 +406,78 @@ fn last_word(text: &str) -> &str {
     &text[start..]
 }
 
+/// The part of an identity that says which module it is in, for one that others can use.
+fn module_of(name: &str) -> Option<&str> {
+    let identity = &name[name.find('$')?..];
+    (identity != MAIN && !identity.ends_with("~$")).then_some(identity)
+}
+
+/// How deep aliases can go. Only one that uses itself goes deeper.
+const DEEPEST: usize = 64;
+
+impl Known {
+    fn alias_of<'a>(&self, ty: &'a Type) -> Option<&'a str> {
+        let Type::Named(name) = ty else { return None };
+        Some(generics::base(name)).filter(|name| self.aliases.contains_key(*name))
+    }
+
+    fn expand(&self, ty: &mut Type, depth: usize) -> Result<(), String> {
+        let inside = |ty: &mut Type| self.expand(ty, depth);
+        match ty {
+            Type::Named(name) => {
+                let (base, mut arguments) = generics::parts(name).unwrap_or((name, Vec::new()));
+                let Some(alias) = self.aliases.get(base) else {
+                    if !arguments.is_empty() {
+                        arguments.iter_mut().try_for_each(inside)?;
+                        *name = generics::applied(base, &arguments);
+                    }
+                    return Ok(());
+                };
+                if depth > DEEPEST {
+                    return Err(format!("the type `{}` is made of itself", display(base)));
+                }
+                if arguments.len() != alias.type_params.len() {
+                    return Err(format!(
+                        "`{}` has {} type parameters, but is given {}",
+                        display(base),
+                        alias.type_params.len(),
+                        arguments.len()
+                    ));
+                }
+                let arguments = alias.type_params.iter().cloned().zip(arguments).collect();
+                let mut target = generics::substitute(&alias.target, &arguments);
+                if let Some(wanted) = &alias.field {
+                    self.expand(&mut target, depth + 1)?;
+                    target = self.field_declared_as(&target, wanted)?;
+                }
+                *ty = target;
+                self.expand(ty, depth + 1)
+            }
+            Type::List(element) | Type::Task(element) => inside(element),
+            Type::Map(key, value) => inside(key).and_then(|()| inside(value)),
+            Type::Tuple(elements) => elements.iter_mut().try_for_each(inside),
+            Type::Function(parameters, result) => {
+                parameters.iter_mut().try_for_each(inside)?;
+                inside(result)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// The type of the field that the struct `ty` declares as a `wanted`.
+    fn field_declared_as(&self, ty: &Type, wanted: &Type) -> Result<Type, String> {
+        let missing = || {
+            let shown = |ty| display(&super::analyzer::display_type(ty));
+            format!("`{}` has no field that is a `{}`", shown(ty), shown(wanted))
+        };
+        let Type::Named(name) = ty else { return Err(missing()) };
+        let structure = self.structs.get(name).ok_or_else(missing)?;
+        let wanted = self.alias_of(wanted).ok_or_else(missing)?;
+        let field = structure.fields.iter().find(|field| self.alias_of(&field.ty) == Some(wanted));
+        field.map(|field| field.ty.clone()).ok_or_else(missing)
+    }
+}
+
 /// Replaces the names in one file by those of the declarations they stand for.
 struct Resolver<'a> {
     visible: &'a Names,
@@ -368,6 +491,9 @@ struct Resolver<'a> {
     taken: &'a mut HashSet<String>,
     /// What the current declaration uses. Methods start with a `.`.
     uses: HashSet<String>,
+    known: &'a mut Known,
+    /// Where the current expression is.
+    at: Option<Span>,
     diagnostics: Vec<Diagnostic>,
 }
 
@@ -382,14 +508,27 @@ impl Resolver<'_> {
             name.clone_from(&names[name.as_str()]);
             uses.entry(name.clone()).or_default().extend(std::mem::take(&mut resolver.uses));
         };
+        self.declare(program, own);
+        if !self.diagnostics.is_empty() {
+            return;
+        }
         for structure in &mut program.structs {
             self.type_parameters.clone_from(&structure.type_params);
-            for field in &mut structure.fields {
-                self.ty(&mut field.ty);
+            let identity = &own.types[&structure.name];
+            for (field, named) in structure.fields.iter_mut().zip(&self.known.structs[identity].fields.clone()) {
+                field.ty = named.ty.clone();
+                if let Some(alias) = self.known.alias_of(&field.ty) {
+                    structure.modules.extend(module_of(alias).map(str::to_owned));
+                    field.alias = Some(field.ty.clone());
+                }
+                self.expand(&mut field.ty);
                 if let Some(default) = &mut field.default {
                     self.expression(default);
                 }
             }
+            structure.modules.sort();
+            structure.modules.dedup();
+            self.known.structs.get_mut(identity).expect("it was declared").modules.clone_from(&structure.modules);
             finish(self, &mut structure.name, &own.types);
         }
         for enumeration in &mut program.enums {
@@ -416,6 +555,150 @@ impl Resolver<'_> {
             self.locals.clear();
             finish(self, &mut function.name, &own.values);
         }
+    }
+
+    /// Makes the declarations of this file known, with the names in their types resolved.
+    /// They can be used before the place where they are declared.
+    fn declare(&mut self, program: &Program, own: &Names) {
+        for alias in &program.aliases {
+            let mut alias = alias.clone();
+            self.name_type(&mut alias.target);
+            if let Some(field) = &mut alias.field {
+                self.name_type(field);
+            }
+            let declared = |name: &String| *name == alias.name;
+            if program.structs.iter().map(|item| &item.name).any(declared)
+                || program.enums.iter().map(|item| &item.name).any(declared)
+                || program.aliases.iter().map(|item| &item.name).filter(|name| declared(name)).count() > 1
+            {
+                self.diagnostics.push(Diagnostic::at(format!("duplicate type `{}`", alias.name), alias.span));
+            }
+            self.known.aliases.insert(own.types[&alias.name].clone(), alias);
+        }
+        for structure in &program.structs {
+            let mut structure = structure.clone();
+            structure.fields.iter_mut().for_each(|field| self.name_type(&mut field.ty));
+            self.known.structs.insert(own.types[&structure.name].clone(), structure);
+        }
+        for alias in program.aliases.iter().filter(|alias| alias.type_params.is_empty()) {
+            self.at = Some(alias.span);
+            self.expand(&mut Type::Named(own.types[&alias.name].clone()));
+        }
+        self.at = None;
+        for enumeration in &program.enums {
+            self.known.enums.insert(own.types[&enumeration.name].clone(), enumeration.clone());
+        }
+        for function in &program.functions {
+            if let Some((ty, _)) = function.name.split_once("::")
+                && !own.types.contains_key(ty)
+            {
+                self.diagnostics.push(Diagnostic::at(
+                    format!("`{}` has to be in the file that declares the type `{ty}`", function.name),
+                    function.span,
+                ));
+            }
+            self.known.functions.insert(own.values[&function.name].clone(), function.type_params.len());
+        }
+        self.uses.clear();
+    }
+
+    /// Puts the types that aliases stand for in their place.
+    fn expand(&mut self, ty: &mut Type) {
+        if let Err(message) = self.known.expand(ty, 0) {
+            self.diagnostics.push(Diagnostic { message, span: self.at });
+        }
+    }
+
+    fn ty(&mut self, ty: &mut Type) {
+        self.name_type(ty);
+        self.expand(ty);
+    }
+
+    /// The name of a type in an expression, which can be an alias of a struct or enum.
+    fn type_in_expression(&mut self, name: &mut String) {
+        self.type_name(name);
+        let mut ty = Type::Named(name.clone());
+        self.expand(&mut ty);
+        if let Type::Named(expanded) = ty {
+            *name = expanded;
+        }
+    }
+
+    /// What `Name::member` is, where `Name` isn't an enum with that variant.
+    fn type_member(&mut self, expression: &mut Expr) {
+        let Expr::EnumVariant { enum_name, variant, arguments, called } = expression else { return };
+        let is_parameter = self.type_parameters.contains(enum_name);
+        let ty = if is_parameter { Type::Generic(enum_name.clone()) } else { Type::Named(enum_name.clone()) };
+        let base = generics::base(enum_name);
+        let has_variant = self.known.enums.get(base).is_some_and(|item| {
+            item.variants.iter().any(|known| known.name == *variant)
+        });
+        let is_known = self.known.enums.contains_key(base) || self.known.structs.contains_key(base);
+        if has_variant || !is_known && !is_parameter {
+            return;
+        }
+        let shown = display(enum_name);
+        if !*called {
+            let Some(structure) = self.known.structs.get(base) else { return };
+            let Some(field) = structure.fields.iter().find(|field| field.name == *variant) else {
+                let message = format!("`{shown}` has no field `{variant}`");
+                self.diagnostics.push(Diagnostic { message, span: self.at });
+                return;
+            };
+            let given = generics::parts(enum_name).map(|(_, given)| given).unwrap_or_default();
+            let given = structure.type_params.iter().cloned().zip(given).collect();
+            let mut holds = generics::substitute(&field.ty, &given);
+            self.expand(&mut holds);
+            let name = Expr::String(variant.clone());
+            *expression = Expr::StructLiteral {
+                name: generics::applied(FIELD, &[ty, holds]),
+                fields: vec![("name".into(), name)],
+            };
+            return;
+        }
+        let Some((name, type_arguments)) = self.function_of_type(&ty, variant) else {
+            let message = format!(
+                "`{shown}` has no function `{variant}`: declare `function {shown}::{variant}(...)` next to the type, or a `function {variant}<T>(...)`"
+            );
+            self.diagnostics.push(Diagnostic { message, span: self.at });
+            return;
+        };
+        self.uses.insert(name.clone());
+        *expression = Expr::Call {
+            name,
+            method: false,
+            type_arguments,
+            arguments: std::mem::take(arguments),
+            span: self.at.unwrap_or(Span::new(0, 0)),
+        };
+    }
+
+    /// The function that `ty::name(...)` calls, and its type arguments: one that belongs to
+    /// the type, or a generic one, which gets the type as its first type argument.
+    fn function_of_type(&self, ty: &Type, name: &str) -> Option<(String, Vec<Type>)> {
+        let mut candidates = Vec::new();
+        if let Type::Named(type_name) = ty {
+            let (base, given) = generics::parts(type_name).unwrap_or((type_name, Vec::new()));
+            let member = format!("{}::{name}", plain(base));
+            let own = self.visible.types.get(plain(base)).is_some_and(|known| known == base);
+            let private = self.visible.values.get(&member).filter(|_| own).cloned();
+            let exported = in_modules_of(&Type::Named(base.into()), &member);
+            if let Some(function) =
+                private.into_iter().chain(exported).find(|name| self.known.functions.contains_key(name))
+            {
+                return Some((function, given));
+            }
+            candidates.extend(in_modules_of(&Type::Named(base.into()), name));
+            let modules = self.known.structs.get(base).map(|item| item.modules.as_slice());
+            candidates.extend(modules.unwrap_or_default().iter().map(|module| format!("{name}{module}")));
+        }
+        let visible = self.visible.values.get(name).cloned();
+        visible.into_iter().chain(candidates).find_map(|function| {
+            let parameters = *self.known.functions.get(&function)?;
+            let mut arguments = vec![to_infer(); parameters];
+            arguments.first_mut()?.clone_from(ty);
+            Some((function, arguments))
+        })
     }
 
     fn is_local(&self, name: &str) -> bool {
@@ -473,18 +756,18 @@ impl Resolver<'_> {
         }
     }
 
-    fn ty(&mut self, ty: &mut Type) {
+    fn name_type(&mut self, ty: &mut Type) {
         match ty {
             Type::Named(name) => self.type_name(name),
-            Type::List(element) | Type::Task(element) => self.ty(element),
+            Type::List(element) | Type::Task(element) => self.name_type(element),
             Type::Map(key, value) => {
-                self.ty(key);
-                self.ty(value);
+                self.name_type(key);
+                self.name_type(value);
             }
-            Type::Tuple(elements) => elements.iter_mut().for_each(|element| self.ty(element)),
+            Type::Tuple(elements) => elements.iter_mut().for_each(|element| self.name_type(element)),
             Type::Function(parameters, result) => {
-                parameters.iter_mut().for_each(|parameter| self.ty(parameter));
-                self.ty(result);
+                parameters.iter_mut().for_each(|parameter| self.name_type(parameter));
+                self.name_type(result);
             }
             _ => {}
         }
@@ -500,7 +783,7 @@ impl Resolver<'_> {
         if let Some((base, mut arguments)) = generics::parts(name) {
             let mut base = base.to_owned();
             self.type_name(&mut base);
-            arguments.iter_mut().for_each(|ty| self.ty(ty));
+            arguments.iter_mut().for_each(|ty| self.name_type(ty));
             *name = generics::applied(&base, &arguments);
             return;
         }
@@ -589,6 +872,11 @@ impl Resolver<'_> {
 
     fn expression(&mut self, expression: &mut Expr) {
         match expression {
+            Expr::Located(inner, span) => {
+                let outside = self.at.replace(*span);
+                self.expression(inner);
+                self.at = outside;
+            }
             Expr::Name(name) => self.value(name),
             Expr::Field { base, name } => {
                 let Some((namespace, position)) = self.namespace(base) else {
@@ -616,18 +904,21 @@ impl Resolver<'_> {
                 arguments.iter_mut().for_each(|argument| self.expression(argument));
             }
             Expr::StructLiteral { name, fields } => {
-                self.type_name(name);
+                self.type_in_expression(name);
                 fields.iter_mut().for_each(|(_, value)| self.expression(value));
             }
             Expr::EnumVariant { enum_name, arguments, .. } => {
-                self.type_name(enum_name);
+                if !self.type_parameters.contains(enum_name) {
+                    self.type_in_expression(enum_name);
+                }
                 arguments.iter_mut().for_each(|argument| self.expression(argument));
+                self.type_member(expression);
             }
             Expr::Match { subject, arms } => {
                 self.expression(subject);
                 for arm in arms {
                     if let Some(name) = &mut arm.enum_name {
-                        self.type_name(name);
+                        self.type_in_expression(name);
                     }
                     let outside = self.locals.len();
                     self.locals.extend(arm.binding.clone());

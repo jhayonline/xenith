@@ -29,6 +29,7 @@ pub struct Program {
     pub enums: Vec<Enum>,
     pub functions: Vec<Function>,
     pub constants: Vec<Constant>,
+    pub aliases: Vec<Alias>,
     /// Whether names stand for declarations already. See `names`.
     pub linked: bool,
 }
@@ -55,6 +56,18 @@ pub struct EnumVariant {
     pub name: String,
     pub payload: Vec<Type>,
 }
+/// `type Name<T> = target;`, another name for a type. A linked program has none left.
+#[derive(Debug, Clone)]
+pub struct Alias {
+    pub name: String,
+    pub exported: bool,
+    pub type_params: Vec<String>,
+    pub target: Type,
+    /// `type Key<T> = T::Id;` stands for the type of the field in `T` that is declared as an
+    /// `Id`. This is that `Id`, and `T` the target.
+    pub field: Option<Type>,
+    pub span: Span,
+}
 #[derive(Debug, Clone)]
 pub struct Import {
     pub names: Vec<ImportName>,
@@ -74,11 +87,16 @@ pub struct Struct {
     pub fields: Vec<Field>,
     /// The file that declares the struct, for diagnostics about its fields.
     pub file: String,
+    /// The modules that declare the aliases its fields use. Their functions are methods of
+    /// the struct too. Found when the program is linked.
+    pub modules: Vec<String>,
 }
 #[derive(Debug, Clone)]
 pub struct Field {
     pub name: String,
     pub ty: Type,
+    /// The type as it is written, if it is an alias. Found when the program is linked.
+    pub alias: Option<Type>,
     /// `name: type = default`. A struct literal that leaves the field out
     /// gets this value; it must be a constant.
     pub default: Option<Expr>,
@@ -191,10 +209,13 @@ pub enum Expr {
     /// The statements of a closure such as `fn(n: i32) -> i32 { return n; }`. Never found
     /// anywhere else.
     Block(Vec<Stmt>),
+    /// `Name::member`, or `Name::member(...)` if it is `called`. When names are linked, the
+    /// members of anything but an enum become something else.
     EnumVariant {
         enum_name: String,
         variant: String,
         arguments: Vec<Expr>,
+        called: bool,
     },
     Match {
         subject: Box<Expr>,
@@ -299,7 +320,7 @@ pub struct Diagnostic {
 }
 
 impl Diagnostic {
-    fn at(message: impl Into<String>, span: Span) -> Self {
+    pub(super) fn at(message: impl Into<String>, span: Span) -> Self {
         Self {
             message: message.into(),
             span: Some(span),
@@ -860,6 +881,42 @@ impl Parser {
             matches!(tokens[0].as_str(), "struct" | "enum") && tokens[1] == "Task" && tokens[2] == "<"
         })
     }
+    /// `Name<T> = type;`, after `type`.
+    fn alias(&mut self, exported: bool) -> Result<Alias, Vec<Diagnostic>> {
+        let span = self.location();
+        let name = self.identifier("type name")?;
+        let type_params = self.type_parameter_names()?;
+        self.need("=")?;
+        let mut target = self.ty()?;
+        genericize_type(&mut target, &type_params.iter().cloned().collect());
+        let mut field = None;
+        if self.peek() == Some("::") {
+            self.take();
+            field = Some(self.ty()?);
+        }
+        self.semicolon();
+        Ok(Alias { name, exported, type_params, target, field, span })
+    }
+
+    /// `::member` or `::member(...)`, after the name of a type.
+    fn type_member(&mut self, type_name: String) -> Result<Expr, Vec<Diagnostic>> {
+        self.need("::")?;
+        let variant = self.identifier("enum variant name")?;
+        let called = self.peek() == Some("(");
+        let mut arguments = Vec::new();
+        if called {
+            self.take();
+            while self.peek() != Some(")") {
+                if !arguments.is_empty() {
+                    self.need(",")?;
+                }
+                arguments.push(self.expr()?);
+            }
+            self.need(")")?;
+        }
+        Ok(Expr::EnumVariant { enum_name: type_name, variant, arguments, called })
+    }
+
     fn type_parameter_names(&mut self) -> Result<Vec<String>, Vec<Diagnostic>> {
         let mut names = Vec::new();
         if self.peek() != Some("<") {
@@ -900,6 +957,7 @@ impl Parser {
         let mut structs = vec![];
         let mut enums = vec![];
         let mut constants = vec![];
+        let mut aliases = vec![];
         let mut imports = vec![];
         while self.i < self.tokens.len() {
             if self.peek() == Some("grab") {
@@ -1007,6 +1065,7 @@ impl Parser {
                     fields.push(Field {
                         name: field,
                         ty,
+                        alias: None,
                         default,
                     });
                     if self.tokens.get(self.i).map(String::as_str) == Some(",") {
@@ -1022,6 +1081,7 @@ impl Parser {
                     type_params,
                     fields,
                     file: self.file.clone(),
+                    modules: Vec::new(),
                 });
                 continue;
             }
@@ -1044,6 +1104,12 @@ impl Parser {
                     span,
                     file: self.file.clone(),
                 });
+                continue;
+            }
+            // `type` is a keyword only here, like `const`.
+            if self.peek() == Some("type") {
+                self.take();
+                aliases.push(self.alias(exported)?);
                 continue;
             }
             if self.tokens.get(self.i).map(String::as_str) == Some("enum") {
@@ -1115,7 +1181,12 @@ impl Parser {
             }
             let function_span = self.location();
             self.take();
-            let name = self.identifier("function name")?;
+            let mut name = self.identifier("function name")?;
+            // `function User::new()` belongs to the type `User`.
+            if self.peek() == Some("::") {
+                self.take();
+                name = format!("{name}::{}", self.identifier("function name")?);
+            }
             let mut type_params = Vec::new();
             if self.peek() == Some("<") {
                 self.take();
@@ -1235,6 +1306,7 @@ impl Parser {
                 enums,
                 functions,
                 constants,
+                aliases,
                 linked: false,
             })
         } else {
@@ -2121,51 +2193,9 @@ impl Parser {
         {
             self.take();
             let enumeration = self.identifier("enum name")?;
-            self.need("::")?;
-            let variant = self.identifier("enum variant name")?;
-            let arguments = if self.peek() == Some("(") {
-                self.take();
-                let mut arguments = Vec::new();
-                if self.peek() != Some(")") {
-                    arguments.push(self.expr()?);
-                    while self.peek() == Some(",") {
-                        self.take();
-                        arguments.push(self.expr()?);
-                    }
-                }
-                self.need(")")?;
-                arguments
-            } else {
-                Vec::new()
-            };
-            Ok(Expr::EnumVariant {
-                enum_name: format!("{s}__{enumeration}"),
-                variant,
-                arguments,
-            })
-        } else if self.tokens.get(self.i).map(String::as_str) == Some("::") {
-            self.take();
-            let variant = self.identifier("enum variant name")?;
-            let arguments = if self.peek() == Some("(") {
-                self.take();
-                let mut arguments = Vec::new();
-                if self.peek() != Some(")") {
-                    arguments.push(self.expr()?);
-                    while self.peek() == Some(",") {
-                        self.take();
-                        arguments.push(self.expr()?);
-                    }
-                }
-                self.need(")")?;
-                arguments
-            } else {
-                Vec::new()
-            };
-            Ok(Expr::EnumVariant {
-                enum_name: s,
-                variant,
-                arguments,
-            })
+            self.type_member(format!("{s}__{enumeration}"))
+        } else if self.peek() == Some("::") {
+            self.type_member(s)
         } else if self.has_generic_suffix() {
             self.take();
             let mut arguments = vec![self.ty()?];
@@ -2176,28 +2206,7 @@ impl Parser {
             self.need(">")?;
             let specialized = applied(&s, &arguments);
             if self.peek() == Some("::") {
-                self.take();
-                let variant = self.identifier("enum variant name")?;
-                let payload = if self.peek() == Some("(") {
-                    self.take();
-                    let mut payload = Vec::new();
-                    if self.peek() != Some(")") {
-                        payload.push(self.expr()?);
-                        while self.peek() == Some(",") {
-                            self.take();
-                            payload.push(self.expr()?);
-                        }
-                    }
-                    self.need(")")?;
-                    payload
-                } else {
-                    Vec::new()
-                };
-                Ok(Expr::EnumVariant {
-                    enum_name: specialized,
-                    variant,
-                    arguments: payload,
-                })
+                self.type_member(specialized)
             } else if self.peek() == Some("{") {
                 self.take();
                 let mut fields = vec![];

@@ -43,6 +43,11 @@ fn written(ty: &Type) -> String {
     }
 }
 
+/// The name without its type arguments.
+pub fn base(name: &str) -> &str {
+    name.split('<').next().unwrap_or(name)
+}
+
 /// Whether the name still has type parameters in it, as in a generic declaration.
 pub fn is_open(name: &str) -> bool {
     name.contains(PARAMETER)
