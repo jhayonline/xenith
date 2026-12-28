@@ -58,7 +58,7 @@ syn match xenithFloat "\<\d\+\.\d*"
 syn match xenithFunctionCall "\<\w\+\ze\s*("
 " With its type written: `read_json<User>(...)`.
 syn match xenithFunctionCall "\<\w\+\ze<[A-Za-z0-9_<>, .]*>("
-syn match xenithBuiltin "\<\%(echo\|len\|map\|filter\|flat_map\|range\|find\|contains\|append\|remove\|validate\|serialize\)\>\ze\s*("
+syn match xenithBuiltin "\<\%(echo\|len\|map\|filter\|flat_map\|range\|find\|contains\|append\|remove\|validate\|serialize\|raw\)\>\ze\s*("
 syn match xenithBuiltin "\<deserialize\>\ze[<(]"
 " A field after a dot reads as a member, not a call.
 syn match xenithMember "\.\zs\w\+"
@@ -69,6 +69,8 @@ syn match xenithEscape contained "\\."
 
 syn region xenithString start=+"+ skip=+\\.+ end=+"+
       \ contains=xenithEscape,@Spell
+" In `raw("...")` every character stands for itself.
+syn region xenithRawString start=+\%(\%(\.\|::\)\@<!\<raw(\)\@<="+ end=+"+
 
 " --- Operators and punctuation -------------------------------------------
 syn match xenithOperator "\.\.\|++\|--\|+=\|-=\|\*=\|/=\|==\|!=\|<=\|>=\|&&\|||\|[-+*/%^<>=!?]"
@@ -107,6 +109,7 @@ hi def link xenithFunctionCall  Function
 hi def link xenithMember        Identifier
 
 hi def link xenithString        String
+hi def link xenithRawString     String
 hi def link xenithEscape        SpecialChar
 
 hi def link xenithArrow         Operator

@@ -23,11 +23,12 @@ function! s:StripTrailingComment(line) abort
   " "a # b" does not truncate the line.
   let l:result = ''
   let l:quote = ''
+  let l:raw = 0
   let l:index = 0
   while l:index < strlen(a:line)
     let l:char = a:line[l:index]
     if l:quote !=# ''
-      if l:char ==# '\' && l:quote ==# '"'
+      if l:char ==# '\' && l:quote ==# '"' && !l:raw
         let l:result .= a:line[l:index : l:index + 1]
         let l:index += 2
         continue
@@ -37,6 +38,8 @@ function! s:StripTrailingComment(line) abort
       endif
     elseif l:char ==# '"' || l:char ==# '`'
       let l:quote = l:char
+      " In `raw("...")` a backslash stands for itself.
+      let l:raw = l:result =~# '\%(\.\|::\)\@<!\<raw($'
     elseif l:char ==# '#'
       break
     endif
