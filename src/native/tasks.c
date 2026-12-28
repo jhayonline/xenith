@@ -212,7 +212,18 @@ static int xenith_events_always(int fd) { struct epoll_event event; memset(&even
 #else
 static int xenith_events_open(void) { int fd = kqueue(); if (fd >= 0) fcntl(fd, F_SETFD, FD_CLOEXEC); return fd; }
 static int xenith_events_change(int fd, int filter, int flags) { struct kevent change; EV_SET(&change, (uintptr_t)fd, filter, flags, 0, 0, NULL); int result; do { result = kevent(xenith_events, &change, 1, NULL, 0, NULL); } while (result < 0 && errno == EINTR); return result >= 0; }
-static int xenith_events_ask(int fd) { return xenith_events_change(fd, xenith_task->writes ? EVFILT_WRITE : EVFILT_READ, EV_ADD | EV_ONESHOT); }
+// These go along with the next look at what happened, instead of in a call of their own. The
+// socket may be closed by then, and its number may be another one's. That only gives an event
+// for which nobody waits.
+#define XENITH_CHANGES 256
+static struct kevent xenith_changes[XENITH_CHANGES];
+static int xenith_change_count;
+static int xenith_events_ask(int fd) {
+    int filter = xenith_task->writes ? EVFILT_WRITE : EVFILT_READ;
+    if (xenith_change_count == XENITH_CHANGES) return xenith_events_change(fd, filter, EV_ADD | EV_ONESHOT);
+    EV_SET(&xenith_changes[xenith_change_count++], (uintptr_t)fd, filter, EV_ADD | EV_ONESHOT, 0, 0, NULL);
+    return 1;
+}
 static int xenith_events_always(int fd) { return xenith_events_change(fd, EVFILT_READ, EV_ADD); }
 #endif
 static int xenith_events_ready(void) { if (xenith_events < 0) xenith_events = xenith_events_open(); return xenith_events >= 0; }
@@ -265,12 +276,15 @@ static void xenith_events_take(int sleeps) {
             if (fd < xenith_socket_room && xenith_sockets[fd] && !xenith_events_ask(fd)) xenith_wake_socket(fd, 1, 1, 1);
         }
 #else
-        struct kevent events[256];
+        // As many as there are changes, so that there is room to say what is wrong with each.
+        struct kevent events[XENITH_CHANGES];
         struct timespec limit = {wait / 1000000000, wait % 1000000000};
-        int count = kevent(xenith_events, NULL, 0, events, 256, wait < 0 ? NULL : &limit);
+        int count = kevent(xenith_events, xenith_changes, xenith_change_count, events, XENITH_CHANGES, wait < 0 ? NULL : &limit);
+        // An interrupted call has taken the changes too.
+        xenith_change_count = 0;
         for (int i = 0; i < count; i++) {
             int fd = (int)events[i].ident;
-            if (fd == xenith_helper_done[0]) xenith_jobs_collect(); else xenith_wake_socket(fd, events[i].filter == EVFILT_READ, events[i].filter == EVFILT_WRITE, 1);
+            if (fd == xenith_helper_done[0]) xenith_jobs_collect(); else if (events[i].flags & EV_ERROR) xenith_wake_socket(fd, events[i].filter == EVFILT_READ, events[i].filter == EVFILT_WRITE, 1); else xenith_wake_socket(fd, events[i].filter == EVFILT_READ, events[i].filter == EVFILT_WRITE, 1);
         }
 #endif
     } else if (wait > 0) {
@@ -540,6 +554,9 @@ void xenith_host_task_workers(int64_t count, int64_t *out) {
                 close(alive[1]); free(workers); free(started);
                 // Each needs its own way to hear about its sockets.
                 if (xenith_events >= 0) { close(xenith_events); xenith_events = -1; }
+#if !defined(__linux__)
+                xenith_change_count = 0;
+#endif
                 if (xenith_helper_done[0] >= 0) { close(xenith_helper_done[0]); close(xenith_helper_done[1]); xenith_helper_done[0] = xenith_helper_done[1] = -1; }
                 pthread_t thread; if (!pthread_create(&thread, NULL, xenith_watch_parent, (void *)(intptr_t)alive[0])) pthread_detach(thread);
                 xenith_shared_in(i); out[0] = i + 1; return;
@@ -799,8 +816,38 @@ static void **xenith_secure;
 static int64_t xenith_secure_room;
 static void *xenith_secure_of(int64_t connection) { return connection >= 0 && connection < xenith_secure_room ? xenith_secure[connection] : NULL; }
 
-// How long a connection may take to read or write, as `timeout` set it.
-static int64_t xenith_socket_limit(int fd, int writes) { struct timeval limit = {0, 0}; socklen_t size = sizeof(limit); if (getsockopt(fd, SOL_SOCKET, writes ? SO_SNDTIMEO : SO_RCVTIMEO, &limit, &size) || (!limit.tv_sec && !limit.tv_usec)) return -1; return (int64_t)limit.tv_sec * 1000 + (limit.tv_usec + 999) / 1000; }
+// What is known of each socket, by its number, so that the system isn't asked each time.
+typedef struct {
+    // How long it may take to read or write, as `timeout` set it: in milliseconds, -1 for as
+    // long as it takes, or 0 if that isn't known yet.
+    int64_t limits[2];
+    // Whether the last read took all that was there, and whether something was sent since. The
+    // other side has to answer first then, so there is nothing to read yet.
+    unsigned char is_empty, is_asked;
+} XenithSocket;
+static XenithSocket *xenith_known_sockets;
+static int xenith_known_room;
+static XenithSocket *xenith_socket_known(int fd) {
+    static XenithSocket nothing;
+    if (fd >= xenith_known_room) {
+        int room = xenith_known_room ? xenith_known_room : 64; while (room <= fd) room *= 2;
+        XenithSocket *grown = fd < 0 ? NULL : realloc(xenith_known_sockets, (size_t)room * sizeof(*grown));
+        if (!grown) { memset(&nothing, 0, sizeof(nothing)); return &nothing; }
+        memset(grown + xenith_known_room, 0, (size_t)(room - xenith_known_room) * sizeof(*grown));
+        xenith_known_sockets = grown; xenith_known_room = room;
+    }
+    return fd < 0 ? &nothing : &xenith_known_sockets[fd];
+}
+static void xenith_socket_forget(int fd) { if (fd >= 0 && fd < xenith_known_room) memset(&xenith_known_sockets[fd], 0, sizeof(XenithSocket)); }
+static int64_t xenith_socket_limit(int fd, int writes) {
+    XenithSocket *known = xenith_socket_known(fd);
+    if (!known->limits[writes]) {
+        struct timeval limit = {0, 0}; socklen_t size = sizeof(limit);
+        int is_set = !getsockopt(fd, SOL_SOCKET, writes ? SO_SNDTIMEO : SO_RCVTIMEO, &limit, &size) && (limit.tv_sec || limit.tv_usec);
+        known->limits[writes] = is_set ? (int64_t)limit.tv_sec * 1000 + (limit.tv_usec + 999) / 1000 : -1;
+    }
+    return known->limits[writes];
+}
 
 static const char xenith_timed_out[] = "the TCP connection took too long", xenith_closed_here[] = "the TCP connection was closed by another task";
 // After a call to the library that gave `result`: waits for what it needs to go on, and
@@ -897,6 +944,7 @@ static int xenith_tcp_parse_endpoint(const unsigned char *address, int64_t lengt
 // Sockets never block: whoever needs one waits with `xenith_wait_socket`. Programs that
 // this one starts don't get them, which would keep connections open.
 static void xenith_socket_prepare(int fd) {
+    xenith_socket_forget(fd);
     fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK); fcntl(fd, F_SETFD, FD_CLOEXEC);
 #if defined(SO_NOSIGPIPE)
     int on = 1; setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof(on));
@@ -936,7 +984,12 @@ void xenith_tcp_read(int64_t connection, int64_t maximum, void **out, unsigned c
     unsigned char small[16384], *buffer = maximum <= (int64_t)sizeof(small) ? small : malloc((size_t)maximum);
     if (!buffer) { xenith_allocation_failure(); return; }
     int fd = (int)connection; int64_t received = 0; const char *problem = NULL;
+    XenithSocket *known = xenith_socket_known(fd); int waits = xenith_task_count && known->is_empty && known->is_asked && !xenith_secure_of(connection);
     for (;;) {
+        if (waits) {
+            waits = 0; int waited = xenith_wait_socket(fd, 0, xenith_socket_limit(fd, 0));
+            if (waited <= 0) { problem = waited ? xenith_closed_here : xenith_timed_out; break; }
+        }
         // Another task may have closed the connection while this one waited.
         void *secure = xenith_secure_of(connection);
         if (secure) {
@@ -948,7 +1001,7 @@ void xenith_tcp_read(int64_t connection, int64_t maximum, void **out, unsigned c
             continue;
         }
         received = recv(fd, buffer, (size_t)maximum, 0);
-        if (received >= 0) break;
+        if (received >= 0) { known = xenith_socket_known(fd); known->is_empty = received < maximum; known->is_asked = 0; break; }
         if (errno == EINTR) continue;
         if (errno != EAGAIN && errno != EWOULDBLOCK) { problem = "unable to read TCP connection"; break; }
         int waited = xenith_wait_socket(fd, 0, xenith_socket_limit(fd, 0));
@@ -974,7 +1027,7 @@ void xenith_tcp_write(int64_t connection, void *raw, unsigned char **error, int6
             continue;
         }
         ssize_t count = send(fd, bytes->data + sent, (size_t)left, XENITH_SEND_FLAGS);
-        if (count >= 0) { sent += count; continue; }
+        if (count >= 0) { sent += count; xenith_socket_known(fd)->is_asked = 1; continue; }
         if (errno == EINTR) continue;
         if (errno != EAGAIN && errno != EWOULDBLOCK) { problem = "unable to write TCP connection"; break; }
         int waited = xenith_wait_socket(fd, 1, xenith_socket_limit(fd, 1));
@@ -988,6 +1041,7 @@ void xenith_tcp_close(int64_t connection) {
     void *secure = xenith_secure_of(connection);
     // Says that this was all, without waiting for an answer.
     if (secure) { xenith_secure[connection] = NULL; xenith_tls.ERR_clear_error(); xenith_tls.SSL_shutdown(secure); xenith_tls.SSL_free(secure); xenith_tls.ERR_clear_error(); }
+    xenith_socket_forget((int)connection);
     close((int)connection);
 }
 int64_t xenith_tcp_connect(const unsigned char *address, int64_t length) {
