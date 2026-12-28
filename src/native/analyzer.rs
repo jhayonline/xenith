@@ -1495,20 +1495,30 @@ impl WorkspaceIndex {
             })
             .map(|index| tokens[index].text.as_str())
             .collect();
-        Some(
-            struct_in(owner, &name)?
-                .fields
-                .iter()
-                .filter(|field| !given.contains(&field.name.as_str()))
-                .map(|field| {
-                    (
-                        field.name.clone(),
-                        format!("{}: {}", field.name, display_type(&field.ty)),
-                        CompletionItemKind::FIELD,
-                    )
-                })
-                .collect(),
-        )
+        let left: Vec<_> = struct_in(owner, &name)?
+            .fields
+            .iter()
+            .filter(|field| !given.contains(&field.name.as_str()))
+            .collect();
+        let mut offered: Vec<_> = left
+            .iter()
+            .map(|field| {
+                (
+                    field.name.clone(),
+                    format!("{}: {}", field.name, display_type(&field.ty)),
+                    CompletionItemKind::FIELD,
+                )
+            })
+            .collect();
+        let has_spread = (open + 1..close).any(|index| {
+            tokens[index].text == "."
+                && matches!(tokens[index - 1].text.as_str(), "{" | ",")
+                && enclosing_opener(tokens, index) == Some(open)
+        });
+        if !has_spread && left.iter().any(|field| field.default.is_some()) {
+            offered.push((SPREAD.into(), "the defaults of all other fields".into(), CompletionItemKind::SNIPPET));
+        }
+        Some(offered)
     }
 
     /// Whether the cursor at `offset` is the value after `name:` in a struct
@@ -1640,6 +1650,9 @@ fn salvage_imports(path: &Path, tokens: &[NameToken], source: &str) -> Vec<synta
     }
     imports
 }
+
+/// What fills in the rest of a struct literal.
+pub const SPREAD: &str = "..Default::default()";
 
 fn struct_in<'a>(module: &'a IndexedModule, name: &str) -> Option<&'a Struct> {
     module
@@ -3822,7 +3835,7 @@ mod tests {
         let index = WorkspaceIndex::from_roots(&[root.path().to_path_buf()], &HashMap::new());
         let after_first = source.find("gaps_out: 10").unwrap();
         let fields = index.literal_fields(&main, after_first).unwrap();
-        assert_eq!(fields.iter().map(|field| field.0.as_str()).collect::<Vec<_>>(), ["gaps_out"]);
+        assert_eq!(fields.iter().map(|field| field.0.as_str()).collect::<Vec<_>>(), ["gaps_out", SPREAD]);
         let after_key = source.find("action: Focus").unwrap();
         let fields = index.literal_fields(&main, after_key).unwrap();
         assert_eq!(fields.iter().map(|field| field.0.as_str()).collect::<Vec<_>>(), ["action"]);

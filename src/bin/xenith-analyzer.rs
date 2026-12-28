@@ -424,7 +424,7 @@ fn completion_items(
         .map(|(label, detail, kind)| CompletionItem {
             sort_text: Some(format!(
                 "{}{label}",
-                if preferred.contains(&label) { 0 } else { 1 }
+                if preferred.contains(&label) { 0 } else if label == analyzer::SPREAD { 2 } else { 1 }
             )),
             preselect: preferred.contains(&label).then_some(true),
             label: label.clone(),
