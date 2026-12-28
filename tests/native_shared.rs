@@ -193,13 +193,19 @@ function main() -> i32 {{
 fn a_worker_that_is_killed_leaves_the_rest_whole() {
     let source = format!(
         r#"{COUNTING}
+grab {{ byte_array }} from "std::random";
+grab {{ write }} from "std::fs";
+
 function main() -> i32 {{
     let number = workers(3);
+    write("running", "");
+    # Writing this takes a while, so that some are killed in the middle of it.
+    let large = byte_array(2000000i64);
     # Until the test has killed enough of them.
     while (!is_file("enough")) {{
-        for (i in range(0, 200)) {{
+        for (i in range(0, 20)) {{
             add("many");
-            publish("news", bytes("a message of some length, so that this takes a while"));
+            publish("news", large);
         }}
     }}
     let at = position();
@@ -217,6 +223,12 @@ function main() -> i32 {{
         .spawn()
         .unwrap();
     let parent = program.id().to_string();
+    // The first start of a new program can take long.
+    let start = Instant::now();
+    while !directory.path().join("running").exists() {
+        assert!(start.elapsed() < Duration::from_secs(60));
+        thread::sleep(Duration::from_millis(10));
+    }
     for _ in 0..25 {
         thread::sleep(Duration::from_millis(120));
         let children = Command::new("pgrep").args(["-P", &parent]).output().unwrap();
