@@ -625,11 +625,7 @@ fn monomorphize(program: &Program, layouts: &HashMap<String, StructLayout>) -> R
         if !function.type_params.is_empty() {
             continue;
         }
-        let mut env: HashMap<String, Type> = function
-            .params
-            .iter()
-            .map(|p| (p.name.clone(), p.ty.clone()))
-            .collect();
+        let mut env = function_environment(function);
         let body = specialize_statements(
             &function.body,
             &mut env,
@@ -644,11 +640,7 @@ fn monomorphize(program: &Program, layouts: &HashMap<String, StructLayout>) -> R
         output.push(function);
     }
     while let Some(function) = generated.pop() {
-        let mut env: HashMap<String, Type> = function
-            .params
-            .iter()
-            .map(|p| (p.name.clone(), p.ty.clone()))
-            .collect();
+        let mut env = function_environment(&function);
         let body = specialize_statements(
             &function.body,
             &mut env,
@@ -669,6 +661,16 @@ fn monomorphize(program: &Program, layouts: &HashMap<String, StructLayout>) -> R
     } else {
         Err(errors)
     }
+}
+
+/// What `specialize_statements` calls the type that a `return` has to give. No variable can
+/// have this name.
+const RESULT: &str = "return";
+
+/// The types of what a function can use at its start, and of its `RESULT`.
+fn function_environment(function: &Function) -> HashMap<String, Type> {
+    let parameters = function.params.iter().map(|parameter| (parameter.name.clone(), parameter.ty.clone()));
+    parameters.chain([(RESULT.to_owned(), function.result.clone())]).collect()
 }
 
 fn substitute_type(ty: &Type, substitutions: &HashMap<String, Type>) -> Type {
@@ -1016,7 +1018,7 @@ fn infer_generic_expr(
             signatures
             .get(name)
             .map(|s| s.result.clone())
-            .or_else(|| type_arguments.first().filter(|_| matches!(name, "deserialize" | "json_decode" | "fields_decode")).cloned())
+            .or_else(|| type_arguments.first().filter(|_| Decoder::named(name).is_some()).cloned())
             .or_else(|| matches!(name, "serialize" | "json_encode").then_some(Type::String))
             .or_else(|| conversion(name))
             .or_else(|| host_result(name))
@@ -1109,10 +1111,12 @@ pub(super) fn awaited(ty: &Type) -> Option<Type> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn specialize_call(
     name: &str,
     type_arguments: &[Type],
     arguments: &[Expr],
+    wanted: Option<&Type>,
     env: &HashMap<String, Type>,
     generic: &HashMap<String, Function>,
     signatures: &mut HashMap<String, FunctionSignature>,
@@ -1163,6 +1167,14 @@ fn specialize_call(
             return name.into();
         }
     }
+    if let Some(wanted) = wanted
+        && substitutions.len() < template.type_params.len()
+    {
+        let mut with_result = substitutions.clone();
+        if unify_generic(&template.result, wanted, &mut with_result) {
+            substitutions = with_result;
+        }
+    }
     let concrete: Vec<_> = template
         .type_params
         .iter()
@@ -1170,8 +1182,17 @@ fn specialize_call(
         .collect::<Option<Vec<_>>>()
         .unwrap_or_default();
     if concrete.len() != template.type_params.len() {
+        let shown = names::plain(name);
+        let missing = template.type_params.iter().filter(|name| !substitutions.contains_key(*name));
+        let missing = missing.map(|name| (name.clone(), Type::Null)).collect();
+        let in_result = substitute_type(&template.result, &missing) != template.result;
+        let help = if in_result {
+            format!("say what it makes, as in `let value: string = {shown}(...);`")
+        } else {
+            format!("write them, as in `{shown}<string>(...)`")
+        };
         errors.push(Diagnostic {
-            message: format!("cannot infer all type arguments for `{name}`; write them, as in `{name}<string>(...)`"),
+            message: format!("cannot infer all type arguments for `{shown}`: {help}"),
             span: None,
         });
         return name.into();
@@ -1466,15 +1487,13 @@ fn specialize_statements(
                         )
                         .map(|name| replace_name_expression(value, name))
                         .unwrap_or_else(|| {
-                            specialize_expr(
-                                value, env, generic, signatures, cache, generated, errors,
-                            )
+                            specialize_wanted(value, ty.as_ref(), env, generic, signatures, cache, generated, errors)
                         })
                     } else {
-                        specialize_expr(value, env, generic, signatures, cache, generated, errors)
+                        specialize_wanted(value, ty.as_ref(), env, generic, signatures, cache, generated, errors)
                     }
                 } else {
-                    specialize_expr(value, env, generic, signatures, cache, generated, errors)
+                    specialize_wanted(value, ty.as_ref(), env, generic, signatures, cache, generated, errors)
                 };
                 let inferred = ty
                     .clone()
@@ -1505,15 +1524,13 @@ fn specialize_statements(
                         )
                         .map(|name| replace_name_expression(value, name))
                         .unwrap_or_else(|| {
-                            specialize_expr(
-                                value, env, generic, signatures, cache, generated, errors,
-                            )
+                            specialize_wanted(value, env.get(name), env, generic, signatures, cache, generated, errors)
                         })
                     } else {
-                        specialize_expr(value, env, generic, signatures, cache, generated, errors)
+                        specialize_wanted(value, env.get(name), env, generic, signatures, cache, generated, errors)
                     }
                 } else {
-                    specialize_expr(value, env, generic, signatures, cache, generated, errors)
+                    specialize_wanted(value, env.get(name), env, generic, signatures, cache, generated, errors)
                 };
                 Stmt::Assign {
                     name: name.clone(),
@@ -1524,14 +1541,18 @@ fn specialize_statements(
             Stmt::IndexAssign { base, index, value } => Stmt::IndexAssign {
                 base: specialize_expr(base, env, generic, signatures, cache, generated, errors),
                 index: specialize_expr(index, env, generic, signatures, cache, generated, errors),
-                value: specialize_expr(value, env, generic, signatures, cache, generated, errors),
+                value: specialize_wanted(
+                    value, element_type(base, env, signatures).as_ref(), env, generic, signatures, cache, generated, errors,
+                ),
             },
             Stmt::FieldAssign { target, value } => Stmt::FieldAssign {
                 target: specialize_expr(target, env, generic, signatures, cache, generated, errors),
-                value: specialize_expr(value, env, generic, signatures, cache, generated, errors),
+                value: specialize_wanted(
+                    value, infer_generic_expr(target, env, signatures).as_ref(), env, generic, signatures, cache, generated, errors,
+                ),
             },
-            Stmt::Return(value) => Stmt::Return(specialize_expr(
-                value, env, generic, signatures, cache, generated, errors,
+            Stmt::Return(value) => Stmt::Return(specialize_wanted(
+                value, env.get(RESULT), env, generic, signatures, cache, generated, errors,
             )),
             Stmt::Expr(value) => Stmt::Expr(specialize_expr(
                 value, env, generic, signatures, cache, generated, errors,
@@ -1690,10 +1711,51 @@ fn specialize_expr(
     generated: &mut Vec<Function>,
     errors: &mut Vec<Diagnostic>,
 ) -> Expr {
+    specialize_wanted(expr, None, env, generic, signatures, cache, generated, errors)
+}
+
+/// The type of what `base[...]` holds.
+fn element_type(
+    base: &Expr,
+    env: &HashMap<String, Type>,
+    signatures: &HashMap<String, FunctionSignature>,
+) -> Option<Type> {
+    match infer_generic_expr(base, env, signatures)? {
+        Type::List(element) | Type::Map(_, element) => Some(*element),
+        _ => None,
+    }
+}
+
+/// The type that a struct has for a field, or an enum for the value of a variant.
+fn wanted_part(whole: Option<&Type>, part: &str) -> Option<Type> {
+    let Type::Named(name) = whole? else { return None };
+    INFERENCE_LAYOUTS.with(|layouts| {
+        let layouts = layouts.borrow();
+        let layout = layouts.get(name)?;
+        match &layout.variants {
+            Some(variants) => variants.iter().find(|(name, _)| name == part)?.1.first().cloned(),
+            None => layout.fields.iter().find(|(name, _)| name == part).map(|(_, ty)| ty.clone()),
+        }
+    })
+}
+
+/// `specialize_expr` for a place that wants a value of the type `wanted`. A generic function
+/// whose arguments don't say what it makes, such as `read_form`, takes it from there.
+#[allow(clippy::too_many_arguments)]
+fn specialize_wanted(
+    expr: &Expr,
+    wanted: Option<&Type>,
+    env: &HashMap<String, Type>,
+    generic: &HashMap<String, Function>,
+    signatures: &mut HashMap<String, FunctionSignature>,
+    cache: &mut HashMap<(String, String), String>,
+    generated: &mut Vec<Function>,
+    errors: &mut Vec<Diagnostic>,
+) -> Expr {
     match expr {
         Expr::Located(inner, span) => Expr::Located(
-            Box::new(specialize_expr(
-                inner, env, generic, signatures, cache, generated, errors,
+            Box::new(specialize_wanted(
+                inner, wanted, env, generic, signatures, cache, generated, errors,
             )),
             *span,
         ),
@@ -1720,9 +1782,16 @@ fn specialize_expr(
             }).flatten()
             };
             let name = chosen.as_ref().unwrap_or(name);
-            let expected_parameters = signatures
-                .get(name)
-                .map(|signature| signature.parameters.clone());
+            let expected_parameters = match env.get(name) {
+                Some(Type::Function(parameters, _)) => Some(parameters.clone()),
+                _ => signatures.get(name).map(|signature| signature.parameters.clone()),
+            };
+            let wanted_argument = |index: usize| match (&expected_parameters, name.as_str()) {
+                (Some(_), _) if generic.contains_key(name) => None,
+                (Some(parameters), _) => parameters.get(index).cloned(),
+                (None, AWAIT) => wanted.map(|result| Type::Task(Box::new(result.clone()))),
+                (None, variant) => wanted_part(wanted, variant),
+            };
             let arguments: Vec<_> = arguments
                 .iter()
                 .enumerate()
@@ -1745,8 +1814,8 @@ fn specialize_expr(
                             }
                         }
                     }
-                    specialize_expr(
-                        expression, env, generic, signatures, cache, generated, errors,
+                    specialize_wanted(
+                        expression, wanted_argument(index).as_ref(), env, generic, signatures, cache, generated, errors,
                     )
                 })
                 .collect();
@@ -1755,6 +1824,7 @@ fn specialize_expr(
                     name,
                     &std::mem::take(&mut type_arguments),
                     &arguments,
+                    wanted,
                     env,
                     generic,
                     signatures,
@@ -1773,20 +1843,30 @@ fn specialize_expr(
                 span: *span,
             }
         }
-        Expr::List(items, span) => Expr::List(
-            items
-                .iter()
-                .map(|e| specialize_expr(e, env, generic, signatures, cache, generated, errors))
-                .collect(),
-            *span,
-        ),
+        Expr::List(items, span) => {
+            let element = match wanted {
+                Some(Type::List(element)) => Some(&**element),
+                _ => None,
+            };
+            Expr::List(
+                items
+                    .iter()
+                    .map(|item| specialize_wanted(item, element, env, generic, signatures, cache, generated, errors))
+                    .collect(),
+                *span,
+            )
+        }
         Expr::Map(items, span) => Expr::Map(
             items
                 .iter()
                 .map(|(k, v)| {
+                    let value = match wanted {
+                        Some(Type::Map(_, value)) => Some((**value).clone()),
+                        _ => bare_key(k).and_then(|field| wanted_part(wanted, field)),
+                    };
                     (
                         specialize_expr(k, env, generic, signatures, cache, generated, errors),
-                        specialize_expr(v, env, generic, signatures, cache, generated, errors),
+                        specialize_wanted(v, value.as_ref(), env, generic, signatures, cache, generated, errors),
                     )
                 })
                 .collect(),
@@ -1835,11 +1915,11 @@ fn specialize_expr(
             condition: Box::new(specialize_expr(
                 condition, env, generic, signatures, cache, generated, errors,
             )),
-            then: Box::new(specialize_expr(
-                then, env, generic, signatures, cache, generated, errors,
+            then: Box::new(specialize_wanted(
+                then, wanted, env, generic, signatures, cache, generated, errors,
             )),
-            otherwise: Box::new(specialize_expr(
-                otherwise, env, generic, signatures, cache, generated, errors,
+            otherwise: Box::new(specialize_wanted(
+                otherwise, wanted, env, generic, signatures, cache, generated, errors,
             )),
         },
         Expr::Logical(a, op, b) => Expr::Logical(
@@ -1875,9 +1955,10 @@ fn specialize_expr(
             fields: fields
                 .iter()
                 .map(|(n, e)| {
+                    let field = wanted_part(Some(&Type::Named(name.clone())), n);
                     (
                         n.clone(),
-                        specialize_expr(e, env, generic, signatures, cache, generated, errors),
+                        specialize_wanted(e, field.as_ref(), env, generic, signatures, cache, generated, errors),
                     )
                 })
                 .collect(),
@@ -1890,11 +1971,12 @@ fn specialize_expr(
         } => {
             let mut inside = env.clone();
             inside.extend(params.iter().map(|p| (p.name.clone(), p.ty.clone())));
+            inside.insert(RESULT.to_owned(), result.clone());
             Expr::Closure {
                 params: params.clone(),
                 result: result.clone(),
-                body: Box::new(specialize_expr(
-                    body, &inside, generic, signatures, cache, generated, errors,
+                body: Box::new(specialize_wanted(
+                    body, Some(result), &inside, generic, signatures, cache, generated, errors,
                 )),
                 span: *span,
             }
@@ -1933,8 +2015,8 @@ fn specialize_expr(
                             enum_name: arm.enum_name.clone(),
                             variant: arm.variant.clone(),
                             binding: arm.binding.clone(),
-                            body: Box::new(specialize_expr(
-                                &arm.body, &env, generic, signatures, cache, generated, errors,
+                            body: Box::new(specialize_wanted(
+                                &arm.body, wanted, &env, generic, signatures, cache, generated, errors,
                             )),
                         }
                     })
@@ -3896,7 +3978,7 @@ fn expr(
                 name
             };
             // Those of generic functions are gone by now.
-            if !type_arguments.is_empty() && (!matches!(name.as_str(), "deserialize" | "json_decode" | "fields_decode") || signatures.contains_key(name)) {
+            if !type_arguments.is_empty() && (Decoder::named(name).is_none() || signatures.contains_key(name)) {
                 errors.push(Diagnostic {
                     message: format!("`{name}` takes no type arguments"),
                     span: None,
@@ -4018,69 +4100,12 @@ fn expr(
                 }
                 return Some(Type::String);
             }
-            if matches!(name.as_str(), "deserialize" | "json_decode") && !signatures.contains_key(name) {
-                let [ty] = type_arguments.as_slice() else {
-                    errors.push(Diagnostic {
-                        message: format!("{name} needs the type to make, as in `{name}<User>(text)`"),
-                        span: arguments.first().and_then(expression_span),
-                    });
-                    return None;
-                };
-                let given = match arguments.as_slice() {
-                    [text] => expr(text, names, signatures, layouts, errors),
+            if let Some(decoder) = Decoder::named(name).filter(|_| !signatures.contains_key(name)) {
+                let ty = match type_arguments.as_slice() {
+                    [ty] => Some(ty),
                     _ => None,
                 };
-                if given != Some(Type::String) {
-                    errors.push(Diagnostic {
-                        message: format!("{name} takes one string"),
-                        span: arguments.first().and_then(expression_span),
-                    });
-                }
-                match json_encodable(ty, layouts, &mut Vec::new()) {
-                    Ok(()) => JSON_DECODE_CALLS.with(|calls| {
-                        calls.borrow_mut().insert(expression as *const Expr as usize, ty.clone());
-                    }),
-                    Err(reason) => errors.push(Diagnostic {
-                        message: format!(
-                            "cannot decode `{}` from JSON: {reason}",
-                            super::analyzer::display_type(ty)
-                        ),
-                        span: arguments.first().and_then(expression_span),
-                    }),
-                }
-                return Some(ty.clone());
-            }
-            if name == "fields_decode" && !signatures.contains_key(name) {
-                let [ty] = type_arguments.as_slice() else {
-                    errors.push(Diagnostic {
-                        message: "fields_decode needs the type to make, as in `fields_decode<SignUp>(fields)`".into(),
-                        span: arguments.first().and_then(expression_span),
-                    });
-                    return None;
-                };
-                let given = match arguments.as_slice() {
-                    [fields] => expr(fields, names, signatures, layouts, errors),
-                    _ => None,
-                };
-                if given != Some(fields_type()) {
-                    errors.push(Diagnostic {
-                        message: "fields_decode takes one `map<string, list<string>>`".into(),
-                        span: arguments.first().and_then(expression_span),
-                    });
-                }
-                match fields_decodable(ty, layouts) {
-                    Ok(()) => FIELDS_DECODE_CALLS.with(|calls| {
-                        calls.borrow_mut().insert(expression as *const Expr as usize, ty.clone());
-                    }),
-                    Err(reason) => errors.push(Diagnostic {
-                        message: format!(
-                            "cannot make `{}` from fields: {reason}",
-                            super::analyzer::display_type(ty)
-                        ),
-                        span: arguments.first().and_then(expression_span),
-                    }),
-                }
-                return Some(ty.clone());
+                return decode_call(expression, decoder, name, ty, arguments, names, signatures, layouts, errors);
             }
             // A program function called range takes precedence, as it does
             // in codegen.
@@ -4792,6 +4817,16 @@ fn expect_type(
         widen_literals(expression);
         return Some(Type::I64);
     }
+    if let node @ Expr::Call { name, type_arguments, arguments, .. } = unlocated(expression)
+        && type_arguments.is_empty()
+        && expected.is_some()
+        && let Some(decoder) = Decoder::named(names::plain(name))
+        && !names.contains_key(name)
+        && !signatures.contains_key(name)
+    {
+        let name = names::plain(name);
+        return decode_call(node, decoder, name, expected, arguments, names, signatures, layouts, errors);
+    }
     if let Some(ty) = contextual_variant(expression, expected, names, signatures, layouts, errors) {
         return Some(ty);
     }
@@ -4831,6 +4866,79 @@ fn expect_type(
             ty
         }
     }
+}
+
+/// The built-in functions that make a value of the type that is wanted.
+#[derive(Clone, Copy)]
+enum Decoder {
+    Json,
+    Fields,
+}
+
+impl Decoder {
+    fn named(name: &str) -> Option<Self> {
+        match name {
+            "deserialize" | "json_decode" => Some(Self::Json),
+            "fields_decode" => Some(Self::Fields),
+            _ => None,
+        }
+    }
+}
+
+/// Checks `deserialize(text)` or `fields_decode(fields)`, which makes a `ty`.
+#[allow(clippy::too_many_arguments)]
+fn decode_call(
+    expression: &Expr,
+    decoder: Decoder,
+    name: &str,
+    ty: Option<&Type>,
+    arguments: &[Expr],
+    names: &HashMap<String, (Type, bool)>,
+    signatures: &HashMap<String, FunctionSignature>,
+    layouts: &HashMap<String, StructLayout>,
+    errors: &mut Vec<Diagnostic>,
+) -> Option<Type> {
+    let span = arguments.first().and_then(expression_span).or(expression_span(expression));
+    let Some(ty) = ty else {
+        errors.push(Diagnostic {
+            message: format!("{name} needs the type to make, as in `let user: User = {name}(...);`"),
+            span,
+        });
+        return None;
+    };
+    let given = match arguments {
+        [argument] => expr(argument, names, signatures, layouts, errors),
+        _ => None,
+    };
+    let (takes, shown, calls, possible, source) = match decoder {
+        Decoder::Json => {
+            let possible = json_encodable(ty, layouts, &mut Vec::new());
+            (Type::String, "string", &JSON_DECODE_CALLS, possible, "JSON")
+        }
+        Decoder::Fields => {
+            let possible = fields_decodable(ty, layouts);
+            (fields_type(), "`map<string, list<string>>`", &FIELDS_DECODE_CALLS, possible, "fields")
+        }
+    };
+    if given != Some(takes) {
+        errors.push(Diagnostic {
+            message: format!("{name} takes one {shown}"),
+            span,
+        });
+    }
+    match possible {
+        Ok(()) => calls.with(|calls| {
+            calls.borrow_mut().insert(expression as *const Expr as usize, ty.clone());
+        }),
+        Err(reason) => errors.push(Diagnostic {
+            message: format!(
+                "cannot make `{}` from {source}: {reason}",
+                super::analyzer::display_type(ty)
+            ),
+            span,
+        }),
+    }
+    Some(ty.clone())
 }
 
 /// Whether an `async` function stands where an ordinary one is expected. Whoever calls it

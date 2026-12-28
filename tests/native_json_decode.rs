@@ -270,7 +270,7 @@ fn mistakes_are_reported() {
     has("fn main() -> i32 { let a = deserialize<A, A>(\"1\"); return 0; }", "deserialize needs the type to make");
     has("fn main() -> i32 { let a = deserialize<A>(1); return 0; }", "deserialize takes one string");
     has("fn main() -> i32 { let a = deserialize<A>(); return 0; }", "deserialize takes one string");
-    has("fn main() -> i32 { let a = deserialize<bytes>(\"1\"); return 0; }", "cannot decode `bytes` from JSON: bytes have no JSON form");
+    has("fn main() -> i32 { let a = deserialize<bytes>(\"1\"); return 0; }", "cannot make `bytes` from JSON: bytes have no JSON form");
     has("fn main() -> i32 { let a = deserialize<map<i32, i32>>(\"1\"); return 0; }", "JSON object keys are strings");
     has("fn main() -> i32 { let a = deserialize<Nope>(\"1\"); return 0; }", "`Nope` is not a known type");
     has("fn f(x: i32) -> i32 { return x; } fn main() -> i32 { return f<i32>(1); }", "`f` takes no type arguments");
