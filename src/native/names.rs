@@ -279,6 +279,12 @@ fn needed(modules: &[Module], uses: &HashMap<String, HashSet<String>>) -> HashSe
         if !needed.insert(name.clone()) {
             continue;
         }
+        // The functions of a type can be used by operators, JSON and `{}` too.
+        let of_type = uses.keys().filter(|other| {
+            let member = plain(other).strip_prefix(plain(name)).and_then(|rest| rest.strip_prefix("::"));
+            member.is_some() && same_module(other, name)
+        });
+        pending.extend(of_type);
         for used in uses.get(name).into_iter().flatten() {
             match used.strip_prefix('.') {
                 // Which function a method is depends on types, so any of that name may be.
@@ -293,6 +299,28 @@ fn needed(modules: &[Module], uses: &HashMap<String, HashSet<String>>) -> HashSe
 /// The name that a declaration has in its file.
 pub fn plain(name: &str) -> &str {
     name.split('$').next().unwrap_or(name)
+}
+
+fn same_module(left: &str, right: &str) -> bool {
+    let module = |name: &str| {
+        let identity = name.split_once('$').map(|(_, identity)| identity).unwrap_or_default();
+        identity.trim_end_matches(['~', '$']).to_owned()
+    };
+    module(left) == module(right)
+}
+
+/// What the function `Type::name` can be called, for the type `ty`.
+pub fn of_type(ty: &Type, name: &str) -> Vec<String> {
+    let Type::Named(ty) = ty else { return Vec::new() };
+    let base = generics::base(ty);
+    let member = format!("{}::{name}", plain(base));
+    let mut found = in_modules_of(&Type::Named(base.to_owned()), &member);
+    if let Some(module) = module_of(base) {
+        found.push(format!("{member}{}~$", module.trim_end_matches('$')));
+    } else if let Some((_, identity)) = base.split_once('$') {
+        found.push(format!("{member}${identity}"));
+    }
+    found
 }
 
 /// What the function `name` would be called in the modules that declare the type `ty`, or

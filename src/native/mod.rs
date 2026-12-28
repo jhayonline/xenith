@@ -12,6 +12,7 @@ pub mod interface;
 mod mutation;
 mod names;
 pub mod project;
+mod reflect;
 pub mod runtime;
 mod shadow;
 pub mod syntax;

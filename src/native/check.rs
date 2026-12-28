@@ -140,6 +140,7 @@ fn check_with_stats(
     JSON_ENCODE_CALLS.with(|calls| calls.borrow_mut().clear());
     ANONYMOUS_STRUCTS.with(|structs| structs.borrow_mut().clear());
     LIST_CONCATS.with(|concats| concats.borrow_mut().clear());
+    TYPE_CALLS.with(|calls| calls.borrow_mut().clear());
     FLAT_MAPS.with(|calls| calls.borrow_mut().clear());
     AWAITED_LISTS.with(|calls| calls.borrow_mut().clear());
     DEFAULTED_FIELDS.with(|fields| fields.borrow_mut().clear());
@@ -198,6 +199,7 @@ fn check_with_stats(
         }
     };
     complete_layouts(&mut program, &mut layouts);
+    errors.extend(super::reflect::answer(&mut program));
     finish_layouts(&mut layouts, &mut layout_errors);
     STARTED.with(|started| {
         *started.borrow_mut() = program
@@ -207,6 +209,7 @@ fn check_with_stats(
             .collect();
     });
     let mut signatures = signatures(&program, &mut errors);
+    remember_text_types(&layouts, &signatures);
     errors.extend(layout_errors);
     for name in layouts.keys() {
         signatures.remove(&format!("{name}__all"));
@@ -492,6 +495,7 @@ fn check_with_stats(
         match parse(std::path::Path::new("std::generated"), &source) {
             Ok(mut generated) => {
                 for function in &mut generated.functions {
+                    visit_exprs_post_mut(&mut function.body, &mut |node| call_text_function(node, &signatures));
                     visit_statement_roots_mut(&mut function.body, &mut |root| {
                         let _ = fill_struct_defaults(root, &defaults, &mut Vec::new());
                     });
@@ -554,6 +558,7 @@ fn check_with_stats(
     // rewrites are not recorded. Only xenith-analyzer passes a previous
     // result, and it never generates code from it.
     let rewrites = Rewrites::take();
+    let type_calls = TYPE_CALLS.with(|calls| std::mem::take(&mut *calls.borrow_mut()));
     if errors.is_empty() {
         for (error, file) in super::mutation::check(&mut program, &rewrites.tuple_indexes) {
             errors.push(error);
@@ -567,6 +572,9 @@ fn check_with_stats(
                 // This moves both sides, so it comes after what is known by their addresses.
                 if let Some(element) = concats.get(&(expression as *const Expr as usize)) {
                     call_concat(expression, element);
+                }
+                if let Some(function) = type_calls.get(&(expression as *const Expr as usize)) {
+                    call_type_function(expression, function);
                 }
             });
         }
@@ -972,7 +980,8 @@ fn method_of(
         return Some(name.to_owned());
     }
     let plain = names::plain(name);
-    let mut functions = names::in_modules_of(receiver, plain);
+    let mut functions = names::of_type(receiver, plain);
+    functions.extend(names::in_modules_of(receiver, plain));
     functions.extend(names::in_modules_of_fields(receiver, plain));
     if let Some(function) = functions.into_iter().find(|name| takes(name)) {
         return Some(function);
@@ -2384,6 +2393,25 @@ fn host_functions() -> Vec<(&'static str, Vec<Type>, Type)> {
         ),
         ("host_fs_modified", vec![Type::String], Type::Tuple(vec![Type::I64, Type::String])),
         ("host_fs_rename", vec![Type::String, Type::String], Type::String),
+        ("host_decimal_read", vec![Type::String], Type::Tuple(vec![Type::I64, Type::I32, Type::Bool])),
+        (
+            "host_decimal_operate",
+            vec![Type::String, Type::I64, Type::I32, Type::I64, Type::I32],
+            Type::Tuple(vec![Type::I64, Type::I32]),
+        ),
+        (
+            "host_decimal_round",
+            vec![Type::I64, Type::I32, Type::I32],
+            Type::Tuple(vec![Type::I64, Type::I32]),
+        ),
+        ("host_decimal_text", vec![Type::I64, Type::I32, Type::I32], Type::String),
+        ("host_decimal_float", vec![Type::I64, Type::I32], Type::Float),
+        ("host_date_read", vec![Type::String], Type::Tuple(vec![Type::I64, Type::Bool])),
+        ("host_date_parts", vec![Type::I64], Type::Tuple(vec![Type::I32; 7])),
+        ("host_date_text", vec![Type::I64], Type::String),
+        ("host_date_now", vec![], Type::I64),
+        ("host_uuid_read", vec![Type::String], Type::String),
+        ("host_uuid_new", vec![], Type::String),
     ]
 }
 
@@ -2412,6 +2440,8 @@ fn json_host_functions() -> Vec<(&'static str, Vec<Type>, Type)> {
         ("host_json_variant", place(), Type::String),
         ("host_json_payload", vec![Type::Bytes, Type::I64], Type::I64),
         ("host_json_unknown", with(place(), vec![Type::String]), Type::Null),
+        ("host_json_word", place(), Type::String),
+        ("host_json_misfit", with(place(), vec![Type::String]), Type::Null),
     ]
 }
 
@@ -3625,12 +3655,22 @@ fn expr(
             for part in parts {
                 if let InterpolationPart::Expr(inner) = part {
                     let ty = expr(inner, names, signatures, layouts, errors);
+                    if let Some(ty @ Type::Named(name)) = &ty {
+                        let to_text = text_type(name).map(|(to_text, _)| to_text);
+                        let own = std::slice::from_ref(ty);
+                        let function = to_text
+                            .or_else(|| function_of_type(ty, "to_text", own, &Type::String, signatures));
+                        if let Some(function) = function {
+                            remember_type_call(inner, function);
+                            continue;
+                        }
+                    }
                     if let Some(ty) = ty
                         && !matches!(ty, Type::String | Type::I32 | Type::I64 | Type::Float | Type::Bool)
                     {
                         errors.push(Diagnostic {
                             message: format!(
-                                "cannot interpolate a value of type `{}`: interpolation takes string, i32, i64, float and bool values",
+                                "cannot interpolate a value of type `{}`: interpolation takes string, i32, i64, float and bool values, and types with a `to_text` function",
                                 super::analyzer::display_type(&ty)
                             ),
                             span: expression_span(inner),
@@ -4632,6 +4672,10 @@ fn expr(
                     message: "comparison operands must have same type".into(),
                     span: None,
                 });
+            } else if let Some((function, _)) =
+                left.as_ref().and_then(|ty| operator_function(ty, operator, signatures))
+            {
+                remember_type_call(expression, function);
             } else if let Some(ty @ Type::Task(_)) = &left {
                 errors.push(Diagnostic {
                     message: format!(
@@ -4655,6 +4699,13 @@ fn expr(
                 operand_types(left, right, names, signatures, layouts, errors);
             if *operator == '+' && left_type == Some(Type::String) && right_type == Some(Type::String) {
                 return Some(Type::String);
+            }
+            if left_type == right_type
+                && let Some((function, result)) =
+                    left_type.as_ref().and_then(|ty| operator_function(ty, &operator.to_string(), signatures))
+            {
+                remember_type_call(expression, function);
+                return Some(result);
             }
             // `Type::Bytes` stands for bytes, not for a list of them.
             let concatenated = match &left_type {
@@ -5852,6 +5903,7 @@ fn json_encodable(
         Type::Tuple(items) => items
             .iter()
             .try_for_each(|item| json_encodable(item, layouts, visiting)),
+        Type::Named(name) if text_type(name).is_some() => Ok(()),
         Type::Named(name) => {
             if visiting.contains(name) {
                 return Ok(());
@@ -5934,6 +5986,107 @@ fn optional_payload<'a>(ty: &Type, layouts: &'a HashMap<String, StructLayout>) -
     some.filter(|_| none)
 }
 
+thread_local! {
+    /// The structs and enums with `to_text` and `from_text`, and the names of both.
+    static TEXT_TYPES: std::cell::RefCell<HashMap<String, (String, String)>> = std::cell::RefCell::default();
+    /// Operators and values in `{}` that call a function of their type, by node address.
+    static TYPE_CALLS: std::cell::RefCell<HashMap<usize, String>> = std::cell::RefCell::default();
+}
+
+/// Finds the types that say what they are as a text. In JSON they are that text.
+fn remember_text_types(
+    layouts: &HashMap<String, StructLayout>,
+    signatures: &HashMap<String, FunctionSignature>,
+) {
+    let found = layouts.keys().filter_map(|name| {
+        let ty = Type::Named(name.clone());
+        let to_text = function_of_type(&ty, "to_text", std::slice::from_ref(&ty), &Type::String, signatures)?;
+        let option = Type::Named(generics::applied("Option", std::slice::from_ref(&ty)));
+        let from_text = function_of_type(&ty, "from_text", &[Type::String], &option, signatures)?;
+        Some((name.clone(), (to_text, from_text)))
+    });
+    let found = found.collect();
+    TEXT_TYPES.with(|types| *types.borrow_mut() = found);
+}
+
+fn text_type(name: &str) -> Option<(String, String)> {
+    TEXT_TYPES.with(|types| types.borrow().get(name).cloned())
+}
+
+/// The helpers above are only parsed, and `Uuid::to_text(...)` looks like an enum's variant.
+fn call_text_function(expression: &mut Expr, signatures: &HashMap<String, FunctionSignature>) {
+    let Expr::EnumVariant { enum_name, variant, arguments, called: true } = expression else { return };
+    let name = format!("{enum_name}::{variant}");
+    if signatures.contains_key(&name) {
+        *expression = Expr::Call {
+            name,
+            method: false,
+            type_arguments: Vec::new(),
+            arguments: std::mem::take(arguments),
+            span: Span::new(0, 0),
+        };
+    }
+}
+
+/// The function `Type::name` that takes and returns exactly these types.
+fn function_of_type(
+    ty: &Type,
+    name: &str,
+    parameters: &[Type],
+    result: &Type,
+    signatures: &HashMap<String, FunctionSignature>,
+) -> Option<String> {
+    names::of_type(ty, name).into_iter().find(|name| {
+        signatures.get(name).is_some_and(|known| known.parameters == parameters && known.result == *result)
+    })
+}
+
+/// The function that an operator between two values of the type `ty` calls, and its result.
+fn operator_function(
+    ty: &Type,
+    operator: &str,
+    signatures: &HashMap<String, FunctionSignature>,
+) -> Option<(String, Type)> {
+    let (name, result) = match operator {
+        "+" => ("add", ty.clone()),
+        "-" => ("subtract", ty.clone()),
+        "*" => ("multiply", ty.clone()),
+        "/" => ("divide", ty.clone()),
+        _ => ("compare", Type::I32),
+    };
+    Some((function_of_type(ty, name, &[ty.clone(), ty.clone()], &result, signatures)?, result))
+}
+
+fn remember_type_call(expression: &Expr, function: String) {
+    TYPE_CALLS.with(|calls| calls.borrow_mut().insert(expression as *const Expr as usize, function));
+}
+
+/// Turns an operator into a call of the function for it, and a value in `{}` into its text.
+fn call_type_function(expression: &mut Expr, function: &str) {
+    let take = |value: &mut Expr| std::mem::replace(value, Expr::Null);
+    let call = |arguments, span| Expr::Call {
+        name: function.into(),
+        method: false,
+        type_arguments: Vec::new(),
+        arguments,
+        span,
+    };
+    *expression = match &mut *expression {
+        Expr::Binary(left, _, right, span) => {
+            let span = *span;
+            call(vec![take(left), take(right)], span)
+        }
+        Expr::Compare(left, operator, right) => {
+            let order = call(vec![take(left), take(right)], Span::new(0, 0));
+            Expr::Compare(Box::new(order), operator.clone(), Box::new(Expr::Int(0, Type::I32, true)))
+        }
+        value => {
+            let span = expression_span(value).unwrap_or(Span::new(0, 0));
+            call(vec![take(value)], span)
+        }
+    };
+}
+
 fn encoder_name(ty: &Type) -> String {
     format!("__json_encode_{}", type_key(ty))
 }
@@ -5989,6 +6142,10 @@ fn encoder_source(ty: &Type, layouts: &HashMap<String, StructLayout>) -> String 
                 .map(|(index, item)| format!("{}(__value[{index}])", encoder_name(item)))
                 .collect();
             format!("    return \"[\" + {} + \"]\";", parts.join(" + \",\" + "))
+        }
+        Type::Named(type_name) if text_type(type_name).is_some() => {
+            let (to_text, _) = text_type(type_name).unwrap_or_default();
+            format!("    return json_escape({to_text}(__value));")
         }
         Type::Named(type_name) => {
             let layout = &layouts[type_name];
@@ -6123,6 +6280,13 @@ fn decoder_source(
             lines.push(format!("    return ({});", names.join(", ")));
             lines.join("\n")
         }
+        Type::Named(name) if text_type(name).is_some() => {
+            let (_, from_text) = text_type(name).unwrap_or_default();
+            let known = names::plain(name);
+            format!(
+                "    let __values: list<{shown}> = match {from_text}(host_json_word(__text, __index, __at)) {{\n        Some(__value) => [__value]\n        None => []\n    }};\n    if (len(__values) == 0) host_json_misfit(__text, __index, __at, \"{known}\");\n    return __values[0];"
+            )
+        }
         Type::Named(name) => {
             let layout = &layouts[name];
             match (&layout.variants, optional_payload(ty, layouts)) {
@@ -6210,6 +6374,7 @@ fn encoder_types(ty: &Type, layouts: &HashMap<String, StructLayout>, unwraps: bo
         Type::List(element) => encoder_types(element, layouts, unwraps, out),
         Type::Map(_, value) => encoder_types(value, layouts, unwraps, out),
         Type::Tuple(items) => items.iter().for_each(|item| encoder_types(item, layouts, unwraps, out)),
+        Type::Named(name) if text_type(name).is_some() => {}
         Type::Named(name) => {
             let Some(layout) = layouts.get(name) else {
                 return;

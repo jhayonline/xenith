@@ -733,6 +733,7 @@ static void xenith_host_text(int64_t *out, const void *data, int64_t length) { u
     include_str!("crypto.c"),
     include_str!("compress.c"),
     include_str!("shared.c"),
+    include_str!("values.c"),
     r#"void xenith_tcp_timeout(int64_t connection, int64_t read_ms, int64_t write_ms, unsigned char **error, int64_t *error_len) { *error = xenith_empty_text; *error_len = 0; if (connection < 0 || read_ms < 0 || write_ms < 0) { xenith_fs_error("TCP timeouts must be non-negative", error, error_len); return; } struct timeval read_timeout = {read_ms / 1000, (read_ms % 1000) * 1000}; struct timeval write_timeout = {write_ms / 1000, (write_ms % 1000) * 1000}; if (setsockopt((int)connection, SOL_SOCKET, SO_RCVTIMEO, &read_timeout, sizeof(read_timeout)) < 0 || setsockopt((int)connection, SOL_SOCKET, SO_SNDTIMEO, &write_timeout, sizeof(write_timeout)) < 0) xenith_fs_error("unable to set TCP timeouts", error, error_len); }
 static void xenith_tcp_address_text(const struct sockaddr_in *endpoint, unsigned char **out, int64_t *out_len) { char host[INET_ADDRSTRLEN]; char buffer[INET_ADDRSTRLEN + 8]; if (!inet_ntop(AF_INET, &endpoint->sin_addr, host, sizeof(host))) { xenith_raise("unable to format TCP address", "XEN300", "TCP Error"); return; } int written = snprintf(buffer, sizeof(buffer), "%s:%d", host, (int)ntohs(endpoint->sin_port)); if (written <= 0 || written >= (int)sizeof(buffer)) { xenith_raise("unable to format TCP address", "XEN300", "TCP Error"); return; } xenith_text(buffer, written, out, out_len); }
 static void xenith_tcp_storage_text(const struct sockaddr_storage *endpoint, unsigned char **out, int64_t *out_len) { char host[INET6_ADDRSTRLEN]; char buffer[INET6_ADDRSTRLEN + 16]; uint16_t port = 0; const void *address = NULL; if (endpoint->ss_family == AF_INET) { const struct sockaddr_in *ipv4 = (const struct sockaddr_in *)endpoint; address = &ipv4->sin_addr; port = ntohs(ipv4->sin_port); } else if (endpoint->ss_family == AF_INET6) { const struct sockaddr_in6 *ipv6 = (const struct sockaddr_in6 *)endpoint; address = &ipv6->sin6_addr; port = ntohs(ipv6->sin6_port); } else { xenith_raise("unable to format TCP address", "XEN300", "TCP Error"); return; } if (!inet_ntop(endpoint->ss_family, address, host, sizeof(host))) { xenith_raise("unable to format TCP address", "XEN300", "TCP Error"); return; } int written = endpoint->ss_family == AF_INET6 ? snprintf(buffer, sizeof(buffer), "[%s]:%u", host, (unsigned)port) : snprintf(buffer, sizeof(buffer), "%s:%u", host, (unsigned)port); if (written <= 0 || written >= (int)sizeof(buffer)) { xenith_raise("unable to format TCP address", "XEN300", "TCP Error"); return; } xenith_text(buffer, written, out, out_len); }
@@ -1649,6 +1650,17 @@ void xenith_host_json_variant(const unsigned char *text, int64_t length, void *r
     xenith_host_json_text(text, length, raw, at + 1, out);
 }
 void xenith_host_json_payload(void *raw, int64_t at, int64_t *out) { out[0] = xenith_json_node(raw, at)->kind == '{' ? at + 2 : -1; }
+// What a type that is a text in JSON reads itself from: a string, or a number as it is written.
+void xenith_host_json_word(const unsigned char *text, int64_t length, void *raw, int64_t at, int64_t *out) {
+    const XenithJsonNode *node = xenith_json_node(raw, at);
+    if (node->kind == '0' && !xenith_field_node(raw, at)) { xenith_host_text(out, text + node->start, (int64_t)node->end - node->start); return; }
+    xenith_host_json_text(text, length, raw, at, out);
+}
+void xenith_host_json_misfit(const unsigned char *text, int64_t length, void *raw, int64_t at, const unsigned char *name, int64_t name_length) {
+    (void)length; char problem[128];
+    snprintf(problem, sizeof(problem), "expected a %.*s", name_length > 80 ? 80 : (int)name_length, (const char *)name);
+    xenith_json_problem(text, raw, at, problem);
+}
 void xenith_host_json_unknown(const unsigned char *text, int64_t length, void *raw, int64_t at, const unsigned char *names, int64_t names_length) {
     (void)length; char problem[400]; int cut = names_length > 300;
     snprintf(problem, sizeof(problem), "expected one of %.*s%s", cut ? 300 : (int)names_length, (const char *)names, cut ? "..." : "");
