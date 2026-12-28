@@ -336,6 +336,17 @@ function describe(rule: Rule) -> string {
 }
 ```
 
+Without an expected type, `Some(value)` is an `Option` of what the value is, and a `None`
+beside it is the same:
+
+```xenith
+let first = Some(1);                          # Option<i32>
+let title = named ? Some("Notes") : None;     # Option<string>
+```
+
+A `None` alone doesn't say what could be there, so write the type:
+`let mut title: Option<string> = None;`.
+
 `match` is only for the variants of an enum. Compare texts, numbers and bools with `if` and
 `else if`.
 
