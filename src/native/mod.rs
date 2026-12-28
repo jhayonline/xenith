@@ -82,6 +82,15 @@ fn located_diagnostics(
             entries.push((path, source, vec![diagnostic]));
         }
     }
+    // A generic function is checked once for each type it is used with.
+    for (_, _, diagnostics) in &mut entries {
+        let mut seen = std::collections::HashSet::new();
+        diagnostics.retain(|diagnostic| {
+            diagnostic
+                .span
+                .is_none_or(|span| seen.insert((diagnostic.message.clone(), span.start, span.end)))
+        });
+    }
     entries.retain(|(_, _, diagnostics)| !diagnostics.is_empty());
     for (_, source, diagnostics) in &mut entries {
         attach_name_spans(source, diagnostics);

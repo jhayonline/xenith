@@ -230,6 +230,9 @@ fn errors_in_another_package_say_its_file() {
     let errors = check("grab { first } from \"lib\";\nfunction main() -> i32 { return first([\"a\"]); }\n");
     assert!(errors.contains("lib.xen:2:") && errors.contains("return items[0];"), "{errors}");
 
+    let errors = check("function twice<T>(item: T) -> T { let x = 1 + true; return item; }\nfunction main() -> i32 { twice(\"a\"); twice(true); return twice(1); }\n");
+    assert_eq!(errors.matches("same type").count(), 1, "{errors}");
+
     let errors = check("grab { same, size } from \"lib\";\nfunction main() -> i32 { return size(same(1, \"a\")); }\n");
     assert!(errors.contains("`b` has to be `i32`, but is `string`"), "{errors}");
     assert!(!errors.contains("cannot infer"), "{errors}");
