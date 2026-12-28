@@ -889,23 +889,43 @@ int64_t xenith_tcp_connect(const unsigned char *address, int64_t length) {
     xenith_socket_hurry(fd);
     return (int64_t)fd;
 }
+// What a client trusts: the system, or the certificates in a file, or everyone. The caller
+// frees it unless `keep` says that it stays for others.
+static void *xenith_tls_client(const char *path, int checks, int *keep, const char **problem) {
+    static void *system, *anyone;
+    void **kept = !checks ? &anyone : !*path ? &system : NULL;
+    *keep = kept != NULL;
+    if (kept && *kept) return *kept;
+    void *context = xenith_tls_context(0);
+    if (!context) { *problem = "unable to prepare TLS"; return NULL; }
+    xenith_tls.SSL_CTX_set_verify(context, checks ? 1 : 0, NULL);
+    if (kept) { if (checks) xenith_tls.SSL_CTX_set_default_verify_paths(context); *kept = context; }
+    else if (xenith_tls.SSL_CTX_load_verify_locations(context, path, NULL) != 1) *problem = "unable to read the file of trusted certificates";
+    return context;
+}
 void xenith_host_tls_connect(const unsigned char *address, int64_t address_length, const unsigned char *host, int64_t host_length, const unsigned char *trusted, int64_t trusted_length, int64_t *out) {
-    static void *system;
     out[0] = -1; xenith_host_text(out + 1, NULL, 0);
     if (!xenith_tls_load()) { xenith_host_text(out + 1, xenith_no_tls, sizeof(xenith_no_tls) - 1); return; }
-    char *name = xenith_path_of(host, host_length), *path = xenith_path_of(trusted, trusted_length); void *context = NULL; const char *problem = NULL;
+    char *name = xenith_path_of(host, host_length), *path = xenith_path_of(trusted, trusted_length); const char *problem = NULL; int keep;
     if (!name || !path) { free(name); free(path); return; }
-    if (!trusted_length && system) context = system;
-    else if ((context = xenith_tls_context(0))) {
-        xenith_tls.SSL_CTX_set_verify(context, 1, NULL);
-        if (!trusted_length) { xenith_tls.SSL_CTX_set_default_verify_paths(context); system = context; }
-        else if (xenith_tls.SSL_CTX_load_verify_locations(context, path, NULL) != 1) problem = "unable to read the file of trusted certificates";
-    } else problem = "unable to prepare TLS";
+    void *context = xenith_tls_client(path, 1, &keep, &problem);
     int64_t fd = problem ? -1 : xenith_tcp_connect(address, address_length);
     if (fd >= 0 && (problem = xenith_tls_start(context, (int)fd, name))) { xenith_tcp_close(fd); fd = -1; }
     // The connections that use it keep it for as long as they need it.
-    if (context && context != system) xenith_tls.SSL_CTX_free(context);
+    if (context && !keep) xenith_tls.SSL_CTX_free(context);
     xenith_tls.ERR_clear_error(); free(name); free(path);
     if (problem) xenith_host_text(out + 1, problem, (int64_t)strlen(problem));
     out[0] = fd;
+}
+// Makes a connection secure that is open already, for protocols that begin without TLS.
+void xenith_host_tls_upgrade(int64_t connection, const unsigned char *host, int64_t host_length, const unsigned char *trusted, int64_t trusted_length, int64_t checks, int64_t *out) {
+    xenith_host_text(out, NULL, 0);
+    if (!xenith_tls_load()) { xenith_host_text(out, xenith_no_tls, sizeof(xenith_no_tls) - 1); return; }
+    char *name = xenith_path_of(host, host_length), *path = xenith_path_of(trusted, trusted_length); const char *problem = NULL; int keep;
+    if (!name || !path) { free(name); free(path); return; }
+    void *context = xenith_tls_client(path, (int)checks, &keep, &problem);
+    if (!problem) problem = connection < 0 ? "the connection is invalid" : xenith_tls_start(context, (int)connection, name);
+    if (context && !keep) xenith_tls.SSL_CTX_free(context);
+    xenith_tls.ERR_clear_error(); free(name); free(path);
+    if (problem) xenith_host_text(out, problem, (int64_t)strlen(problem));
 }

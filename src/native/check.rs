@@ -2405,6 +2405,11 @@ fn host_functions() -> Vec<(&'static str, Vec<Type>, Type)> {
             vec![Type::String, Type::String, Type::String],
             Type::Tuple(vec![Type::I64, Type::String]),
         ),
+        (
+            "host_tls_upgrade",
+            vec![Type::I64, Type::String, Type::String, Type::Bool],
+            Type::String,
+        ),
         ("host_bytes_slice", vec![Type::Bytes, Type::I32, Type::I32], Type::Bytes),
         ("host_bytes_to_base64", vec![Type::Bytes, Type::Bool], Type::String),
         (

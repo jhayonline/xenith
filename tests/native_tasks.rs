@@ -526,7 +526,8 @@ fn tls_encrypts_and_checks_who_is_there() {
         r#"
 grab { spawn, wait_all } from "std::task";
 grab { bind, accept, connect as connect_plainly, read, write, close, local_address } from "std::net";
-grab { server, secure, connect, connect_trusting } from "std::tls";
+grab { server, secure, connect, connect_trusting, upgrade, upgrade_trusting, upgrade_unchecked, TlsError } from "std::tls";
+grab { Outcome } from "std::outcome";
 
 function say(text: string) -> null {
     echo("{text}");
@@ -566,6 +567,13 @@ function visit(address: string, host: string) -> null {
     }
 }
 
+function go_on(connection: i64, upgraded: Outcome<null, TlsError>, name: string) -> null {
+    match upgraded {
+        Pass(done) => talk(connection)
+        Fail(error) => say("not upgraded {name}")
+    }
+}
+
 function main() -> i32 {
     match server("cert.pem", "missing.pem") {
         Pass(context) => say("?")
@@ -578,7 +586,7 @@ function main() -> i32 {
     };
     let listener = bind("127.0.0.1:0", 64i64);
     let address = local_address(listener);
-    let expected = 6;
+    let expected = 10;
     spawn(fn() -> null {
         for (i in range(0, expected)) {
             let connection = accept(listener);
@@ -593,6 +601,14 @@ function main() -> i32 {
         Pass(connection) => say("trusted")
         Fail(error) => say("not trusted")
     }
+    let first = connect_plainly(address);
+    go_on(first, upgrade_trusting(first, "localhost", "cert.pem"), "trusting");
+    let second = connect_plainly(address);
+    go_on(second, upgrade_unchecked(second, "example.com"), "unchecked");
+    let third = connect_plainly(address);
+    go_on(third, upgrade(third, "localhost"), "system");
+    let fourth = connect_plainly(address);
+    go_on(fourth, upgrade_trusting(fourth, "example.com", "cert.pem"), "other");
     let plain = connect_plainly(address);
     write(plain, bytes("GET / HTTP/1.1\r\n\r\n"));
     wait_all();
@@ -618,9 +634,15 @@ function main() -> i32 {
             "XEN-TLS",
             "not example.com",
             "not trusted",
+            "not upgraded other",
+            "not upgraded system",
             "read 1310720",
             "read 1310720",
             "read 1310720",
+            "read 1310720",
+            "read 1310720",
+            "refused",
+            "refused",
             "refused",
             "refused",
             "refused",

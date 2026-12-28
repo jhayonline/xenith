@@ -602,7 +602,6 @@ fn standard_native_source(name: &str) -> Option<&'static str> {
              export function index_of_from(data: bytes, part: bytes, start: i32) -> Option<i32> { let index = host_bytes_index_of(data, part, start); if (index < 0) return None; return Some(index); }\n\
              export function join(parts: list<bytes>) -> bytes { return host_bytes_join(parts); }\n\
              export function xor(data: bytes, key: bytes) -> bytes { return host_bytes_xor(data, key); }\n\
-             export function to_base64(data: bytes) -> string { return host_bytes_to_base64(data, false); }\n\
              export function to_be_bytes(value: i64, size: i32) -> bytes { return host_bytes_of_i64(value, size, false); }\n\
              export function to_le_bytes(value: i64, size: i32) -> bytes { return host_bytes_of_i64(value, size, true); }\n\
              export function from_be_bytes(data: bytes, start: i32, size: i32) -> i64 { return host_bytes_to_i64(data, start, size, false); }\n\
@@ -611,6 +610,7 @@ fn standard_native_source(name: &str) -> Option<&'static str> {
              export function float_to_le_bytes(value: float) -> bytes { return host_bytes_of_float(value, true); }\n\
              export function float_from_be_bytes(data: bytes, start: i32, size: i32) -> float { return host_bytes_to_float(data, start, size, false); }\n\
              export function float_from_le_bytes(data: bytes, start: i32, size: i32) -> float { return host_bytes_to_float(data, start, size, true); }\n\
+             export function to_base64(data: bytes) -> string { return host_bytes_to_base64(data, false); }\n\
              export function from_base64(text: string) -> Option<bytes> { let result: tuple<bytes, bool> = host_bytes_from_base64(text, false); if (!result[1]) return None; return Some(result[0]); }\n\
              export function to_base64url(data: bytes) -> string { return host_bytes_to_base64(data, true); }\n\
              export function from_base64url(text: string) -> Option<bytes> { let result: tuple<bytes, bool> = host_bytes_from_base64(text, true); if (!result[1]) return None; return Some(result[0]); }",
@@ -638,7 +638,11 @@ fn standard_native_source(name: &str) -> Option<&'static str> {
              export function server(certificate: string, key: string) -> Outcome<i64, TlsError> { let result = host_tls_server(certificate, key); let problem = result[1]; if (len(problem) == 0) return Outcome<i64, TlsError>::Pass(result[0]); return Outcome<i64, TlsError>::Fail(TlsError { code: \"XEN-TLS\", message: problem, help: \"give the paths of a PEM certificate chain and its private key\" }); }\n\
              export function secure(server: i64, connection: i64) -> Outcome<null, TlsError> { let problem = host_tls_secure(server, connection); if (len(problem) == 0) return Outcome<null, TlsError>::Pass(null); return Outcome<null, TlsError>::Fail(TlsError { code: \"XEN-TLS\", message: problem, help: \"close the connection: the client may not use TLS, or not trust the certificate\" }); }\n\
              export function connect(address: string, host: string) -> Outcome<i64, TlsError> { let result = host_tls_connect(address, host, \"\"); let problem = result[1]; if (len(problem) == 0) return Outcome<i64, TlsError>::Pass(result[0]); return Outcome<i64, TlsError>::Fail(TlsError { code: \"XEN-TLS\", message: problem, help: \"check the host name, and that the server has a certificate for it\" }); }\n\
-             export function connect_trusting(address: string, host: string, certificates: string) -> Outcome<i64, TlsError> { let result = host_tls_connect(address, host, certificates); let problem = result[1]; if (len(problem) == 0) return Outcome<i64, TlsError>::Pass(result[0]); return Outcome<i64, TlsError>::Fail(TlsError { code: \"XEN-TLS\", message: problem, help: \"check the host name, and that the file has the certificate that signed the server's\" }); }",
+             export function connect_trusting(address: string, host: string, certificates: string) -> Outcome<i64, TlsError> { let result = host_tls_connect(address, host, certificates); let problem = result[1]; if (len(problem) == 0) return Outcome<i64, TlsError>::Pass(result[0]); return Outcome<i64, TlsError>::Fail(TlsError { code: \"XEN-TLS\", message: problem, help: \"check the host name, and that the file has the certificate that signed the server's\" }); }\n\
+             function upgraded(problem: string) -> Outcome<null, TlsError> { if (len(problem) == 0) return Outcome<null, TlsError>::Pass(null); return Outcome<null, TlsError>::Fail(TlsError { code: \"XEN-TLS\", message: problem, help: \"check the host name, and which certificates are trusted\" }); }\n\
+             export function upgrade(connection: i64, host: string) -> Outcome<null, TlsError> { return upgraded(host_tls_upgrade(connection, host, \"\", true)); }\n\
+             export function upgrade_trusting(connection: i64, host: string, certificates: string) -> Outcome<null, TlsError> { return upgraded(host_tls_upgrade(connection, host, certificates, true)); }\n\
+             export function upgrade_unchecked(connection: i64, host: string) -> Outcome<null, TlsError> { return upgraded(host_tls_upgrade(connection, host, \"\", false)); }",
         ),
         "net" => Some(
             "export function bind(address: string, backlog: i64) -> i64 { return tcp_bind(address, backlog); }\n\

@@ -298,13 +298,13 @@ cookie, and without `=` at the end.
 adding them with `+` one after another. `xor(data, key)` combines each byte with one of `key`,
 from the start again when the key ends. That hides data, and doesn't protect it.
 
-```xenith
 Protocols and file formats have numbers in them. `to_be_bytes(value, size)` writes an `i64` as 1
 to 8 bytes with the largest part first, and `to_le_bytes` with the smallest first.
 `from_be_bytes(data, start, size)` and `from_le_bytes` read one, without a sign unless it has all
 8 bytes. For floats there are `float_to_be_bytes(value)`, `float_from_be_bytes(data, start, size)`
 and the same two with `le`.
 
+```xenith
 grab { from_bytes } from "std::text";
 
 function main() -> i32 {
@@ -480,6 +480,10 @@ of TLS before 1.2 are refused. The functions give an `Outcome`.
 - `connect(address, host)` connects to a server and checks that its certificate is for
   `host` and trusted by the system. `connect_trusting(address, host, certificates)` trusts
   the certificates in a file instead, as for one that you made yourself.
+- `upgrade(connection, host)` makes a connection secure that is open already, for protocols that
+  start without TLS, and `upgrade_trusting(connection, host, certificates)` trusts a file.
+  `upgrade_unchecked(connection, host)` doesn't check who is there: nobody can listen, but it may
+  be someone else who answers.
 
 Set a `timeout` on a connection before `secure`, so that a client that says nothing doesn't
 stay forever. Use tasks with TLS, not a poller: TLS may hold bytes already that a poller
