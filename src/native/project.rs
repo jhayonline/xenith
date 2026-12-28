@@ -318,6 +318,7 @@ pub(super) const STANDARD_MODULES: &[(&str, &str)] = &[
     ("compress", "gzip, as browsers and other programs use it"),
     ("config", "KEY=VALUE configuration files"),
     ("crypto", "hashes, signatures and passwords"),
+    ("decimal", "exact decimal numbers, for money"),
     ("db", "SQLite database access"),
     ("env", "process arguments and environment"),
     ("fs", "filesystem operations"),
@@ -330,7 +331,9 @@ pub(super) const STANDARD_MODULES: &[(&str, &str)] = &[
     ("shared", "numbers and messages that all workers share"),
     ("task", "running several things at a time"),
     ("text", "splitting, searching and changing text"),
-    ("time", "clocks and sleeping"),
+    ("time", "clocks, dates and sleeping"),
+    ("uuid", "identifiers that no other has"),
+    ("types", "the names and fields of types"),
     ("tls", "secure connections, for HTTPS"),
 ];
 
@@ -511,7 +514,48 @@ fn standard_native_source(name: &str) -> Option<&'static str> {
             "export function unix_seconds() -> i64 { return time_unix_seconds(); }\n\
              export function unix_millis() -> i64 { return time_unix_millis(); }\n\
              export function monotonic_millis() -> i64 { return time_monotonic_millis(); }\n\
-             export function sleep_millis(milliseconds: i64) -> null { return time_sleep_millis(milliseconds); }",
+             export function sleep_millis(milliseconds: i64) -> null { return time_sleep_millis(milliseconds); }\n\
+             export struct DateTime { micros: i64 }\n\
+             export struct DateParts { year: i32, month: i32, day: i32, hour: i32, minute: i32, second: i32, weekday: i32 }\n\
+             export function DateTime::now() -> DateTime { return DateTime { micros: host_date_now() }; }\n\
+             export function DateTime::from_unix(seconds: i64) -> DateTime { return DateTime { micros: seconds * 1000000i64 }; }\n\
+             export function DateTime::from_text(text: string) -> Option<DateTime> { let read = host_date_read(text); if (!read[1]) return None; return Some(DateTime { micros: read[0] }); }\n\
+             export function DateTime::to_text(date: DateTime) -> string { return host_date_text(date.micros); }\n\
+             export function DateTime::compare(left: DateTime, right: DateTime) -> i32 { if (left.micros < right.micros) return -1; return left.micros > right.micros ? 1 : 0; }\n\
+             export function DateTime::unix(date: DateTime) -> i64 { let seconds = date.micros / 1000000i64; return seconds * 1000000i64 > date.micros ? seconds - 1i64 : seconds; }\n\
+             export function DateTime::parts(date: DateTime) -> DateParts { let parts = host_date_parts(date.micros); return DateParts { year: parts[0], month: parts[1], day: parts[2], hour: parts[3], minute: parts[4], second: parts[5], weekday: parts[6] }; }\n\
+             export function DateTime::add_seconds(date: DateTime, seconds: i64) -> DateTime { return DateTime { micros: date.micros + seconds * 1000000i64 }; }\n\
+             export function DateTime::add_days(date: DateTime, days: i32) -> DateTime { return DateTime { micros: date.micros + i64(days) * 86400000000i64 }; }\n\
+             export function DateTime::seconds_since(date: DateTime, earlier: DateTime) -> i64 { return (date.micros - earlier.micros) / 1000000i64; }",
+        ),
+        "decimal" => Some(
+            "export struct Decimal { units: i64, places: i32 }\n\
+             function made(parts: tuple<i64, i32>) -> Decimal { return Decimal { units: parts[0], places: parts[1] }; }\n\
+             function operate(name: string, left: Decimal, right: Decimal) -> Decimal { return made(host_decimal_operate(name, left.units, left.places, right.units, right.places)); }\n\
+             export function Decimal::from_text(text: string) -> Option<Decimal> { let read = host_decimal_read(text); if (!read[2]) return None; return Some(Decimal { units: read[0], places: read[1] }); }\n\
+             export function Decimal::of(text: string) -> Decimal { let read = host_decimal_read(text); if (!read[2]) panic(\"`{text}` is not a decimal number\"); return Decimal { units: read[0], places: read[1] }; }\n\
+             export function Decimal::whole(number: i64) -> Decimal { return made(host_decimal_operate(\"+\", number, 0, 0i64, 0)); }\n\
+             export function Decimal::to_text(number: Decimal) -> string { return host_decimal_text(number.units, number.places, 0); }\n\
+             export function Decimal::add(left: Decimal, right: Decimal) -> Decimal { return operate(\"+\", left, right); }\n\
+             export function Decimal::subtract(left: Decimal, right: Decimal) -> Decimal { return operate(\"-\", left, right); }\n\
+             export function Decimal::multiply(left: Decimal, right: Decimal) -> Decimal { return operate(\"*\", left, right); }\n\
+             export function Decimal::divide(left: Decimal, right: Decimal) -> Decimal { return operate(\"/\", left, right); }\n\
+             export function Decimal::compare(left: Decimal, right: Decimal) -> i32 { if (left.places == right.places) { if (left.units < right.units) return -1; return left.units > right.units ? 1 : 0; } let order = host_decimal_operate(\"<\", left.units, left.places, right.units, right.places)[0]; if (order < 0i64) return -1; return order > 0i64 ? 1 : 0; }\n\
+             export function Decimal::round(number: Decimal, places: i32) -> Decimal { return made(host_decimal_round(number.units, number.places, places)); }\n\
+             export function Decimal::fixed(number: Decimal, places: i32) -> string { let rounded = Decimal::round(number, places); return host_decimal_text(rounded.units, rounded.places, places); }\n\
+             export function Decimal::to_float(number: Decimal) -> float { return host_decimal_float(number.units, number.places); }",
+        ),
+        "uuid" => Some(
+            "export struct Uuid { text: string }\n\
+             export function Uuid::new() -> Uuid { return Uuid { text: host_uuid_new() }; }\n\
+             export function Uuid::from_text(text: string) -> Option<Uuid> { let read = host_uuid_read(text); if (len(read) == 0) return None; return Some(Uuid { text: read }); }\n\
+             export function Uuid::to_text(id: Uuid) -> string { return id.text; }",
+        ),
+        "types" => Some(
+            "export struct FieldInfo { name: string, holds: string, alias: string, arguments: list<string>, constant: bool, default: Option<string> }\n\
+             export function fields_of<T>() -> list<FieldInfo> { return type_fields<T>(); }\n\
+             export function name_of<T>() -> string { return type_name<T>(); }\n\
+             export function id_of<T>() -> string { return type_id<T>(); }",
         ),
         "random" => Some(
             "export function integer(minimum: i64, maximum: i64) -> i64 { return random_integer(minimum, maximum); }\n\
