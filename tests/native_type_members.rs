@@ -195,3 +195,42 @@ fn wrong_aliases_and_type_functions_are_refused() {
         assert!(!built.status.success() && errors.contains(expected), "{declarations}: {errors}");
     }
 }
+
+/// `T::PrimaryKey` in a generic function is the type of that field once `T` is known.
+#[test]
+fn a_generic_function_can_name_the_type_of_a_field() {
+    let main = |statement: &str| {
+        format!(
+            r#"{MODELS}
+type KeyOf<T> = T::PrimaryKey;
+struct Plain {{
+    a: i32
+}}
+struct Reply {{
+    table: Table = "replies",
+    id: PrimaryKey<string>,
+    to: Option<BelongsTo<Post>> = None
+}}
+function find_by_id<T>(id: KeyOf<T>) -> string {{
+    let key: KeyOf<T> = id;
+
+    return serialize(key);
+}}
+function main() -> i32 {{ {statement} return 0; }}
+"#
+        )
+    };
+    let shown = "for (field in fields_of<Reply>()) echo(\"{field.name} {field.alias}\");";
+    let source = main(&format!("echo(User::find_by_id(5)); echo(Reply::find_by_id(\"a\")); {shown}"));
+    let output = run(&format!("grab {{ fields_of }} from \"std::types\";\n{source}"));
+    assert_eq!(output, "5\n\"a\"\ntable Table\nid PrimaryKey\nto BelongsTo\n");
+
+    for (statement, message) in [
+        ("echo(User::find_by_id(\"x\"));", "argument 1 to `find_by_id` has type `string`, but the parameter expects `i64`"),
+        ("echo(Plain::find_by_id(1));", "`Plain` has no field that is a `PrimaryKey`"),
+    ] {
+        let (_directory, built) = build(&main(statement));
+        let errors = String::from_utf8_lossy(&built.stderr);
+        assert!(errors.contains(message), "{errors}");
+    }
+}

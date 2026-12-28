@@ -112,3 +112,131 @@ fn mistakes_show_the_type_as_it_is_written() {
     let endless = error("struct Node<T> { value: T, next: Option<Node<T>> }\nfunction main() -> i32 { let node: Option<Node<i32>> = None; return 0; }\n");
     assert!(endless.contains("contains itself") || endless.contains("recursive"), "{endless}");
 }
+
+/// `map`, `filter` and `find` take every type, also those that the runtime has no loop for.
+#[test]
+fn lists_of_any_type_can_be_mapped_and_filtered() {
+    let output = run(&[("main.xen", r#"
+struct Big {
+    a: float,
+    b: Option<string>,
+    c: list<i32>,
+    d: bool,
+    e: tuple<i32, string>,
+    f: string
+}
+
+function main() -> i32 {
+    let items = [
+        Big { a: 1.5, b: Some("x"), c: [1], d: true, e: (1, "q"), f: "one" },
+        Big { a: 2.5, b: None, c: [], d: false, e: (2, "r"), f: "two" }
+    ];
+    echo(serialize(items.map(fn(b: Big) -> float => b.a)));
+    echo(serialize(items.map(fn(b: Big) -> bool => b.d)));
+    echo(serialize(items.map(fn(b: Big) -> Option<string> => b.b)));
+    echo(serialize(items.filter(fn(b: Big) -> bool => !b.d)));
+    echo(serialize([1.5, 2.5].map(fn(n: float) -> list<float> => [n, n])));
+    echo(serialize([1.5, 2.5].filter(fn(n: float) -> bool => n > 2.0)));
+
+    let two = items.find(fn(b: Big) -> bool => b.f == "two");
+    let none = items.find(fn(b: Big) -> bool => b.f == "six");
+    echo("{two} {none}");
+    return 0;
+}
+"#)]);
+    let expected = r#"[1.5,2.5]
+[true,false]
+["x",null]
+[{"a":2.5,"c":[],"d":false,"e":[2,"r"],"f":"two"}]
+[[1.5,1.5],[2.5,2.5]]
+[2.5]
+1 -1
+"#;
+    assert_eq!(output, expected);
+}
+
+/// The type of a loop's variable says what a generic function in the loop is called with.
+#[test]
+fn loop_variables_have_a_type_in_generic_functions() {
+    let output = run(&[("main.xen", r#"
+function parts<T>(value: T) -> list<string> { return [serialize(value)]; }
+
+function all<T>(items: list<T>, names: map<string, T>) -> list<string> {
+    let mut found: list<string> = [];
+    for (item in items) found = found + parts(item);
+    for (name, item in names) found = found + parts(name) + parts(item);
+    for (let mut i = 0i64; i < 2i64; i = i + 1i64) found = found + parts(i);
+
+    return found;
+}
+
+function main() -> i32 {
+    echo(serialize(all([1.5], {"a": 2.5})));
+    return 0;
+}
+"#)]);
+    assert_eq!(output, "[\"1.5\",\"\\\"a\\\"\",\"2.5\",\"0\",\"1\"]\n");
+}
+
+#[test]
+fn type_arguments_that_follow_from_others_can_be_left_out() {
+    let output = run(&[("main.xen", r#"
+grab { name_of } from "std::types";
+
+struct Tag { name: string }
+struct Link { id: i32 }
+
+function between<Goal, Middle, Start>(start: Start) -> string {
+    return "{name_of<Start>()} {name_of<Middle>()} {name_of<Goal>()}";
+}
+
+function main() -> i32 {
+    echo("a".between<Tag, Link>());
+    echo(between<Tag, Link, i32>(1));
+    return 0;
+}
+"#)]);
+    assert_eq!(output, "string Link Tag\ni32 Link Tag\n");
+}
+
+/// What is wrong in another package's file is shown there, and once.
+#[test]
+fn errors_in_another_package_say_its_file() {
+    let directory = tempfile::tempdir().unwrap();
+    for (name, needs) in [("lib", ""), ("app", "\n[dependencies]\nlib = { path = \"../lib\" }\n")] {
+        let root = directory.path().join(name);
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("xenith.toml"),
+            format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2028\"\n{needs}"),
+        )
+        .unwrap();
+    }
+    fs::write(
+        directory.path().join("lib/src/lib.xen"),
+        "export function first<T>(items: list<T>) -> i32 {\n    return items[0];\n}\nexport function same<T>(a: T, b: T) -> list<T> {\n    return [a, b];\n}\nexport function size<T>(items: list<T>) -> i32 {\n    return len(items);\n}\n",
+    )
+    .unwrap();
+    let app = directory.path().join("app");
+    let check = |main: &str| {
+        fs::write(app.join("src/main.xen"), main).unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_xenith")).arg("check").current_dir(&app).output().unwrap();
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+    let errors = check("grab { first } from \"lib\";\nfunction main() -> i32 { return first([\"a\"]); }\n");
+    assert!(errors.contains("lib.xen:2:") && errors.contains("return items[0];"), "{errors}");
+
+    let errors = check("grab { same, size } from \"lib\";\nfunction main() -> i32 { return size(same(1, \"a\")); }\n");
+    assert!(errors.contains("`b` has to be `i32`, but is `string`"), "{errors}");
+    assert!(!errors.contains("cannot infer"), "{errors}");
+}
+
+/// A program that names a standard type only through a struct's field still gets the type.
+#[test]
+fn a_type_that_only_a_field_uses_is_there() {
+    let output = run(&[
+        ("models.xen", "grab { DateTime } from \"std::time\";\nexport struct Event {\n    at: Option<DateTime> = None\n}\n"),
+        ("main.xen", "grab { Event } from \"models\";\nfunction main() -> i32 { echo(serialize([Event {}])); return 0; }\n"),
+    ]);
+    assert_eq!(output, "[{}]\n");
+}
