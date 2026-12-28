@@ -4,7 +4,7 @@
 use std::{fs, process::{Command, Output}};
 
 /// A small part of what an ORM does.
-const ORM: &str = r##"export type Table = string;
+const ORM: &str = r##"export type Table = const string;
 export type PrimaryKey<T> = T;
 export type Unique<T> = T;
 export type BelongsTo<T> = T::PrimaryKey;
@@ -100,7 +100,7 @@ async function main() -> i32 {
     return 0;
 }
 "#);
-    let expected = "email = \"ama@shop.com\"\nid = 5\nage = 3\nnone\nuser_id 3 0 7 2\ncreate table users\n{\"table\":\"users\",\"id\":1,\"email\":\"ama\",\"age\":3}\n";
+    let expected = "email = \"ama@shop.com\"\nid = 5\nage = 3\nnone\nuser_id 3 0 7 2\ncreate table users\n{\"id\":1,\"email\":\"ama\",\"age\":3}\n";
     assert_eq!(output, expected);
 }
 
@@ -142,6 +142,21 @@ fn a_whole_number_fits_an_i64_field() {
     assert_eq!(output, "user_id = 7\n");
 }
 
+/// A constant field comes from the struct, so JSON neither has it nor changes it.
+#[test]
+fn a_constant_field_is_not_a_part_of_json() {
+    let output = run(&format!(r#"{MODELS}
+function main() -> i32 {{
+    let user: User = deserialize("{{{{\"table\":\"other\",\"id\":2,\"email\":\"a\",\"age\":3}}}}");
+
+    echo("{{user.table}} {{User::table.name}}");
+    echo(serialize(user));
+    return 0;
+}}
+"#));
+    assert_eq!(output, "users table\n{\"id\":2,\"email\":\"a\",\"age\":3}\n");
+}
+
 #[test]
 fn wrong_members_are_refused() {
     let cases = [
@@ -149,6 +164,9 @@ fn wrong_members_are_refused() {
         ("User::find().filter(Post::id.eq(1));", "`condition` has to be `Condition<User>`, but is `Condition<Post>`"),
         ("User::nothing();", "`User` has no function `nothing`"),
         ("echo(User::emial.name);", "`User` has no field `emial`"),
+        ("let user = User { table: \"x\", id: 1i64, email: \"\", age: 1 };", "field `table` of `User` is constant"),
+        ("let user: User = { table: \"x\", id: 1i64, email: \"\", age: 1 };", "field `table` of `User` is constant"),
+        ("let mut user = User { id: 1i64, email: \"\", age: 1 }; user.table = \"x\";", "field `table` of `User` is constant"),
         ("let post = Post { id: 1i64, user_id: \"x\" };", "field `user_id` of `Post` expects `i64`, found `string`"),
     ];
     std::thread::scope(|scope| {
@@ -165,6 +183,7 @@ fn wrong_members_are_refused() {
 fn wrong_aliases_and_type_functions_are_refused() {
     let cases = [
         ("type A = B;\ntype B = A;\n", "is made of itself"),
+        ("type A = const i32;\nstruct S { a: A }\n", "field `a` of `S` is constant, so it needs a value here"),
         ("type A = i32;\nstruct A { x: i32 }\n", "duplicate type `A`"),
         ("type A<T> = T;\nstruct S { a: A }\n", "`A` has 1 type parameters, but is given 0"),
         ("type Key<T> = T;\ntype Of<T> = T::Key;\nstruct S { x: i32 }\nstruct R { s: Of<S> }\n", "`S` has no field that is a `Key`"),
