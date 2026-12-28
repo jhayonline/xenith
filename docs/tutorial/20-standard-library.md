@@ -17,6 +17,7 @@ grab { join, split, from_bytes } from "std::text";
 grab { from_list, slice } from "std::bytes";
 grab { gzip, gunzip } from "std::compress";
 grab { spawn, wait_all } from "std::task";
+grab { get, replace, publish } from "std::shared";
 grab { server, secure } from "std::tls";
 ```
 
@@ -366,8 +367,52 @@ function main() -> i32 {
 The program goes on until `main` returns. A second signal, more than half a second later, ends it
 at once. With `workers`, each of them gets the signal.
 
-Workers share nothing in memory. One that fails is started again, and stopping the first
+Workers have no variables in common. One that fails is started again, and stopping the first
 process stops them all.
+
+## What workers share
+
+**`std::shared`** is for numbers and messages that all processes of `workers` see. Without
+workers it does the same in one process, so a program needs no second way.
+
+A number has a name. `get(name)` gives it, or 0 if there is none. `replace(name, expected,
+value, keep_ms)` changes it only if it is still `expected`, tells whether it was, and forgets it
+after `keep_ms`. If it wasn't, another worker was faster, so look again:
+
+```xenith
+function count(name: string) -> i64 {
+    while (true) {
+        let before = get(name);
+        if (replace(name, before, before + 1, 60000i64)) return before + 1;
+    }
+
+    return 0i64;
+}
+```
+
+There is room for about 260,000 numbers. When it is full, one that would soon be forgotten
+makes room, so this is for counting and not for keeping. A worker that is started again finds
+the numbers as they were, and all are gone when the program ends.
+
+Messages go through channels. `publish(channel, data)` sends `bytes` to every worker, also to
+the one that sends, and all of them see the messages in the same order:
+
+```xenith
+let mut at = position();
+
+while (true) {
+    let message = next("news", at);
+    at = message[1];
+    handle(message[0]);
+}
+```
+
+- `position()` is where the next message will be. `next(channel, position)` waits for a message
+  from there on, and gives it with the position after it. Other tasks run in the meantime.
+- A message can have 4 MB, and the last 16 MB are kept. A worker that falls behind further gets
+  an error, and can go on from a new `position()`.
+- `serial()` counts its own calls: 1, 2, 3. Workers that make the same calls in the same order
+  get the same numbers, which is good for names.
 
 ## Secure connections
 

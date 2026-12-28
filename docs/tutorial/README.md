@@ -414,7 +414,7 @@ next to the importing file, or a library package declared under
 The standard modules currently offer `std::fs`, `std::env`, `std::config`,
 `std::cli`, `std::io`, `std::process`, `std::json`, `std::db`, `std::net`,
 `std::tls`, `std::task`, `std::time`, `std::random`, `std::crypto`,
-`std::compress`, `std::text` and
+`std::compress`, `std::shared`, `std::text` and
 `std::bytes`. See
 [standard modules](20-standard-library.md).
 
