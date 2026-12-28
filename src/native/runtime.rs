@@ -265,8 +265,9 @@ const unsigned char *xenith_error_code(void) { return xenith_error.code; }
 int64_t xenith_error_code_len(void) { return xenith_error.code_len; }
 const unsigned char *xenith_error_name(void) { return xenith_error.name; }
 int64_t xenith_error_name_len(void) { return xenith_error.name_len; }
+static void xenith_print(FILE *, const unsigned char *, int64_t);
 void xenith_echo(const unsigned char *data, int64_t length) {
-    fwrite(data, 1, (size_t)length, stdout);
+    xenith_print(stdout, data, length);
     fputc('\n', stdout);
 }
 typedef struct XenithList XenithList;
@@ -525,7 +526,7 @@ void xenith_cli_parse(void *raw, void **pos_out, void **opt_out, void **flag_out
 extern char **environ;
 static void xenith_io_result(unsigned char **p,int64_t *n){*p=xenith_empty_text;*n=0;}
 void xenith_io_read_stdin(unsigned char **out,int64_t *len,unsigned char **err,int64_t *errlen){xenith_io_result(err,errlen);size_t cap=4096,n=0;unsigned char *b=xenith_text_alloc(cap);if(!b){xenith_allocation_failure();*out=xenith_empty_text;*len=0;return;}for(;;){if(n==cap){if(cap>=67108864){xenith_fs_error("stdin exceeds 64 MiB limit",err,errlen);break;}cap*=2;unsigned char *g=xenith_text_grow(b,cap);if(!g){xenith_release(b);xenith_allocation_failure();*out=xenith_empty_text;*len=0;return;}b=g;}size_t got=fread(b+n,1,cap-n,stdin);n+=got;if(!got){if(ferror(stdin)){xenith_fs_error("failed to read stdin",err,errlen);}break;}}*out=b;*len=(int64_t)n;}
-void xenith_io_write(FILE *f,const unsigned char *p,int64_t n,unsigned char **err,int64_t *errlen){xenith_io_result(err,errlen);if(n<0||fwrite(p,1,(size_t)n,f)!=(size_t)n||fflush(f)){xenith_fs_error("failed to write output",err,errlen);}}
+void xenith_io_write(FILE *f,const unsigned char *p,int64_t n,unsigned char **err,int64_t *errlen){xenith_io_result(err,errlen);if(n>0){clearerr(f);xenith_print(f,p,n);}if(n<0||ferror(f)||fflush(f)){xenith_fs_error("failed to write output",err,errlen);}}
 void xenith_io_write_stdout(const unsigned char *p,int64_t n,unsigned char **e,int64_t *en){xenith_io_write(stdout,p,n,e,en);}
 void xenith_io_write_stderr(const unsigned char *p,int64_t n,unsigned char **e,int64_t *en){xenith_io_write(stderr,p,n,e,en);}
 typedef struct { int fd; unsigned char **bytes; int64_t *length; size_t capacity; int overflow; } XenithCapture;
@@ -871,6 +872,75 @@ invalid:
     return 0;
 }
 static int xenith_json_is_valid(const unsigned char *text, int64_t length) { int64_t cursor = 0; if (!xenith_json_value(text, length, &cursor, 0)) return 0; xenith_json_ws(text, length, &cursor); return cursor == length; }
+/* Prints JSON that is known to be valid with a line for each part. */
+static void xenith_json_print(FILE *file, const unsigned char *text, int64_t length) {
+    int depth = 0;
+    for (int64_t i = 0; i < length; i++) {
+        unsigned char c = text[i];
+        if (c == '"') {
+            int64_t start = i;
+            xenith_json_string_token(text, length, &i);
+            fwrite(text + start, 1, (size_t)(i - start), file);
+            i--;
+            continue;
+        }
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n') continue;
+        int opens = c == '{' || c == '[';
+        int closes = c == '}' || c == ']';
+        if (opens) {
+            int64_t next = i + 1;
+            xenith_json_ws(text, length, &next);
+            if (text[next] == '}' || text[next] == ']') {
+                fputc(c, file);
+                fputc(text[next], file);
+                i = next;
+                continue;
+            }
+            depth++;
+        }
+        if (closes) depth--;
+        if (!closes) fputc(c, file);
+        if (c == ':') fputc(' ', file);
+        if (opens || closes || c == ',') {
+            fputc('\n', file);
+            for (int level = 0; level < depth && level < 100; level++) fputs("  ", file);
+        }
+        if (closes) fputc(c, file);
+    }
+}
+/* Whether JSON that starts at `at` is worth more than one line: an object that isn't empty, or a list of objects. */
+static int xenith_json_has_parts(const unsigned char *text, int64_t length, int64_t at) {
+    int object = text[at] == '{';
+    at++;
+    xenith_json_ws(text, length, &at);
+    return at < length && text[at] == (object ? '"' : '{');
+}
+static int xenith_is_terminal(FILE *file) {
+    static int known[2] = { -1, -1 };
+    int *answer = &known[file == stderr];
+    if (*answer < 0) *answer = isatty(fileno(file));
+    return *answer;
+}
+/* Writes a text to stdout or stderr. People read what a terminal shows, so JSON in it gets lines there. Files and other programs get the text as it is. */
+static void xenith_print(FILE *file, const unsigned char *text, int64_t length) {
+    int64_t written = 0;
+    if (length > 0 && xenith_is_terminal(file)) {
+        flockfile(file);
+        /* Each bracket that starts no JSON costs a look at the text after it, so there is an end to that. */
+        int tries = 64;
+        for (int64_t at = 0; at < length && tries; at++) {
+            if ((text[at] != '{' && text[at] != '[') || !xenith_json_has_parts(text, length, at)) continue;
+            int64_t end = at;
+            if (!xenith_json_value(text, length, &end, 0)) { tries--; continue; }
+            fwrite(text + written, 1, (size_t)(at - written), file);
+            xenith_json_print(file, text + at, end - at);
+            written = end;
+            at = end - 1;
+        }
+        funlockfile(file);
+    }
+    fwrite(text + written, 1, (size_t)(length - written), file);
+}
 static int xenith_json_append_n(char **out, int64_t *length, int64_t *capacity, const unsigned char *text, int64_t add) { if (add < 0 || *length > INT64_MAX - add - 1) { xenith_allocation_failure(); return 0; } while (*length + add + 1 > *capacity) { if (*capacity > INT64_MAX / 2) { xenith_allocation_failure(); return 0; } int64_t next = *capacity * 2; char *grown = xenith_text_grow(*out, next); if (!grown) { xenith_allocation_failure(); return 0; } *out = grown; *capacity = next; } if (add) memcpy(*out + *length, text, (size_t)add); *length += add; (*out)[*length] = 0; return 1; }
 static int xenith_json_indent(char **out, int64_t *length, int64_t *capacity, int depth) { for (int i = 0; i < depth; i++) if (!xenith_json_append_n(out, length, capacity, (const unsigned char *)"  ", 2)) return 0; return 1; }
 static int xenith_json_format_value(const unsigned char *text, int64_t text_len, int64_t *cursor, int depth, char **out, int64_t *out_len, int64_t *capacity) { xenith_json_ws(text, text_len, cursor); if (*cursor >= text_len) return 0; int64_t start = *cursor; unsigned char opener = text[*cursor]; if (opener != '{' && opener != '[') { if (!xenith_json_value(text, text_len, cursor, depth)) return 0; return xenith_json_append_n(out, out_len, capacity, text + start, *cursor - start); } unsigned char closer = opener == '{' ? '}' : ']'; (*cursor)++; xenith_json_ws(text, text_len, cursor); if (*cursor < text_len && text[*cursor] == closer) { (*cursor)++; return xenith_json_append_n(out, out_len, capacity, text + start, 1) && xenith_json_append_n(out, out_len, capacity, text + *cursor - 1, 1); } if (!xenith_json_append_n(out, out_len, capacity, text + start, 1) || !xenith_json_append_n(out, out_len, capacity, (const unsigned char *)"\n", 1)) return 0; for (;;) { if (!xenith_json_indent(out, out_len, capacity, depth + 1)) return 0; if (opener == '{') { if (!xenith_json_format_value(text, text_len, cursor, depth + 1, out, out_len, capacity)) return 0; xenith_json_ws(text, text_len, cursor); if (*cursor >= text_len || text[(*cursor)++] != ':') return 0; if (!xenith_json_append_n(out, out_len, capacity, (const unsigned char *)": ", 2)) return 0; } if (!xenith_json_format_value(text, text_len, cursor, depth + 1, out, out_len, capacity)) return 0; xenith_json_ws(text, text_len, cursor); if (*cursor >= text_len) return 0; unsigned char delimiter = text[(*cursor)++]; if (delimiter == closer) { if (!xenith_json_append_n(out, out_len, capacity, (const unsigned char *)"\n", 1) || !xenith_json_indent(out, out_len, capacity, depth)) return 0; return xenith_json_append_n(out, out_len, capacity, &closer, 1); } if (delimiter != ',' || !xenith_json_append_n(out, out_len, capacity, (const unsigned char *)",\n", 2)) return 0; } }
