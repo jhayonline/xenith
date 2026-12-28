@@ -4,8 +4,8 @@ class Xenith < Formula
   desc "Strictly typed compiled language and its language server"
   homepage "https://github.com/jhayonline/xenith"
   license "MIT"
-  url "https://github.com/jhayonline/xenith/archive/refs/tags/v0.8.9.tar.gz"
-  sha256 "6895866d663042b945b2265159d178ceba7efea3483ea1110344311dbfc237f9"
+  url "https://github.com/jhayonline/xenith/archive/refs/tags/v0.8.10.tar.gz"
+  sha256 "d00b58635e384a4e64f283316f4d32421fca0a7253b6ae9e424b6b214bf6a3d9"
   head "https://github.com/jhayonline/xenith.git", branch: "main"
 
   depends_on "rust" => :build
