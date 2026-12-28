@@ -276,6 +276,9 @@ function main() -> i32 {{
     let key = from_list([1, 2, 255]);
     let mixed = xor(bytes("abcd"), key);
     echo("{{hex(mixed)}} {{hex(xor(mixed, key))}}");
+    let mut parts = [key] + [mixed, key];
+    parts = parts + none;
+    echo("{{len(parts)}} {{hex(join_bytes(parts))}}");
     try {{
         xor(mixed, bytes(""));
     }} catch (error) {{
@@ -286,7 +289,7 @@ function main() -> i32 {{
     )
     .replace(r#"{hex(join_bytes([bytes("ab"), bytes(""), bytes("c")]))}"#, "{hex(three)}")
     .replace("    let none:", "    let three = join_bytes([bytes(\"ab\"), bytes(\"\"), bytes(\"c\")]);\n    let none:");
-    assert_eq!(lines(&source), ["[] 616263", "60609c65 61626364", "the key has no bytes"]);
+    assert_eq!(lines(&source), ["[] 616263", "60609c65 61626364", "3 0102ff60609c650102ff", "the key has no bytes"]);
 }
 
 #[test]

@@ -465,8 +465,10 @@ fn check_with_stats(
             }));
         }
         let mut elements: Vec<&Type> = Vec::new();
-        for element in concats.values() {
-            if *element != Type::Bytes && !elements.contains(&element) {
+        for joined in concats.values() {
+            if let Type::List(element) = joined
+                && !elements.contains(&&**element)
+            {
                 elements.push(element);
                 source.push_str(&concat_source(element));
             }
@@ -599,13 +601,16 @@ fn check_with_stats(
     }
 }
 
-/// Turn `left + right` of two lists into a call of the helper that joins them.
-fn call_concat(expression: &mut Expr, element: &Type) {
+/// Turn `left + right` of two lists or `bytes` into a call of the helper that joins them.
+fn call_concat(expression: &mut Expr, joined: &Type) {
     if let Expr::Binary(left, _, right, span) = expression {
         let left = std::mem::replace(&mut **left, Expr::Null);
         let right = std::mem::replace(&mut **right, Expr::Null);
         *expression = Expr::Call {
-            name: concat_name(element),
+            name: match joined {
+                Type::List(element) => concat_name(element),
+                _ => "host_bytes_add".into(),
+            },
             method: false,
             type_arguments: Vec::new(),
             arguments: vec![left, right],
@@ -2425,12 +2430,12 @@ fn host_functions() -> Vec<(&'static str, Vec<Type>, Type)> {
             vec![Type::Bytes, Type::I64],
             Type::Tuple(vec![Type::Bytes, Type::String]),
         ),
+        ("host_crypto_md5", vec![Type::Bytes], Type::Bytes),
         ("host_crypto_sha1", vec![Type::Bytes], Type::Bytes),
         ("host_crypto_sha256", vec![Type::Bytes], Type::Bytes),
         ("host_crypto_hmac_sha256", vec![Type::Bytes, Type::Bytes], Type::Bytes),
         ("host_crypto_same", vec![Type::Bytes, Type::Bytes], Type::Bool),
         ("host_crypto_hash_password", vec![Type::String], Type::String),
-        ("host_crypto_md5", vec![Type::Bytes], Type::Bytes),
         ("host_crypto_check_password", vec![Type::String, Type::String], Type::Bool),
         (
             "host_fs_read_part",
@@ -4751,20 +4756,14 @@ fn expr(
                 remember_type_call(expression, function);
                 return Some(result);
             }
-            // `Type::Bytes` stands for bytes, not for a list of them.
-            let concatenated = match &left_type {
-                Some(Type::List(element)) if **element != Type::Bytes => Some((**element).clone()),
-                Some(Type::Bytes) => Some(Type::Bytes),
-                _ => None,
-            };
             if *operator == '+'
-                && let Some(element) = concatenated
+                && let Some(joined @ (Type::List(_) | Type::Bytes)) = &left_type
                 && left_type == right_type
             {
                 LIST_CONCATS.with(|concats| {
                     concats
                         .borrow_mut()
-                        .insert(expression as *const Expr as usize, element)
+                        .insert(expression as *const Expr as usize, joined.clone())
                 });
                 return left_type;
             }
@@ -5342,7 +5341,7 @@ thread_local! {
     /// Calls such as `flat_map` that become a loop in Xenith, by node address.
     static LIST_CALLS: std::cell::RefCell<HashMap<usize, ListCall>> =
         std::cell::RefCell::new(HashMap::new());
-    /// `list + list` operations, by node address, with the element type.
+    /// `+` between two lists or two `bytes`, by node address, with their type.
     static LIST_CONCATS: std::cell::RefCell<HashMap<usize, Type>> =
         std::cell::RefCell::new(HashMap::new());
 }
@@ -6608,9 +6607,6 @@ fn await_all_source(result: &Type) -> String {
 }
 
 fn concat_name(element: &Type) -> String {
-    if *element == Type::Bytes {
-        return "host_bytes_add".into();
-    }
     format!("__list_concat_{}", type_key(element))
 }
 
