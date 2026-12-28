@@ -354,19 +354,35 @@ struct Token {
     span: Span,
 }
 
+/// Whether the quotes after these tokens are those of `raw("...")`, where every character
+/// stands for itself. A method or a function of a type can have that name, too. The analyzer
+/// reads source the same way, but its `::` are two tokens.
+pub fn opens_raw<'a>(mut before: impl DoubleEndedIterator<Item = &'a str>) -> bool {
+    if before.next_back() != Some("(") || before.next_back() != Some("raw") {
+        return false;
+    }
+
+    match before.next_back() {
+        Some("." | "::") => false,
+        Some(":") => before.next_back() != Some(":"),
+        _ => true,
+    }
+}
+
 fn lex(source: &str) -> Vec<Token> {
     let mut out = Vec::new();
     let mut word = String::new();
     let mut word_start = 0;
     let mut in_comment = false;
     let mut in_string = false;
+    let mut raw = false;
     let mut escaped = false;
     for (index, c) in source.char_indices() {
         if in_string {
             word.push(c);
             if escaped {
                 escaped = false;
-            } else if c == '\\' {
+            } else if c == '\\' && !raw {
                 escaped = true;
             } else if c == '"' {
                 out.push(Token {
@@ -393,6 +409,7 @@ fn lex(source: &str) -> Vec<Token> {
             }
             word_start = index;
             word.push(c);
+            raw = opens_raw(out.iter().map(|token| token.text.as_str()));
             in_string = true;
         } else if c == '#' {
             if !word.is_empty() {
@@ -1201,6 +1218,12 @@ impl Parser {
             if self.peek() == Some("::") {
                 self.take();
                 name = format!("{name}::{}", self.identifier("function name")?);
+            }
+            if name == "raw" {
+                errors.push(Diagnostic::at(
+                    "a function can't be named `raw`: `raw(\"...\")` is a text",
+                    self.previous_location(),
+                ));
             }
             let mut type_params = Vec::new();
             if self.peek() == Some("<") {
@@ -2327,6 +2350,17 @@ impl Parser {
                 arguments.insert(0, Expr::Located(Box::new(Expr::Name(s)), span));
             }
             Ok(call)
+        } else if s == "raw" && self.peek() == Some("(") {
+            self.need("(")?;
+            let value = self.take().unwrap_or_default();
+            if !value.starts_with('"') || self.peek() != Some(")") {
+                return Err(vec![Diagnostic::at(
+                    "`raw` takes one text in quotes, and nothing else",
+                    self.previous_location(),
+                )]);
+            }
+            self.need(")")?;
+            Ok(Expr::String(value[1..value.len() - 1].to_owned()))
         } else if s == "bytes"
             && self.tokens.get(self.i).map(String::as_str) == Some("(")
             && self.tokens.get(self.i + 1).is_some_and(|value| value.starts_with('"'))
