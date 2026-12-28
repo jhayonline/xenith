@@ -51,7 +51,7 @@ fn a_configuration_reads_as_data() {
     }
 
     fn main() -> i32 {
-        echo(json_encode(Config {
+        echo(serialize(Config {
             general:    { gaps_in: 6, gaps_out: 10 },
             decoration: { rounding: 12, border: "#00d5ff" },
             notch:      { screenshots: true },
@@ -118,7 +118,7 @@ fn braces_are_still_a_map_where_a_map_is_expected() {
     let output = run(r#"
     fn main() -> i32 {
         let key: string = "a";
-        let scores: map<string, i32> = {key: 40, "b": 2};
+        let scores: map<string, i32> = { (key): 40, "b": 2 };
         return scores["a"] + scores["b"];
     }"#);
     assert_eq!(output.status.code(), Some(42));
@@ -148,8 +148,8 @@ fn unnamed_structs_nest_inside_unnamed_structs() {
     fn main() -> i32 {
         let frame: Frame = { top: { side: Right, width: 5 } };
         let plain: Frame = {};
-        echo(json_encode(frame));
-        echo(json_encode(plain));
+        echo(serialize(frame));
+        echo(serialize(plain));
         return 0;
     }"#);
     assert_eq!(
@@ -294,4 +294,24 @@ fn a_named_function_can_be_passed_where_a_callback_is_expected() {
         return 0;
     }"#);
     assert_eq!(String::from_utf8_lossy(&output.stdout), "SUPER SHIFT 6 1 6\n");
+}
+
+#[test]
+fn a_bare_key_is_always_a_field() {
+    for source in [
+        "fn main() -> i32 { let name = \"a\"; let ages = { name: 1 }; return 0; }",
+        "fn main() -> i32 { let name = \"a\"; let ages: map<string, i32> = { name: 1 }; return 0; }",
+        "fn main() -> i32 { let ages: map<string, i32> = { \"b\": 2, name: 1 }; return 0; }",
+        "const name: string = \"a\"; fn main() -> i32 { echo(serialize({ name: 1 })); return 0; }",
+    ] {
+        let found = errors(source);
+        assert_eq!(found.len(), 1, "{source}: {found:?}");
+        assert!(found[0].starts_with("`name` is written like a field, but this is a map"), "{found:?}");
+    }
+
+    let found = errors("struct P { x: i32 } fn main() -> i32 { let x = \"x\"; let p: P = { (x): 1 }; return 0; }");
+    assert!(!found.is_empty());
+
+    let output = run("struct P { x: i32 } fn main() -> i32 { let x = \"a\"; let p: P = { x: 1 }; echo(serialize({ (x): p.x, x + \"b\": 2 })); return 0; }");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "{\"a\":1,\"ab\":2}\n");
 }

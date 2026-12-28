@@ -3687,9 +3687,13 @@ fn expr(
             first.map(|ty| Type::List(Box::new(ty)))
         }
         Expr::Map(pairs, _) => {
+            refuse_bare_keys(pairs, errors);
             let keys: Vec<_> = pairs
                 .iter()
-                .map(|(key, _)| expr(key, names, signatures, layouts, errors))
+                .map(|(key, _)| match bare_key(key) {
+                    Some(_) => Some(Type::String),
+                    None => expr(key, names, signatures, layouts, errors),
+                })
                 .collect();
             let values: Vec<_> = pairs
                 .iter()
@@ -4810,8 +4814,11 @@ fn expect_type(
             expected.cloned()
         }
         (Some(Type::Map(key, value)), Expr::Map(pairs, _)) if !pairs.is_empty() => {
+            refuse_bare_keys(pairs, errors);
             for (pair_key, pair_value) in pairs {
-                expect_part(pair_key, key, "map key", names, signatures, layouts, errors);
+                if bare_key(pair_key).is_none() {
+                    expect_part(pair_key, key, "map key", names, signatures, layouts, errors);
+                }
                 expect_part(pair_value, value, "map value", names, signatures, layouts, errors);
             }
             expected.cloned()
@@ -5235,15 +5242,39 @@ fn unknown_field(field: &str, struct_name: &str, layout: &StructLayout) -> Strin
     )
 }
 
+/// The name that a key in braces is, if it is written without quotes or parentheses. Such a
+/// key is always a field: `(name)`, which the parser gives a location of its own, is the
+/// value of a variable.
+fn bare_key(key: &Expr) -> Option<&str> {
+    match key {
+        Expr::Name(name) => Some(names::plain(name)),
+        Expr::Located(inner, _) => match &**inner {
+            // One that is also in scope stands for a declaration by now.
+            Expr::Name(name) => Some(names::plain(name)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Reports the keys of a map that look like the fields of a struct.
+fn refuse_bare_keys(pairs: &[(Expr, Expr)], errors: &mut Vec<Diagnostic>) {
+    for (key, _) in pairs {
+        let Some(name) = bare_key(key) else { continue };
+        errors.push(Diagnostic {
+            message: format!(
+                "`{name}` is written like a field, but this is a map and not a struct: write `\"{name}\"` for this text as the key, or `({name})` for the value of a variable"
+            ),
+            span: expression_span(key),
+        });
+    }
+}
+
 /// The field names of `{ name: value, ... }`, if every key is a bare name.
 fn struct_literal_keys(pairs: &[(Expr, Expr)]) -> Option<Vec<String>> {
     pairs
         .iter()
-        .map(|(key, _)| match unlocated(key) {
-            // One that is also in scope stands for a declaration by now.
-            Expr::Name(name) => Some(names::plain(name).to_owned()),
-            _ => None,
-        })
+        .map(|(key, _)| bare_key(key).map(str::to_owned))
         .collect()
 }
 
