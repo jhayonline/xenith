@@ -132,6 +132,49 @@ fn only_arguments_that_show_the_type_have_to() {
 }
 
 #[test]
+fn an_empty_list_or_map_takes_the_wanted_type() {
+    let output = run(r##"
+    struct R { v: string, needs: map<string, string> }
+    const NOTHING: map<string, string> = {};
+    const NONE: list<string> = [];
+    function count(items: list<string>) -> i32 { return len(items); }
+    function size(entries: map<string, i32>) -> i32 { return len(entries); }
+    function make(v: string, needs: map<string, string>) -> R { return R { v: v, needs: needs }; }
+    function none() -> map<string, R> { return {}; }
+    function no() -> list<R> { return []; }
+    function pick(yes: bool) -> list<string> { return yes ? [] : ["a"]; }
+    function either(o: Option<i32>) -> list<string> { return match o { Some(x) => ["{x}"] None => [] }; }
+    function part<T>(items: list<T>, more: list<T>) -> list<T> { return items + more; }
+    function grow(items: list<string>) -> list<string> { return append(items, "g"); }
+    function fill(mut m: map<string, i32>) -> i32 { m["z"] = 4; return len(m); }
+    function main() -> i32 {
+        echo("{count([])} {size({})} {len(none())} {len(no())} {len(pick(true))} {len(pick(false))} {len(either(None))}");
+        let r = make("x", {});
+        let s = make("y", NOTHING);
+        let joined = count(NONE + ["b"]);
+        echo("{len(r.needs)} {len(s.needs)} {len(NONE)} {joined}");
+        let nested: list<list<string>> = [[], ["a"], []];
+        let deep: map<string, list<i32>> = { "a": [], "b": [1] };
+        let opt: Option<list<i32>> = Some([]);
+        let pair: tuple<string, list<i32>> = ("a", []);
+        let deepest = len(deep["a"]);
+        let parted = len(part(["q"], []));
+        echo("{len(nested)} {len(nested[0])} {deepest} {len(pair[1])} {parted}");
+        let mut m: map<string, R> = {};
+        m = {};
+        m["a"] = make("z", {});
+        let g = grow([]);
+        let g2 = grow([]);
+        let mut total = 0;
+        for (i in range(0, 3)) { let k: map<string, i32> = {}; total += size(k); let mut local: map<string, string> = NOTHING; local["{i}"] = "x"; total += len(local); }
+        echo("{len(m)} {len(g)} {len(g2)} {total} {len(NOTHING)}");
+        return 0;
+    }
+    "##);
+    assert_eq!(output, "0 0 0 0 0 1 0\n0 0 0 1\n3 0 0 0 1\n1 1 1 3 0\n");
+}
+
+#[test]
 fn nothing_is_guessed() {
     let main = |body: &str| errors(&format!("function main() -> i32 {{ {body} return 0; }}"));
     let has = |body: &str, message: &str| {

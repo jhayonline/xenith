@@ -3749,6 +3749,9 @@ fn lower_inner(
             );
             (raw, Type::Bytes)
         }
+        Expr::Call { name, type_arguments, .. } if name == super::check::EMPTY_LITERAL => {
+            empty_literal(b, &type_arguments[0], m, l)
+        }
         Expr::List(elements, span) => {
             locate_errors(*span);
             // The first element says what the list is of, so it is there before the list.
@@ -7958,11 +7961,26 @@ fn lower_binding(
                 annotation.cloned().unwrap(),
             )
         }
-        (Some(Type::List(element)), Expr::List(elements, _)) if elements.is_empty() => {
-            let raw = empty_list(b, m, return_layout(element, layouts).0);
-            (vec![raw], Type::List(element.clone()))
+        (Some(ty @ Type::List(_)), Expr::List(elements, _)) if elements.is_empty() => {
+            empty_literal(b, ty, m, layouts)
         }
-        (Some(Type::Map(key, value_type)), Expr::Map(pairs, _)) if pairs.is_empty() => {
+        (Some(ty @ Type::Map(..)), Expr::Map(pairs, _)) if pairs.is_empty() => {
+            empty_literal(b, ty, m, layouts)
+        }
+        _ => lower(b, value, values, ids, m, layouts),
+    }
+}
+
+/// `[]` or `{}` of this type.
+fn empty_literal(
+    b: &mut FunctionBuilder,
+    ty: &Type,
+    m: &mut ObjectModule,
+    layouts: &HashMap<String, StructLayout>,
+) -> (Vec<Value>, Type) {
+    let lanes = match ty {
+        Type::List(element) => vec![empty_list(b, m, return_layout(element, layouts).0)],
+        Type::Map(_, value_type) => {
             let zero = b.ins().iconst(types::I64, 0);
             let width = b
                 .ins()
@@ -7976,10 +7994,11 @@ fn lower_binding(
                 &[zero, width],
             );
             describe_elements(b, m, raw[0], value_type, layouts);
-            (raw, Type::Map(key.clone(), value_type.clone()))
+            raw
         }
-        _ => lower(b, value, values, ids, m, layouts),
-    }
+        _ => unreachable!("only lists and maps have empty literals"),
+    };
+    (lanes, ty.clone())
 }
 
 // `XenithList` in runtime.rs: its length comes first and its elements at this offset.

@@ -133,6 +133,7 @@ fn check_with_stats(
     DEFAULTED_FIELDS.with(|fields| fields.borrow_mut().clear());
     CONSTANTS.with(|constants| constants.borrow_mut().clear());
     CONSTANT_USES.with(|uses| uses.borrow_mut().clear());
+    EMPTY_LITERALS.with(|literals| literals.borrow_mut().clear());
     METHODS.with(|methods| methods.borrow_mut().clear());
     CONTEXTUAL_VARIANTS.with(|variants| variants.borrow_mut().clear());
     let alone;
@@ -329,7 +330,7 @@ fn check_with_stats(
                 constant.name
             ))
         } else {
-            match field_value_type(&value, Some(&constant.ty), &HashMap::new(), &signatures, &layouts, &mut errors) {
+            match expect_type(&value, Some(&constant.ty), &HashMap::new(), &signatures, &layouts, &mut errors) {
                 Some(ty) if ty == constant.ty => None,
                 found => Some(format!(
                     "constant `{}` has type `{}`, but is declared `{}`",
@@ -2440,8 +2441,8 @@ fn host_functions() -> Vec<(&'static str, Vec<Type>, Type)> {
             Type::Tuple(vec![Type::Bytes, Type::String]),
         ),
         ("host_fs_modified", vec![Type::String], Type::Tuple(vec![Type::I64, Type::String])),
-    ]
         ("host_fs_rename", vec![Type::String, Type::String], Type::String),
+    ]
 }
 
 /// What the decoders that `decoder_source` writes are made of. A text comes with its index,
@@ -4850,7 +4851,16 @@ fn expect_type(
             }
             expected.cloned()
         }
-        (Some(Type::Map(key, value)), Expr::Map(pairs, _)) if !pairs.is_empty() => {
+        (Some(wanted @ Type::List(_)), literal @ Expr::List(..))
+        | (Some(wanted @ Type::Map(..)), literal @ Expr::Map(..))
+            if is_empty_literal(literal) =>
+        {
+            EMPTY_LITERALS.with(|literals| {
+                literals.borrow_mut().insert(literal as *const Expr as usize, wanted.clone())
+            });
+            expected.cloned()
+        }
+        (Some(Type::Map(key, value)), Expr::Map(pairs, _)) => {
             refuse_bare_keys(pairs, errors);
             for (pair_key, pair_value) in pairs {
                 if bare_key(pair_key).is_none() {
@@ -4867,6 +4877,14 @@ fn expect_type(
             }
             ty
         }
+    }
+}
+
+fn is_empty_literal(expression: &Expr) -> bool {
+    match expression {
+        Expr::List(items, _) => items.is_empty(),
+        Expr::Map(pairs, _) => pairs.is_empty(),
+        _ => false,
     }
 }
 
@@ -5295,6 +5313,9 @@ thread_local! {
 thread_local! {
     /// Checked constants: each one's type and typed value.
     static CONSTANTS: std::cell::RefCell<HashMap<String, (Type, Expr)>> =
+        std::cell::RefCell::new(HashMap::new());
+    /// `[]` and `{}` whose type comes from their context, by node address.
+    static EMPTY_LITERALS: std::cell::RefCell<HashMap<usize, Type>> =
         std::cell::RefCell::new(HashMap::new());
     /// Uses of constants, by node address, with the constant's name.
     static CONSTANT_USES: std::cell::RefCell<HashMap<usize, String>> =
@@ -6271,6 +6292,7 @@ struct Rewrites {
     variants: HashMap<usize, String>,
     anonymous: HashMap<usize, String>,
     constants: HashMap<usize, String>,
+    empty: HashMap<usize, Type>,
     tuple_indexes: HashSet<usize>,
     direct_awaits: HashMap<usize, String>,
     ordinary: HashMap<usize, Option<String>>,
@@ -6283,12 +6305,16 @@ impl Rewrites {
             variants: CONTEXTUAL_VARIANTS.with(|variants| std::mem::take(&mut *variants.borrow_mut())),
             anonymous: ANONYMOUS_STRUCTS.with(|structs| std::mem::take(&mut *structs.borrow_mut())),
             constants: CONSTANT_USES.with(|uses| std::mem::take(&mut *uses.borrow_mut())),
+            empty: EMPTY_LITERALS.with(|literals| std::mem::take(&mut *literals.borrow_mut())),
             tuple_indexes: TUPLE_INDEXES.with(|indexes| std::mem::take(&mut *indexes.borrow_mut())),
             direct_awaits: DIRECT_AWAITS.with(|awaits| std::mem::take(&mut *awaits.borrow_mut())),
             ordinary: ORDINARY.with(|functions| std::mem::take(&mut *functions.borrow_mut())),
         }
     }
 }
+
+/// What an empty list or map literal becomes a call of, with its type as the type argument.
+pub(super) const EMPTY_LITERAL: &str = "__empty_literal";
 
 /// Write one checked decision into its node. An unnamed struct literal gets
 /// its struct's name and, from `defaults`, the fields it left out.
@@ -6298,6 +6324,18 @@ fn apply_rewrite(expression: &mut Expr, rewrites: &Rewrites, defaults: &HashMap<
         && let Some(value) = CONSTANTS.with(|constants| constants.borrow().get(name).map(|(_, value)| value.clone()))
     {
         *expression = value;
+        return;
+    }
+    if let Some(ty) = rewrites.empty.get(&address)
+        && let Expr::List(_, span) | Expr::Map(_, span) = expression
+    {
+        *expression = Expr::Call {
+            name: EMPTY_LITERAL.into(),
+            method: false,
+            type_arguments: vec![ty.clone()],
+            arguments: Vec::new(),
+            span: *span,
+        };
         return;
     }
     if let Some(function) = rewrites.direct_awaits.get(&address)
