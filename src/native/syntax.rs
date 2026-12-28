@@ -1657,9 +1657,18 @@ impl Parser {
     }
 
     /// Whether `<User>(` starts at this token: one type, then the arguments of a call.
-    /// Two or more could also be comparisons, as in `f(a.x < b, c > (d))`.
+    /// Two or more could also be comparisons, as in `f(a.x < b, c > (d))`, unless nothing is
+    /// in the parentheses.
     fn calls_with_type(&self, start: usize) -> bool {
-        self.after_types(start) == Some(("(", 1))
+        match self.after_types(start) {
+            Some(("(", 1)) => true,
+            Some(("(", _)) => {
+                let tokens = self.tokens[start..].windows(3);
+                let mut calls = tokens.filter(|next| next[0] == ">" && next[1] == "(");
+                calls.next().is_some_and(|next| next[2] == ")")
+            }
+            _ => false,
+        }
     }
 
     /// The types in `<A, B>`.
