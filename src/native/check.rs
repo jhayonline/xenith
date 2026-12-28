@@ -2418,6 +2418,7 @@ fn host_functions() -> Vec<(&'static str, Vec<Type>, Type)> {
         ("host_bytes_of_float", vec![Type::Float, Type::Bool], Type::Bytes),
         ("host_bytes_to_float", vec![Type::Bytes, Type::I32, Type::I32, Type::Bool], Type::Float),
         ("host_db_column_name", vec![Type::I64, Type::I32], Type::String),
+        ("host_db_row", vec![Type::I64], list(Type::Named(generics::applied("Option", &[Type::String])))),
         ("host_task_spawn", vec![Type::Function(vec![], Box::new(Type::Null))], Type::I64),
         ("host_task_wait", vec![Type::I64], Type::Null),
         ("host_task_wait_all", vec![], Type::Null),
@@ -6351,18 +6352,18 @@ fn encoder_source(ty: &Type, layouts: &HashMap<String, StructLayout>) -> String 
                         match optional_payload(field_type, layouts) {
                             // An unset optional field is left out.
                             Some(inner) => {
-                                lines.push(format!(
                                 write(&mut pieces, &mut lines);
+                                lines.push(format!(
                                     "    let __json_{field}: string = match __value.{field} {{\n        Some(__inner) => {}(__inner)\n        None => \"\"\n    }};",
                                     encoder_name(inner)
                                 ));
                                 lines.push(format!(
                                     "    if (len(__json_{field}) > 0) __out = __out + {key} + __json_{field};"
                                 ));
-                            }
                                 if comma == Some("") {
                                     comma = None;
                                 }
+                            }
                             None => {
                                 if comma.is_none() {
                                     write(&mut pieces, &mut lines);

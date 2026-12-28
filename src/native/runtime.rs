@@ -770,7 +770,23 @@ void xenith_db_bind_null(int64_t raw,int32_t index) { if(!raw||!sqlite3_bind_nul
 int32_t xenith_db_step(int64_t raw) { if(!raw||!sqlite3_step){xenith_db_statement_error();return 0;} int rc=sqlite3_step((sqlite3_stmt *)(intptr_t)raw); if(rc==SQLITE_ROW)return 1; if(rc==SQLITE_DONE)return 0; xenith_db_step_error(raw);return 0; }
 int64_t xenith_db_column_i64(int64_t raw,int32_t column) { if(!raw||!sqlite3_column_int64||column<0||column>=sqlite3_column_count((sqlite3_stmt *)(intptr_t)raw)){xenith_db_statement_error();return 0;}return sqlite3_column_int64((sqlite3_stmt *)(intptr_t)raw,column); }
 double xenith_db_column_float(int64_t raw,int32_t column) { if(!raw||!sqlite3_column_double||column<0||column>=sqlite3_column_count((sqlite3_stmt *)(intptr_t)raw)){xenith_db_statement_error();return 0.0;}return sqlite3_column_double((sqlite3_stmt *)(intptr_t)raw,column); }
-void xenith_db_column_string(int64_t raw,int32_t column,unsigned char **out,int64_t *length) { *out=xenith_empty_text;*length=0;if(!raw||!sqlite3_column_text||!sqlite3_column_bytes||column<0||column>=sqlite3_column_count((sqlite3_stmt *)(intptr_t)raw)){xenith_db_statement_error();return;}const unsigned char *text=sqlite3_column_text((sqlite3_stmt *)(intptr_t)raw,column);int bytes=sqlite3_column_bytes((sqlite3_stmt *)(intptr_t)raw,column);if(!text)return;xenith_text(text,bytes,out,length); }
+// What a column holds, as a text. The numbers are written as SQLite writes them, which takes
+// it much longer.
+static void xenith_db_text(sqlite3_stmt *statement, int column, int type, unsigned char **out, int64_t *length) {
+    unsigned char number[32]; int64_t digits = 0;
+    *out = xenith_empty_text; *length = 0;
+    if (type == SQLITE_INTEGER && sqlite3_column_int64) xenith_format_i64(sqlite3_column_int64(statement, column), number, &digits);
+    else if (type == SQLITE_FLOAT && sqlite3_column_double) xenith_format_short(sqlite3_column_double(statement, column), number, &digits);
+    if (digits) { xenith_text(number, digits, out, length); return; }
+    const unsigned char *text = sqlite3_column_text(statement, column);
+    if (text) xenith_text(text, sqlite3_column_bytes(statement, column), out, length);
+}
+void xenith_db_column_string(int64_t raw, int32_t column, unsigned char **out, int64_t *length) {
+    sqlite3_stmt *statement = (sqlite3_stmt *)(intptr_t)raw;
+    *out = xenith_empty_text; *length = 0;
+    if (!raw || !sqlite3_column_text || !sqlite3_column_bytes || !sqlite3_column_type || column < 0 || column >= sqlite3_column_count(statement)) { xenith_db_statement_error(); return; }
+    xenith_db_text(statement, column, sqlite3_column_type(statement, column), out, length);
+}
 int8_t xenith_db_column_is_null(int64_t raw,int32_t column) { if(!raw||!sqlite3_column_type||column<0||column>=sqlite3_column_count((sqlite3_stmt *)(intptr_t)raw)){xenith_db_statement_error();return 0;}return sqlite3_column_type((sqlite3_stmt *)(intptr_t)raw,column)==SQLITE_NULL; }
 int32_t xenith_db_column_count(int64_t raw) { if(!raw||!sqlite3_column_count){xenith_db_statement_error();return 0;}return sqlite3_column_count((sqlite3_stmt *)(intptr_t)raw); }
 void xenith_db_reset(int64_t raw) { if(!raw||!sqlite3_reset||sqlite3_reset((sqlite3_stmt *)(intptr_t)raw)!=SQLITE_OK)xenith_db_statement_error(); }
@@ -789,6 +805,28 @@ typedef struct { unsigned char bytes[128]; } XenithIndirectResult;
 // The functions of `check::host_functions`. Each lane of a result is 8 bytes. All of them are
 // written, also when there is an error.
 static void xenith_host_text(int64_t *out, const void *data, int64_t length) { unsigned char *text; xenith_text(data, length, &text, &out[1]); out[0] = (int64_t)(intptr_t)text; }
+// A `list<Option<string>>` with every column. `Some` is the first variant of `Option`.
+enum { XENITH_OPTION_SOME = 0, XENITH_OPTION_NONE = 1 };
+typedef struct { int32_t tag; unsigned char *text; int64_t length; } XenithOptionalText;
+static const XenithDescriptor xenith_optional_text_elements = {2, {{XENITH_STEP_GUARD, 0, XENITH_OPTION_SOME, 1}, {XENITH_STEP_TEXT, 8, 0, 0}}};
+void xenith_host_db_row(int64_t raw, int64_t *out) {
+    sqlite3_stmt *statement = (sqlite3_stmt *)(intptr_t)raw;
+    out[0] = (int64_t)(intptr_t)&xenith_error_list;
+    if (!raw || !sqlite3_column_text || !sqlite3_column_bytes || !sqlite3_column_type) { xenith_db_statement_error(); return; }
+    int count = sqlite3_column_count(statement);
+    XenithList *row = xenith_list_new(count, sizeof(XenithOptionalText));
+    if (xenith_error_pending()) return;
+    XenithOptionalText *cells = (XenithOptionalText *)row->data;
+    for (int i = 0; i < count; i++) cells[i] = (XenithOptionalText){XENITH_OPTION_NONE, NULL, 0};
+    xenith_set_descriptor(row, &xenith_optional_text_elements);
+    out[0] = (int64_t)(intptr_t)row;
+    for (int i = 0; i < count; i++) {
+        int type = sqlite3_column_type(statement, i);
+        if (type == SQLITE_NULL) continue;
+        xenith_db_text(statement, i, type, &cells[i].text, &cells[i].length);
+        cells[i].tag = XENITH_OPTION_SOME;
+    }
+}
 void xenith_host_db_column_name(int64_t raw,int64_t column,int64_t *out) { xenith_host_text(out,NULL,0);if(!raw||!sqlite3_column_name||column<0||column>=sqlite3_column_count((sqlite3_stmt *)(intptr_t)raw)){xenith_db_statement_error();return;}const char *name=sqlite3_column_name((sqlite3_stmt *)(intptr_t)raw,(int)column);if(name)xenith_host_text(out,name,(int64_t)strlen(name)); }
 "#,
     include_str!("tasks.c"),
@@ -818,13 +856,26 @@ void xenith_tcp_unwatch(int64_t poller, int64_t socket) { struct kevent change; 
 void *xenith_tcp_ready(int64_t poller, int64_t maximum, int64_t timeout_ms) { if (poller < 0 || maximum <= 0 || maximum > 4096) { xenith_raise("TCP poller, maximum or timeout is invalid", "XEN300", "TCP Error"); return xenith_list_new(0, 8); } struct kevent *events = malloc((size_t)maximum * sizeof(struct kevent)); if (!events) { xenith_allocation_failure(); return xenith_list_new(0, 8); } if (xenith_task_count && xenith_wait_socket((int)poller, 0, timeout_ms) >= 0) timeout_ms = 0; struct timespec wait = {timeout_ms / 1000, (timeout_ms % 1000) * 1000000}; int count; do { count = kevent((int)poller, NULL, 0, events, (int)maximum, timeout_ms < 0 ? NULL : &wait); } while (count < 0 && errno == EINTR); if (count < 0) { free(events); xenith_raise("unable to wait on TCP poller", "XEN300", "TCP Error"); return xenith_list_new(0, 8); } XenithList *list = xenith_list_new(count, 8); if (!xenith_error_pending()) for (int i = 0; i < count; i++) { int64_t socket = (int64_t)events[i].ident; memcpy(list->data + (size_t)i * 8, &socket, 8); } free(events); return list; }
 #endif
 static void xenith_json_ws(const unsigned char *text, int64_t length, int64_t *cursor) { while (*cursor < length && (text[*cursor] == ' ' || text[*cursor] == '\t' || text[*cursor] == '\r' || text[*cursor] == '\n')) (*cursor)++; }
+// Where the first `"`, backslash or control character is from `at` on, or `length`. It looks
+// at eight bytes at once: in each byte of `found`, the highest bit tells if it is one. Only
+// bytes after a real one can be wrong.
+static int64_t xenith_json_plain_until(const unsigned char *text, int64_t length, int64_t at) {
+    const uint64_t ones = 0x0101010101010101, high = 0x8080808080808080;
+    for (uint64_t word; length - at >= 8; at += 8) {
+        memcpy(&word, text + at, 8);
+        uint64_t quote = word ^ ones * '"', slash = word ^ ones * '\\';
+        uint64_t found = (((quote - ones) & ~quote) | ((slash - ones) & ~slash) | ((word - ones * 0x20) & ~word)) & high;
+        if (found) break;
+    }
+    while (at < length && text[at] >= 0x20 && text[at] != '"' && text[at] != '\\') at++;
+    return at;
+}
 static int xenith_json_string_token(const unsigned char *text, int64_t length, int64_t *cursor) {
     if (*cursor >= length || text[(*cursor)++] != '"') return 0;
     while ((*cursor = xenith_json_plain_until(text, length, *cursor)) < length) {
         unsigned char c = text[(*cursor)++];
         if (c == '"') return 1;
-        if (c < 0x20) return 0;
-        if (c != '\\') continue;
+        if (c != '\\') return 0;
         if (*cursor >= length) return 0;
         c = text[(*cursor)++];
         if (c == 'u') {
@@ -874,20 +925,6 @@ static int xenith_json_value(const unsigned char *text, int64_t length, int64_t 
                 if (text[*cursor] == '-') (*cursor)++;
                 if (*cursor >= length) goto invalid;
                 if (text[*cursor] == '0') (*cursor)++;
-// Where the first `"`, backslash or control character is from `at` on, or `length`. It looks
-// at eight bytes at once: in each byte of `found`, the highest bit tells if it is one. Only
-// bytes after a real one can be wrong.
-static int64_t xenith_json_plain_until(const unsigned char *text, int64_t length, int64_t at) {
-    const uint64_t ones = 0x0101010101010101, high = 0x8080808080808080;
-    for (uint64_t word; length - at >= 8; at += 8) {
-        memcpy(&word, text + at, 8);
-        uint64_t quote = word ^ ones * '"', slash = word ^ ones * '\\';
-        uint64_t found = (((quote - ones) & ~quote) | ((slash - ones) & ~slash) | ((word - ones * 0x20) & ~word)) & high;
-        if (found) break;
-    }
-    while (at < length && text[at] >= 0x20 && text[at] != '"' && text[at] != '\\') at++;
-    return at;
-}
                 else {
                     if (text[*cursor] < '1' || text[*cursor] > '9') goto invalid;
                     while (*cursor < length && text[*cursor] >= '0' && text[*cursor] <= '9') (*cursor)++;

@@ -125,7 +125,9 @@ function main() -> i32 {
   for a row and false when the statement is done. Read result columns by
   0-based index with `column_i64`, `column_float`, `column_string`, and
   `column_is_null`, and their number and names with `column_count` and
-  `column_name`; use `reset` to reuse a statement and `finalize` when done.
+  `column_name`. `row` gives all columns at once, as a `list<Option<string>>`
+  in which `NULL` is `None`. Use `reset` to reuse a statement and `finalize`
+  when done.
   Create schemas with SQL. Database failures, including SQL execution and
   transaction failures, raise catchable errors. Bind user-provided values
   instead of interpolating them into SQL.

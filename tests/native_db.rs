@@ -681,6 +681,46 @@ fn told_by(source: &str) -> String {
 }
 
 #[test]
+fn a_row_has_every_column_as_a_text() {
+    let source = r#"
+grab { open, close, prepare, step, row, finalize } from "std::db";
+grab { join } from "std::text";
+
+function shown(cell: Option<string>) -> string {
+    return match cell {
+        Some(text) => "[" + text + "]"
+        None => "nothing"
+    };
+}
+
+function main() -> i32 {
+    let handle = open(":memory:");
+    let found = prepare(handle, "SELECT 1, -9223372036854775807 - 1, 120.5, -3.0, 0.1 + 0.2, 1e300, 0.0, 'text', '', NULL, x'6162' UNION ALL SELECT NULL, 7, 0.01, 99.99, 1e15, 123456789012.25, -0.5, 'b', 'c', 'd', 'e'");
+    let mut rows: list<list<Option<string>>> = [];
+    while (step(found)) rows = rows.append(row(found));
+    finalize(found);
+    close(handle);
+
+    for (cells in rows) echo(join(cells.map(shown), " "));
+
+    try {
+        row(0i64);
+    } catch (error) {
+        echo("no statement");
+    }
+
+    return 0;
+}
+"#;
+    assert_eq!(
+        told_by(source),
+        "[1] [-9223372036854775808] [120.5] [-3.0] [0.3] [1.0e+300] [0.0] [text] [] nothing [ab]\n\
+         nothing [7] [0.01] [99.99] [1.0e+15] [123456789012.25] [-0.5] [b] [c] [d] [e]\n\
+         no statement\n"
+    );
+}
+
+#[test]
 fn statements_are_used_again() {
     let source = r#"
 grab { open, close, execute, prepare, bind_i64, step, column_i64, column_is_null, column_count, column_string, finalize } from "std::db";
