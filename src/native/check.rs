@@ -4644,7 +4644,7 @@ fn expr(
                         span: expression_span(&fields[index].1),
                     }),
                     None => errors.push(Diagnostic {
-                        message: format!("missing field `{field}`"),
+                        message: format!("missing field `{field}`: it has no default"),
                         span: None,
                     }),
                 }
@@ -5539,7 +5539,7 @@ fn contextual_struct(
     for (field, _) in &layout.fields {
         if !given.contains(field) && !defaulted.contains(field) {
             errors.push(Diagnostic {
-                message: format!("missing field `{field}`"),
+                message: format!("missing field `{field}`: it has no default"),
                 span: expression_span(expression),
             });
         }

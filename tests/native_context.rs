@@ -106,7 +106,7 @@ fn an_unnamed_struct_literal_is_checked_like_a_named_one() {
     let found = errors(&format!("{base} fn main() -> i32 {{ return show({{ outer: 1, wide: 2 }}); }}"));
     assert!(found.iter().any(|m| m == "unknown field `wide` of `Gaps`"), "{found:?}");
     let found = errors(&format!("{base} fn main() -> i32 {{ return show({{ inner: 1 }}); }}"));
-    assert!(found.iter().any(|m| m == "missing field `outer`"), "{found:?}");
+    assert!(found.iter().any(|m| m == "missing field `outer`: it has no default"), "{found:?}");
     let found = errors(&format!("{base} fn main() -> i32 {{ return show({{ outer: \"wide\" }}); }}"));
     assert!(found.iter().any(|m| m.contains("field `outer` of `Gaps` expects `i32`, found `string`")), "{found:?}");
     let output = run(&format!("{base} fn main() -> i32 {{ return show({{ outer: 1 }}); }}"));
