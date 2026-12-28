@@ -7,7 +7,7 @@ use std::{
     path::Path,
     process::{Child, Command, Output, Stdio},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 #[test]
@@ -96,21 +96,18 @@ fn the_http_example_says_hello() {
         .unwrap()
         .port();
     let address = format!("127.0.0.1:{port}");
-    let server = Server(
+    let mut server = Server(
         Command::new(project.join("target/host/debug/http_hello"))
             .arg(&address)
             .stdout(Stdio::null())
             .spawn()
             .unwrap(),
     );
+    server.wait_until_it_listens(&address);
+
     let get = |path: &str| -> String {
-        let mut stream = (0..100)
-            .find_map(|_| {
-                TcpStream::connect(&address)
-                    .map_err(|_| thread::sleep(Duration::from_millis(50)))
-                    .ok()
-            })
-            .expect("the server listens");
+        let mut stream = TcpStream::connect(&address).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
         let request = format!("GET {path} HTTP/1.0\r\nHost: localhost\r\n\r\n");
         stream.write_all(request.as_bytes()).unwrap();
         let mut response = String::new();
@@ -131,6 +128,19 @@ fn the_http_example_says_hello() {
 
 /// Stops the server when the test ends, also when it fails.
 struct Server(Child);
+
+impl Server {
+    /// A new program can take many seconds to start on a busy computer.
+    fn wait_until_it_listens(&mut self, address: &str) {
+        let start = Instant::now();
+        while TcpStream::connect(address).is_err() {
+            let ended = self.0.try_wait().unwrap();
+            assert!(ended.is_none(), "the server ended: {ended:?}");
+            assert!(start.elapsed() < Duration::from_secs(120), "the server doesn't listen");
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+}
 
 impl Drop for Server {
     fn drop(&mut self) {
