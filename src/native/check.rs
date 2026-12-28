@@ -2499,6 +2499,11 @@ fn host_functions() -> Vec<(&'static str, Vec<Type>, Type)> {
         ("host_date_now", vec![], Type::I64),
         ("host_uuid_read", vec![Type::String], Type::String),
         ("host_uuid_new", vec![], Type::String),
+        ("host_regex_problem", vec![Type::String], Type::String),
+        ("host_regex_matches", vec![Type::String, Type::String], Type::Bool),
+        ("host_regex_names", vec![Type::String], list(Type::String)),
+        ("host_regex_find", vec![Type::String, Type::String, Type::I32], list(Type::I32)),
+        ("host_regex_replace", vec![Type::String, Type::String, Type::String], Type::String),
     ]
 }
 
