@@ -391,9 +391,13 @@ fn interpolated_name(
     source: &str,
     offset: usize,
 ) -> Option<analyzer::NameToken> {
-    let string = analysis.tokens.iter().find(|token| {
+    let at = analysis.tokens.iter().position(|token| {
         token.text.starts_with('"') && token.span.start < offset && offset < token.span.end
     })?;
+    if syntax::opens_raw(analysis.tokens[..at].iter().map(|token| token.text.as_str())) {
+        return None;
+    }
+    let string = &analysis.tokens[at];
     let inside = &source[string.span.start + 1..offset];
     let open = inside.rfind('{')?;
     if inside[open..].contains('}') {

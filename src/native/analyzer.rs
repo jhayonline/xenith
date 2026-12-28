@@ -3483,13 +3483,14 @@ pub fn lex(source: &str) -> Vec<NameToken> {
             continue;
         }
         if character == '"' {
+            let raw = syntax::opens_raw(result.iter().map(|token: &NameToken| token.text.as_str()));
             let mut escaped = false;
             let mut end = start + character.len_utf8();
             for (_, next) in chars.by_ref() {
                 end += next.len_utf8();
                 if escaped {
                     escaped = false;
-                } else if next == '\\' {
+                } else if next == '\\' && !raw {
                     escaped = true;
                 } else if next == '"' {
                     break;
@@ -3672,6 +3673,11 @@ pub fn completion_words(analysis: &Analysis) -> Vec<(String, String, CompletionI
             CompletionItemKind::FUNCTION,
         ),
         (
+            "raw",
+            "raw(\"...\") -> string: a text where `\\`, `{` and `}` stand for themselves",
+            CompletionItemKind::FUNCTION,
+        ),
+        (
             "panic",
             "raise a runtime error",
             CompletionItemKind::FUNCTION,
@@ -3749,6 +3755,16 @@ fn completion_kind(kind: SymbolKind) -> CompletionItemKind {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_raw_text_ends_at_the_next_quote() {
+        let tokens = |source: &str| lex(source).into_iter().map(|token| token.text).collect::<Vec<_>>();
+        assert_eq!(tokens(r#"raw("\d\") + a"#)[2..], [r#""\d\""#, ")", "+", "a"]);
+        assert_eq!(tokens(r#"Rule { code: raw("a\") }"#)[6..], [r#""a\""#, ")", "}"]);
+        assert_eq!(tokens(r#"Html::raw("a\"b") + a"#)[5..], [r#""a\"b""#, ")", "+", "a"]);
+        assert!(completion_words(&Analysis::new(Path::new("main.xen"), "")).iter().any(|word| word.0 == "std::regex"));
+        assert!(completion_words(&Analysis::new(Path::new("main.xen"), "")).iter().any(|word| word.0 == "raw"));
+    }
 
     #[test]
     fn indexes_declarations_and_local_bindings() {
