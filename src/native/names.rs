@@ -611,9 +611,6 @@ impl Resolver<'_> {
                     self.diagnostics.push(Diagnostic::at(message, field.span));
                 }
                 self.expand(&mut field.ty);
-                let mut types = Vec::new();
-                generics::names_in(&field.ty, &mut types);
-                self.uses.extend(types.iter().map(|name| generics::base(name).to_owned()));
                 if let Some(default) = &mut field.default {
                     self.expression(default);
                 }
@@ -699,6 +696,10 @@ impl Resolver<'_> {
         if let Err(message) = self.known.expand(ty, 0) {
             self.diagnostics.push(Diagnostic { message, span: self.at });
         }
+        // An alias can stand for a type that this file doesn't name itself.
+        let mut types = Vec::new();
+        generics::names_in(ty, &mut types);
+        self.uses.extend(types.iter().map(|name| generics::base(name).to_owned()));
     }
 
     fn ty(&mut self, ty: &mut Type) {
