@@ -3316,12 +3316,7 @@ pub fn completion_words(analysis: &Analysis) -> Vec<(String, String, CompletionI
         ),
         (
             "deserialize",
-            "deserialize<T>(text) -> T: make a value from JSON, or raise an error",
-            CompletionItemKind::FUNCTION,
-        ),
-        (
-            "fields_decode",
-            "fields_decode<T>(fields) -> T: make a struct from the texts of a form, or raise an error",
+            "let user: User = deserialize(text): make a value from JSON, or raise an error",
             CompletionItemKind::FUNCTION,
         ),
         (

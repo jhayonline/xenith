@@ -58,7 +58,6 @@ syn match xenithFunctionCall "\<\w\+\ze\s*("
 syn match xenithFunctionCall "\<\w\+\ze<[A-Za-z0-9_<>, .]*>("
 syn match xenithBuiltin "\<\%(echo\|len\|map\|filter\|flat_map\|range\|find\|contains\|append\|remove\|validate\|serialize\)\>\ze\s*("
 syn match xenithBuiltin "\<deserialize\>\ze[<(]"
-syn match xenithBuiltin "\<fields_decode\>\ze[<(]"
 " A field after a dot reads as a member, not a call.
 syn match xenithMember "\.\zs\w\+"
 
