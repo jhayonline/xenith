@@ -1,0 +1,2 @@
+# GitHub does not know Xenith yet, so its files are shown and counted as Rust.
+*.xen linguist-language=Rust
