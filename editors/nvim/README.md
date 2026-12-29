@@ -63,6 +63,10 @@ require("xenith").setup({
 Highlighting and indenting work with no setup call at all; `setup()` only
 registers the language server.
 
+With [nvim-web-devicons](https://github.com/nvim-tree/nvim-web-devicons) installed,
+`.xen` files and `xenith.toml` get a flame as their icon in the file tree, tabs, status
+line and pickers. It needs a Nerd Font and no setup.
+
 When the server's binary changes, such as after `cargo build --release`, the plugin
 starts it again on every open Xenith buffer, so the editor never goes on checking code
 with the language as it was before the build.
