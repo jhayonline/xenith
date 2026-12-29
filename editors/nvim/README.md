@@ -79,6 +79,10 @@ tokens, go to definition, references, rename, code actions, document symbols,
 and workspace symbol search. Workspace symbols index `.xen` files under the
 project root, with open buffers taking precedence over disk contents.
 
+Completion offers names that the file has not imported yet, with the module beside each
+one, and choosing one adds its `grab`. Inside a `grab` statement it offers the names of
+the module between the braces and the modules between the quotes.
+
 Completions understand explicitly annotated struct receivers. Symbol resolution
 respects function and brace-delimited local scopes. Cross-file references and
 rename are still limited; use these operations on symbols in the current file
