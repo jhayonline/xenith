@@ -85,8 +85,31 @@ impl WorkspaceIndex {
         for (path, source) in overlays {
             index.upsert_module(path.clone(), source.clone());
         }
+        index.load_dependencies();
         index.load_imported_modules();
         index
+    }
+
+    /// Index every file of the packages that the indexed files depend on, so that a
+    /// name can be offered for import before any file imports its module.
+    fn load_dependencies(&mut self) {
+        let directories: std::collections::HashSet<PathBuf> =
+            self.modules.keys().filter_map(|path| path.parent().map(Path::to_path_buf)).collect();
+        let mut packages = std::collections::HashSet::new();
+        for directory in directories {
+            let file = directory.join("_.xen");
+            packages.extend(super::project::dependencies_of(&self.projects(), &file).into_values());
+        }
+        for package in packages {
+            for path in xenith_files(&package.join("src")) {
+                if self.modules.contains_key(&canonical_or_original(&path)) {
+                    continue;
+                }
+                if let Ok(source) = fs::read_to_string(&path) {
+                    self.upsert_module(path, source);
+                }
+            }
+        }
     }
 
     fn projects(&self) -> Vec<&Path> {
@@ -2067,6 +2090,319 @@ impl WorkspaceIndex {
     }
 }
 
+/// A name or a module path to offer while typing, and what choosing it writes.
+#[derive(Clone, Debug)]
+pub struct Suggestion {
+    pub label: String,
+    pub detail: String,
+    pub kind: CompletionItemKind,
+    /// The module a name comes from, or what a module is for.
+    pub module: String,
+    /// The text to replace and what replaces it, when that is not the word being typed
+    /// and the label.
+    pub replace: Option<(Span, String)>,
+    /// What choosing it writes elsewhere in the file: the import of the name.
+    pub import: Option<(Span, String)>,
+    /// Whether it fits what the statement already says, and so comes first.
+    pub first: bool,
+}
+
+/// The parts of the `grab` statement that the cursor is in.
+struct Grab {
+    /// The names already listed between the braces, without the one being typed.
+    listed: Vec<String>,
+    open: Option<usize>,
+    close: Option<usize>,
+    from: Option<usize>,
+    path: Option<usize>,
+    /// Whether its `;` is written.
+    ended: bool,
+}
+
+impl WorkspaceIndex {
+    /// Every module that `from` can import, as the file would write its path. Shorter
+    /// paths come first, so a name that a package offers itself is preferred to the same
+    /// name in one of its files. Standard modules come before them all, so a name of
+    /// theirs is offered from where it is declared and not from a file that imports it.
+    fn importable_modules(&self, from: &IndexedModule) -> Vec<String> {
+        let dependencies = super::project::dependencies_of(&self.projects(), &from.path);
+        let mut modules: Vec<String> = Vec::new();
+        for module in self.modules.values().filter(|module| module.path != from.path) {
+            for import in import_paths(&from.path, &module.path, &dependencies) {
+                // A dependency wins over a file of the same name, as in a build.
+                let head = import.split('/').next().unwrap_or(&import);
+                let package = dependencies.get(head).map(|package| canonical_or_original(package));
+                let reached = match &package {
+                    Some(package) => module.path.starts_with(package),
+                    None => true,
+                };
+                let program = import == "main" || import.ends_with("/main");
+                if reached && !program && !modules.contains(&import) {
+                    modules.push(import);
+                }
+            }
+        }
+        modules.sort_by_key(|module| (module.len(), module.clone()));
+        let standard = super::project::STANDARD_MODULES.iter().map(|(name, _)| format!("std::{name}"));
+        standard.chain(modules).collect()
+    }
+
+    /// What tells two offers of a name apart: the module that declares it, which for a
+    /// standard module is its `std::` path.
+    fn declared_in(&self, from: &IndexedModule, import: &str, name: &str, depth: usize) -> (PathBuf, String) {
+        let module = self.resolve_import_path(&from.path, import).and_then(|path| self.modules.get(&path));
+        let Some(module) = module else {
+            return (PathBuf::from(import), name.to_owned());
+        };
+        if depth > 16 || module.program.as_ref().is_some_and(|program| exports(program, name)) {
+            return (module.path.clone(), name.to_owned());
+        }
+        module
+            .imports
+            .iter()
+            .find_map(|next| {
+                let binding = next.names.iter().find(|binding| binding.local == name)?;
+                Some(self.declared_in(module, &next.path, &binding.original, depth + 1))
+            })
+            .unwrap_or_else(|| (module.path.clone(), name.to_owned()))
+    }
+
+    /// The names starting with `prefix` that the file at `path` does not have yet, each
+    /// with the import that brings it in.
+    pub fn importable(&self, path: &Path, prefix: &str) -> Vec<Suggestion> {
+        let Some(from) = self.modules.get(&canonical_or_original(path)) else {
+            return Vec::new();
+        };
+        if prefix.is_empty() {
+            return Vec::new();
+        }
+        let mut seen = std::collections::HashSet::new();
+        let mut suggestions = Vec::new();
+        let has = |name: &str| {
+            from.imports.iter().any(|import| import.names.iter().any(|binding| binding.local == name))
+        };
+        for module in self.importable_modules(from) {
+            for (name, detail, kind) in self.offered_items(from, &module) {
+                if !name.starts_with(prefix) || has(&name) || !seen.insert((self.declared_in(from, &module, &name, 0), name.clone())) {
+                    continue;
+                }
+                let import = import_edit(from, module.clone(), &name);
+                suggestions.push(Suggestion {
+                    label: name,
+                    detail,
+                    kind,
+                    module: module.clone(),
+                    replace: None,
+                    import: Some((import.span, import.text)),
+                    first: false,
+                });
+            }
+        }
+        suggestions
+    }
+
+    /// What to offer at `offset` when it is inside a `grab` statement: the names of the
+    /// module between the braces, and the modules between the quotes. `None` anywhere else.
+    pub fn import_suggestions(&self, path: &Path, offset: usize) -> Option<Vec<Suggestion>> {
+        let from = self.modules.get(&canonical_or_original(path))?;
+        let tokens = &from.analysis.tokens;
+        let grab = grab_around(tokens, offset)?;
+        let word = tokens
+            .iter()
+            .find(|token| is_identifier(&token.text) && token.span.start <= offset && offset <= token.span.end);
+
+        // Between the quotes: the modules, those that offer the listed names first.
+        if let Some(path_token) = grab.path.map(|path| &tokens[path]).filter(|token| token.span.start < offset) {
+            let start = path_token.span.start + 1;
+            let rest = &from.source[start..];
+            let length = rest.find(['"', '\n']).unwrap_or(rest.len());
+            if offset > start + length {
+                return None;
+            }
+            let closed = rest[length..].starts_with('"');
+            let prefix = &from.source[start..offset];
+            return Some(self.module_suggestions(from, &grab.listed, prefix, |module| {
+                let quote = if closed { "" } else { "\"" };
+                (Span::new(start, start + length), format!("{module}{quote}"))
+            }));
+        }
+        if let Some(keyword) = grab.from.map(|from| &tokens[from]).filter(|token| token.span.end <= offset) {
+            // After `from`, with the quotes still to come.
+            if grab.path.is_some() || word.is_some() || offset == keyword.span.end {
+                return Some(Vec::new());
+            }
+            return Some(self.module_suggestions(from, &grab.listed, "", |module| {
+                (Span::new(offset, offset), format!("\"{module}\""))
+            }));
+        }
+        if grab.close.is_some_and(|close| tokens[close].span.end <= offset) {
+            // After the closing brace, where only `from` can follow.
+            let typed = word.map_or("", |word| &from.source[word.span.start..offset]);
+            if grab.from.is_some() || !"from".starts_with(typed) {
+                return Some(Vec::new());
+            }
+            return Some(vec![Suggestion {
+                label: "from".to_owned(),
+                detail: "the module that the names come from".to_owned(),
+                kind: CompletionItemKind::KEYWORD,
+                module: String::new(),
+                replace: None,
+                import: None,
+                first: true,
+            }]);
+        }
+        let open = &tokens[grab.open?];
+        if offset < open.span.end {
+            return None;
+        }
+
+        // Between the braces. After `as` comes a new name, which nothing can suggest.
+        let before = tokens.iter().rev().find(|token| token.span.end <= word.map_or(offset, |word| word.span.start));
+        if before.is_some_and(|token| token.text == "as" || (is_identifier(&token.text) && token.text != "grab")) {
+            return Some(Vec::new());
+        }
+        let prefix = word.map_or("", |word| &from.source[word.span.start..offset]);
+        let fits = |name: &str| name.starts_with(prefix) && !grab.listed.iter().any(|listed| listed == name);
+        if let Some(path_token) = grab.path.map(|path| &tokens[path]) {
+            let module = path_token.text.trim_matches('"').to_owned();
+            return Some(
+                self.offered_items(from, &module)
+                    .into_iter()
+                    .filter(|(name, _, _)| fits(name))
+                    .map(|(label, detail, kind)| Suggestion {
+                        label,
+                        detail,
+                        kind,
+                        module: module.clone(),
+                        replace: None,
+                        import: None,
+                        first: false,
+                    })
+                    .collect(),
+            );
+        }
+
+        // No module yet: every name of every module that also has the names already
+        // listed, and choosing one writes the rest of the statement.
+        let mut seen = std::collections::HashSet::new();
+        let mut suggestions = Vec::new();
+        for module in self.importable_modules(from) {
+            let items = self.offered_items(from, &module);
+            if !grab.listed.iter().all(|listed| items.iter().any(|(name, _, _)| name == listed)) {
+                continue;
+            }
+            for (name, detail, kind) in items {
+                if !fits(&name) || !seen.insert((self.declared_in(from, &module, &name, 0), name.clone())) {
+                    continue;
+                }
+                let rest = format!("\"{module}\"{}", if grab.ended { "" } else { ";" });
+                let (replace, import) = match (grab.close, grab.from) {
+                    (Some(_), Some(keyword)) => {
+                        let at = tokens[keyword].span.end;
+                        (None, Some((Span::new(at, at), format!(" {rest}"))))
+                    }
+                    (Some(close), None) => {
+                        let at = tokens[close].span.end;
+                        (None, Some((Span::new(at, at), format!(" from {rest}"))))
+                    }
+                    (None, _) => {
+                        let span = word.map_or(Span::new(offset, offset), |word| word.span);
+                        (Some((span, format!("{name} }} from {rest}"))), None)
+                    }
+                };
+                suggestions.push(Suggestion {
+                    label: name,
+                    detail,
+                    kind,
+                    module: module.clone(),
+                    replace,
+                    import,
+                    first: false,
+                });
+            }
+        }
+        Some(suggestions)
+    }
+
+    /// The modules whose path contains `typed`, each written into the span that `write`
+    /// gives. Those that offer all of `listed` come first.
+    fn module_suggestions(
+        &self,
+        from: &IndexedModule,
+        listed: &[String],
+        typed: &str,
+        write: impl Fn(&str) -> (Span, String),
+    ) -> Vec<Suggestion> {
+        self.importable_modules(from)
+            .into_iter()
+            .filter(|module| module.contains(typed))
+            .map(|module| {
+                let items = self.offered_items(from, &module);
+                let first = !listed.is_empty()
+                    && listed.iter().all(|listed| items.iter().any(|(name, _, _)| name == listed));
+                let purpose = module.strip_prefix("std::").and_then(|name| {
+                    super::project::STANDARD_MODULES.iter().find(|(standard, _)| *standard == name)
+                });
+                let mut names = items.iter().take(8).map(|(name, _, _)| name.as_str()).collect::<Vec<_>>().join(", ");
+                if items.len() > 8 {
+                    names.push_str(", ...");
+                }
+                Suggestion {
+                    detail: format!("grab {{ {names} }} from \"{module}\";"),
+                    kind: CompletionItemKind::MODULE,
+                    module: purpose.map_or_else(|| "module".to_owned(), |(_, purpose)| (*purpose).to_owned()),
+                    replace: Some(write(&module)),
+                    import: None,
+                    first,
+                    label: module,
+                }
+            })
+            .collect()
+    }
+}
+
+/// The `grab` statement that `offset` is in, if it is in one. A statement ends at its
+/// `;`, or where the next declaration starts when the `;` is not written yet.
+fn grab_around(tokens: &[NameToken], offset: usize) -> Option<Grab> {
+    let start = tokens.iter().rposition(|token| token.text == "grab" && token.span.end <= offset)?;
+    let ends = |token: &NameToken| {
+        matches!(
+            token.text.as_str(),
+            ";" | "grab" | "export" | "function" | "struct" | "enum" | "const" | "type" | "async"
+        )
+    };
+    let length = tokens[start + 1..].iter().position(ends).unwrap_or(tokens.len() - start - 1);
+    let end = start + 1 + length;
+    if tokens.get(end).is_some_and(|token| token.span.start < offset) {
+        return None;
+    }
+    let find = |text: &str, after: usize| (after..end).find(|index| tokens[*index].text == text);
+    let open = find("{", start + 1).filter(|open| *open == start + 1);
+    let close = open.and_then(|open| find("}", open));
+    let from = find("from", close.or(open).unwrap_or(start) + 1).filter(|_| close.is_some() || open.is_none());
+    let path = from.map(|from| from + 1).filter(|path| *path < end && tokens[*path].text.starts_with('"'));
+    let names = open.map_or(&tokens[0..0], |open| &tokens[open + 1..close.unwrap_or(end)]);
+    let listed = names
+        .iter()
+        .enumerate()
+        .filter(|(index, token)| {
+            is_identifier(&token.text)
+                && token.text != "as"
+                && !(*index > 0 && names[index - 1].text == "as")
+                && !(token.span.start <= offset && offset <= token.span.end)
+        })
+        .map(|(_, token)| token.text.clone())
+        .collect();
+    Some(Grab {
+        listed,
+        open,
+        close,
+        from,
+        path,
+        ended: tokens.get(end).is_some_and(|token| token.text == ";"),
+    })
+}
+
 /// How the file at `from` can write the path of the module at `to`.
 fn import_paths(from: &Path, to: &Path, dependencies: &HashMap<String, PathBuf>) -> Vec<String> {
     let written = |path: &Path| {
@@ -2122,9 +2458,21 @@ fn import_edit(from: &IndexedModule, module: String, name: &str) -> MissingImpor
 
 /// What a standard module exports, read from its own source.
 fn standard_items(path: &str) -> Vec<(String, String, CompletionItemKind)> {
+    // Parsed once: completion asks for every standard module on each key press.
+    static ITEMS: std::sync::OnceLock<HashMap<&'static str, Vec<(String, String, CompletionItemKind)>>> =
+        std::sync::OnceLock::new();
+    let items = ITEMS.get_or_init(|| {
+        super::project::STANDARD_MODULES
+            .iter()
+            .filter_map(|(name, _)| {
+                let program = super::project::standard_module(name)?;
+                Some((*name, exported_items(&program)))
+            })
+            .collect()
+    });
     path.strip_prefix("std::")
-        .and_then(super::project::standard_module)
-        .map(|program| exported_items(&program))
+        .and_then(|name| items.get(name))
+        .cloned()
         .unwrap_or_default()
 }
 
@@ -4318,5 +4666,111 @@ mod tests {
         assert_eq!(fixed("split").len(), 1);
         assert!(fixed("split")[0].ends_with("grab { split } from \"std::text\";"));
         assert!(fixed("secret").is_empty());
+    }
+    /// The text after choosing a suggestion, with `word` as the range of the word that
+    /// was being typed.
+    fn chosen(source: &str, word: std::ops::Range<usize>, suggestion: &Suggestion) -> String {
+        let (span, text) = suggestion
+            .replace
+            .clone()
+            .unwrap_or((Span::new(word.start, word.end), suggestion.label.clone()));
+        let mut edits = vec![(span, text)];
+        edits.extend(suggestion.import.clone());
+        edits.sort_by_key(|(span, _)| std::cmp::Reverse(span.start));
+        let mut text = source.to_owned();
+        for (span, new) in edits {
+            text.replace_range(span.start..span.end, &new);
+        }
+        text
+    }
+
+    #[test]
+    fn a_name_being_typed_comes_with_its_import() {
+        let main = "grab { Request } from \"web\";\n\nfunction main() -> i32 {\n    let app = rou;\n    return 0;\n}\n";
+        let (_root, path, index) = web_program(main);
+        let word = main.find("rou").unwrap()..main.find("rou").unwrap() + 3;
+        let offered = index.importable(&path, "rou");
+        // Once, from the package itself, and not again from the file that declares it.
+        assert_eq!(offered.iter().map(|item| item.module.as_str()).collect::<Vec<_>>(), ["web"]);
+        assert!(chosen(main, word, &offered[0]).starts_with(
+            "grab { Request, router } from \"web\";\n\nfunction main() -> i32 {\n    let app = router;"
+        ));
+
+        let types: Vec<_> = index.importable(&path, "Ro").into_iter().map(|item| (item.label, item.module)).collect();
+        assert_eq!(types, [("Router".to_owned(), "web".to_owned()), ("Rows".to_owned(), "rows".to_owned())]);
+        let split = index.importable(&path, "spli");
+        assert!(split.iter().any(|item| item.module == "std::text"));
+        assert!(split[0].import.as_ref().unwrap().1.ends_with("grab { split } from \"std::text\";"));
+
+        assert!(index.importable(&path, "Requ").is_empty());
+        assert!(index.importable(&path, "secr").is_empty());
+        assert!(index.importable(&path, "").is_empty());
+    }
+
+    #[test]
+    fn a_grab_statement_offers_names_and_modules() {
+        let rest = "\nfunction main() -> i32 { return 0; }\n";
+        let offered = |grab: &str| {
+            let offset = grab.find('|').unwrap();
+            let main = format!("{}{rest}", grab.replace('|', ""));
+            let (_root, path, index) = web_program(&main);
+            let start = main[..offset].rfind(|character: char| !character.is_alphanumeric()).map_or(0, |at| at + 1);
+            let suggestions = index.import_suggestions(&path, offset);
+            (main, start..offset, suggestions)
+        };
+        let labels = |suggestions: &Option<Vec<Suggestion>>| {
+            suggestions.as_ref().unwrap().iter().map(|item| item.label.clone()).collect::<Vec<_>>()
+        };
+
+        // The names of the module, without those already listed.
+        let (_, _, names) = offered("grab { Request, | } from \"web\";");
+        assert_eq!(labels(&names), ["query", "Router", "router", "add"]);
+        let (_, _, names) = offered("grab { Request, ro| } from \"web\";");
+        assert_eq!(labels(&names), ["router"]);
+        let (_, _, alias) = offered("grab { Request as R| } from \"web\";");
+        assert!(alias.unwrap().is_empty());
+
+        // Without a module, a name writes the rest of the statement.
+        let (main, word, names) = offered("grab { Rou| }");
+        let names = names.unwrap();
+        assert_eq!(names.len(), 1);
+        assert!(chosen(&main, word, &names[0]).starts_with("grab { Router } from \"web\";\n"));
+        let (main, word, names) = offered("grab { Rou|");
+        assert!(chosen(&main, word, &names.unwrap()[0]).starts_with("grab { Router } from \"web\";\n"));
+        let (main, word, names) = offered("grab { Rou| } from");
+        assert!(chosen(&main, word, &names.unwrap()[0]).starts_with("grab { Router } from \"web\";\n"));
+        // Only the modules that also have the names already there.
+        let (_, _, names) = offered("grab { Rows, qu| }");
+        let names = names.unwrap();
+        assert_eq!(names.iter().map(|item| item.module.as_str()).collect::<Vec<_>>(), ["rows"]);
+
+        // The modules, with those that have the listed names first.
+        let (main, word, modules) = offered("grab { Rows } from \"|\";");
+        let modules = modules.unwrap();
+        let first: Vec<_> = modules.iter().filter(|item| item.first).map(|item| item.label.as_str()).collect();
+        assert_eq!(first, ["rows"]);
+        for module in ["web", "web/router", "web/request", "std::text"] {
+            assert!(modules.iter().any(|item| item.label == module), "{module}");
+        }
+        assert!(!modules.iter().any(|item| item.label == "main"));
+        let rows = modules.iter().find(|item| item.label == "rows").unwrap();
+        assert!(chosen(&main, word, rows).starts_with("grab { Rows } from \"rows\";\n"));
+        let (main, word, modules) = offered("grab { split } from \"std::te|");
+        let modules = modules.unwrap();
+        assert_eq!(labels(&Some(modules.clone())), ["std::text"]);
+        assert!(chosen(&main, word, &modules[0]).starts_with("grab { split } from \"std::text\"\n"));
+        let (main, word, modules) = offered("grab { router } from |");
+        let web = modules.unwrap().into_iter().find(|item| item.label == "web").unwrap();
+        assert!(web.first);
+        assert!(chosen(&main, word, &web).starts_with("grab { router } from \"web\"\n"));
+
+        let (_, _, keyword) = offered("grab { router } fr|");
+        assert_eq!(labels(&keyword), ["from"]);
+
+        // Past the statement, it is no longer asked.
+        let (_, _, after) = offered("grab { router } from \"web\";\nfunction other() -> i32 { return ro|; }");
+        assert!(after.is_none());
+        let (_, _, after) = offered("grab { router } from \"web\"\nfunction other() -> i32 { return ro|; }");
+        assert!(after.is_none());
     }
 }
