@@ -448,6 +448,43 @@ fn completion_items(
         .collect()
 }
 
+/// A completion item for a name that comes with an import, or for a part of a `grab`
+/// statement. `typed` is the range of the word under the cursor.
+fn suggestion_item(source: &str, typed: Range, suggestion: analyzer::Suggestion, rank: u8) -> CompletionItem {
+    let analyzer::Suggestion { label, detail, kind, module, replace, import, first } = suggestion;
+    let edit = |(span, new_text): (syntax::Span, String)| TextEdit {
+        range: analyzer::range(source, span),
+        new_text,
+    };
+    let note = if import.is_some() || (replace.is_some() && kind != CompletionItemKind::MODULE) {
+        format!("\n\nImports it from `{module}`.")
+    } else {
+        String::new()
+    };
+    CompletionItem {
+        sort_text: Some(format!("{}{label}", if first { 0 } else { rank })),
+        preselect: first.then_some(true),
+        kind: Some(kind),
+        label_details: (!module.is_empty()).then(|| CompletionItemLabelDetails {
+            detail: None,
+            description: Some(module),
+        }),
+        documentation: Some(Documentation::MarkupContent(MarkupContent {
+            kind: MarkupKind::Markdown,
+            value: format!("```xenith\n{detail}\n```{note}"),
+        })),
+        detail: Some(detail),
+        filter_text: Some(label.clone()),
+        text_edit: Some(CompletionTextEdit::Edit(replace.map(edit).unwrap_or(TextEdit {
+            range: typed,
+            new_text: label.clone(),
+        }))),
+        additional_text_edits: import.map(|import| vec![edit(import)]),
+        label,
+        ..Default::default()
+    }
+}
+
 fn word_detail(
     analysis: &analyzer::Analysis,
     program: Option<&syntax::Program>,
@@ -661,7 +698,7 @@ impl LanguageServer for Backend {
                     TextDocumentSyncKind::INCREMENTAL,
                 )),
                 completion_provider: Some(CompletionOptions {
-                    trigger_characters: Some(vec![".".into(), ":".into()]),
+                    trigger_characters: Some(vec![".".into(), ":".into(), "\"".into(), "/".into()]),
                     ..Default::default()
                 }),
                 signature_help_provider: Some(SignatureHelpOptions {
@@ -805,6 +842,19 @@ impl LanguageServer for Backend {
             |token| analyzer::range(&source, token.span),
         );
         self.ensure_workspace().await;
+        let in_grab = self.workspace.read().await.import_suggestions(&path, offset);
+        if let Some(suggestions) = in_grab.filter(|_| interpolated.is_none()) {
+            let items = suggestions
+                .into_iter()
+                .map(|suggestion| suggestion_item(&source, replacement, suggestion, 1))
+                .collect();
+            return Ok(Some(CompletionResponse::Array(items)));
+        }
+        // A quote or a slash asks only for the modules of a `grab` statement.
+        let asked_by = params.context.as_ref().and_then(|context| context.trigger_character.as_deref());
+        if matches!(asked_by, Some("\"" | "/")) {
+            return Ok(None);
+        }
         let before_cursor_token = analyzer::lex(&source)
             .into_iter()
             .filter(|token| token.span.end <= current.map_or(offset, |token| token.span.start))
@@ -926,7 +976,29 @@ impl LanguageServer for Backend {
                     && symbol.span.end <= scope.full_span.end
             })
         });
-        let items = completion_items(candidates, &prefix, replacement, &preferred_labels);
+        // Names that are not here yet, each with the import that brings it in. They come
+        // after everything the file already has.
+        let importable = if member_receiver.is_none() {
+            self.workspace.read().await.importable(&path, &prefix)
+        } else {
+            Vec::new()
+        };
+        let importable: Vec<_> = importable
+            .into_iter()
+            .filter(|suggestion| {
+                let is_type = matches!(
+                    suggestion.kind,
+                    CompletionItemKind::STRUCT | CompletionItemKind::INTERFACE | CompletionItemKind::ENUM
+                );
+                (!type_context || is_type) && !candidates.iter().any(|(label, _, _)| *label == suggestion.label)
+            })
+            .collect();
+        let mut items = completion_items(candidates, &prefix, replacement, &preferred_labels);
+        items.extend(
+            importable
+                .into_iter()
+                .map(|suggestion| suggestion_item(&source, replacement, suggestion, 5)),
+        );
         Ok(Some(CompletionResponse::Array(items)))
     }
 
