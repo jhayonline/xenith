@@ -3680,7 +3680,7 @@ pub fn display_type(ty: &Type) -> String {
         Type::Task(inner) => format!("Task<{}>", display_type(inner)),
         Type::Map(key, value) => format!("map<{}, {}>", display_type(key), display_type(value)),
         Type::Tuple(elements) => format!(
-            "({})",
+            "tuple<{}>",
             elements
                 .iter()
                 .map(display_type)
