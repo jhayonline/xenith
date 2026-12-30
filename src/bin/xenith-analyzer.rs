@@ -675,6 +675,35 @@ fn key_fixes(uri: &Url, source: &str, tokens: &[analyzer::NameToken], diagnostic
     .collect()
 }
 
+/// Writes the type `float`, which is no more, as `f64`, which it was, or as `f32`.
+fn float_fixes(uri: &Url, source: &str, tokens: &[analyzer::NameToken], diagnostic: &Diagnostic) -> Vec<CodeActionOrCommand> {
+    let written = tokens.iter().find(|token| {
+        let range = analyzer::range(source, token.span);
+        token.text == "float" && range.start <= diagnostic.range.end && range.end >= diagnostic.range.start
+    });
+    let Some(token) = written else {
+        return Vec::new();
+    };
+    let fix = |name: &str, preferred: bool| {
+        let edit = TextEdit {
+            range: analyzer::range(source, token.span),
+            new_text: name.to_owned(),
+        };
+        CodeActionOrCommand::CodeAction(CodeAction {
+            title: format!("Replace `float` with `{name}`"),
+            kind: Some(CodeActionKind::QUICKFIX),
+            diagnostics: Some(vec![diagnostic.clone()]),
+            edit: Some(WorkspaceEdit {
+                changes: Some(HashMap::from([(uri.clone(), vec![edit])])),
+                ..Default::default()
+            }),
+            is_preferred: Some(preferred),
+            ..Default::default()
+        })
+    };
+    vec![fix("f64", true), fix("f32", false)]
+}
+
 /// Imports a name that the file uses without having it.
 fn import_fix(
     uri: &Url,
@@ -1550,6 +1579,10 @@ impl LanguageServer for Backend {
                 continue;
             }
             let first_line = diagnostic.message.lines().next().unwrap_or_default();
+            if first_line.contains(syntax::NO_FLOAT) {
+                actions.extend(float_fixes(&uri, &source, &tokens, &diagnostic));
+                continue;
+            }
             if first_line.contains("` is written like a field, but this is a map") {
                 actions.extend(key_fixes(&uri, &source, &tokens, &diagnostic));
                 continue;
@@ -1616,6 +1649,29 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_float_becomes_an_f64_or_an_f32() {
+        let source = "function half(value: float) -> f64 { return value / 2.0; }";
+        let errors = syntax::parse(Path::new("main.xen"), source).unwrap_err();
+        assert_eq!(errors.len(), 1);
+        let diagnostic = to_lsp(source, errors.into_iter().next().unwrap());
+        assert!(diagnostic.message.contains(syntax::NO_FLOAT), "{}", diagnostic.message);
+
+        let uri = Url::parse("file:///main.xen").unwrap();
+        let fixes = float_fixes(&uri, source, &analyzer::lex(source), &diagnostic);
+        let written: Vec<_> = fixes
+            .iter()
+            .map(|fix| {
+                let CodeActionOrCommand::CodeAction(action) = fix else {
+                    panic!("a fix is a code action");
+                };
+                let edits = &action.edit.as_ref().unwrap().changes.as_ref().unwrap()[&uri];
+                (edits[0].new_text.clone(), edits[0].range.start.character, action.is_preferred)
+            })
+            .collect();
+        assert_eq!(written, [("f64".to_owned(), 21, Some(true)), ("f32".to_owned(), 21, Some(false))]);
+    }
 
     #[test]
     fn a_type_is_shown_wherever_it_is_not_written() {
