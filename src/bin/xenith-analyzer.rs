@@ -700,25 +700,16 @@ fn import_fix(
 }
 
 /// What to show after the name at `index`, which has the type `ty`: nothing if the name
-/// is no longer one without a type, or if what it is given says the type already.
+/// is no longer one without a type. Every name whose type is not written gets it.
 fn type_hint(tokens: &[analyzer::NameToken], index: usize, span: syntax::Span, ty: &str) -> Option<String> {
-    let name = tokens.get(index).filter(|token| token.span == span && analyzer::is_identifier(&token.text))?;
+    tokens.get(index).filter(|token| token.span == span && analyzer::is_identifier(&token.text))?;
     let next = tokens.get(index + 1)?.text.as_str();
-    if !matches!(next, "=" | "in" | "," | ")") || name.text.starts_with('_') {
+    if !matches!(next, "=" | "in" | "," | ")") {
         return None;
     }
     // A name the compiler made up for a type has no place in source.
     if ty.contains(['@', '$', '~']) || ty.contains("__") {
         return None;
-    }
-    if next == "=" {
-        let waits = tokens.get(index + 2)?.text == "await";
-        let value = tokens.get(index + 2 + usize::from(waits))?.text.as_str();
-        // `let user = User { ... }`, `let router = Router::new()` and `let run = fn(...)`
-        // say what they are.
-        if value == ty || value == "fn" {
-            return None;
-        }
     }
     const LONGEST: usize = 48;
     if ty.chars().count() > LONGEST {
@@ -1627,7 +1618,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_type_is_shown_only_where_the_code_does_not_say_it() {
+    fn a_type_is_shown_wherever_it_is_not_written() {
         let shown = |source: &str, ty: &str| {
             let tokens = analyzer::lex(source);
             let index = tokens.iter().position(|token| token.text == "name").unwrap();
@@ -1636,12 +1627,11 @@ mod tests {
 
         assert_eq!(shown("let name = lower(text);", "string"), Some(": string".into()));
         assert_eq!(shown("for (name in names) echo(name);", "string"), Some(": string".into()));
-        // The type is written already, or the value says it.
         assert_eq!(shown("let name: string = lower(text);", "string"), None);
         assert_eq!(shown("let name = \"Ada\";", "string"), Some(": string".into()));
-        assert_eq!(shown("let name = User { id: 1 };", "User"), None);
-        assert_eq!(shown("let name = await User::find(db);", "User"), None);
-        assert_eq!(shown("let name = fn(n: i32) -> i32 => n;", "fn(i32) -> i32"), None);
+        assert_eq!(shown("let name = User { id: 1 };", "User"), Some(": User".into()));
+        assert_eq!(shown("let name = await User::find(db);", "User"), Some(": User".into()));
+        assert_eq!(shown("let name = fn(n: i32) -> i32 => n;", "fn(i32) -> i32"), Some(": fn(i32) -> i32".into()));
     }
 
     #[test]
