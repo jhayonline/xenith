@@ -142,8 +142,9 @@ fn emit_object_on_this_thread(program: &TypedProgram, output: &Path) -> Result<(
     // A call to a name that is also a variable somewhere might call what the variable holds.
     let variables = variable_names(all_functions);
     let mut keeping: HashSet<String> =
-        ["len", "append", "contains", "range", "echo", "i32", "i64", "float"]
+        ["len", "append", "contains", "range", "echo", "char"]
             .into_iter()
+            .chain(super::syntax::NUMBER_TYPES.iter().map(|(name, _)| *name))
             .filter(|name| !variables.contains(*name))
             .map(String::from)
             .collect();
@@ -367,9 +368,14 @@ fn collect_names(expression: &Expr, names: &mut HashSet<String>) {
 }
 fn flat(ty: &Type, layouts: &HashMap<String, StructLayout>) -> Vec<cranelift_codegen::ir::Type> {
     match ty {
-        Type::I32 => vec![types::I32],
-        Type::I64 => vec![types::I64],
-        Type::Float => vec![types::F64],
+        Type::I8 | Type::U8 => vec![types::I8],
+        Type::I16 | Type::U16 => vec![types::I16],
+        Type::I32 | Type::U32 | Type::Char => vec![types::I32],
+        Type::I64 | Type::U64 => vec![types::I64],
+        // The low half, then the high half.
+        Type::I128 | Type::U128 => vec![types::I64, types::I64],
+        Type::F32 => vec![types::F32],
+        Type::F64 => vec![types::F64],
         Type::Bool => vec![types::I8],
         Type::Null => vec![types::I8],
         Type::String => vec![types::I64, types::I64],
@@ -3484,10 +3490,8 @@ fn interpolation_text(
     m: &mut ObjectModule,
     l: &HashMap<String, StructLayout>,
 ) -> Vec<Value> {
-    let (formatter, argument, argument_type) = match ty {
-        Type::I64 => ("xenith_format_i64", value[0], types::I64),
-        Type::I32 => ("xenith_format_i64", b.ins().sextend(types::I64, value[0]), types::I64),
-        Type::Float => ("xenith_format_f64", value[0], types::F64),
+    let unsigned = b.ins().iconst(types::I64, i64::from(!ty.is_signed()));
+    let (formatter, mut arguments) = match ty {
         Type::Bool => {
             let yes = lower(b, &Expr::String("true".into()), v, ids, m, l).0;
             let no = lower(b, &Expr::String("false".into()), v, ids, m, l).0;
@@ -3496,11 +3500,18 @@ fn interpolation_text(
                 b.ins().select(value[0], yes[1], no[1]),
             ];
         }
+        Type::F64 => ("xenith_format_f64", vec![value[0]]),
+        Type::F32 => ("xenith_format_f32", vec![value[0]]),
+        Type::Char => ("xenith_format_char", vec![value[0]]),
+        Type::I128 | Type::U128 => ("xenith_format_wide", vec![value[0], value[1], unsigned]),
+        Type::U64 => ("xenith_format_u64", vec![value[0]]),
+        ty if ty.is_integer() => ("xenith_format_i64", vec![widen(b, value[0], ty)]),
         _ => return value.to_vec(),
     };
+    // The longest is the smallest `i128`, of 40 characters.
     let buffer_slot = b.create_sized_stack_slot(StackSlotData::new(
         StackSlotKind::ExplicitSlot,
-        32,
+        48,
         3,
     ));
     let length_slot = b.create_sized_stack_slot(StackSlotData::new(
@@ -3510,18 +3521,9 @@ fn interpolation_text(
     ));
     let buffer = b.ins().stack_addr(types::I64, buffer_slot, 0);
     let length = b.ins().stack_addr(types::I64, length_slot, 0);
-    let _ = runtime_call(
-        b,
-        m,
-        formatter,
-        vec![
-            AbiParam::new(argument_type),
-            AbiParam::new(types::I64),
-            AbiParam::new(types::I64),
-        ],
-        vec![],
-        &[argument, buffer, length],
-    );
+    arguments.extend([buffer, length]);
+    let parameters = arguments.iter().map(|argument| AbiParam::new(b.func.dfg.value_type(*argument))).collect();
+    let _ = runtime_call(b, m, formatter, parameters, vec![], &arguments);
     vec![buffer, b.ins().load(types::I64, MemFlags::new(), length, 0)]
 }
 
@@ -3548,7 +3550,7 @@ fn lower(
         | Expr::Map(_, _)
         | Expr::Closure { .. } => true,
         Expr::Binary(_, _, _, _) | Expr::Neg(_) => {
-            matches!(&lowered.1, Type::I32 | Type::I64)
+            lowered.1.is_integer()
         }
         _ => false,
     };
@@ -3589,6 +3591,10 @@ fn encode_enum_payload(
         .map(|(lane_type, value)| match lane_type {
             types::I64 => value,
             types::F64 => b.ins().bitcast(types::I64, MemFlags::new(), value),
+            types::F32 => {
+                let bits = b.ins().bitcast(types::I32, MemFlags::new(), value);
+                b.ins().uextend(types::I64, bits)
+            }
             types::I8 => b.ins().uextend(types::I64, value),
             _ => b.ins().sextend(types::I64, value),
         })
@@ -3607,7 +3613,11 @@ fn decode_enum_payload(
         .map(|(lane_type, value)| match lane_type {
             types::I64 => value,
             types::F64 => b.ins().bitcast(types::F64, MemFlags::new(), value),
-            types::I8 | types::I32 => b.ins().ireduce(lane_type, value),
+            types::F32 => {
+                let bits = b.ins().ireduce(types::I32, value);
+                b.ins().bitcast(types::F32, MemFlags::new(), bits)
+            }
+            types::I8 | types::I16 | types::I32 => b.ins().ireduce(lane_type, value),
             _ => value,
         })
         .collect()
@@ -3626,8 +3636,23 @@ fn lower_inner(
             locate_errors(*span);
             lower(b, inner, v, ids, m, l)
         }
-        Expr::Int(n, t, _) => (vec![b.ins().iconst(flat(t, l)[0], *n)], t.clone()),
-        Expr::Float(value) => (vec![b.ins().f64const(*value)], Type::Float),
+        Expr::Int(n, t, _) if t.bits() == 128 => {
+            let low = b.ins().iconst(types::I64, *n as i64);
+            let high = b.ins().iconst(types::I64, (*n >> 64) as i64);
+            (vec![low, high], t.clone())
+        }
+        Expr::Int(n, t, _) => {
+            // An immediate is written as a signed number of the width of its lane.
+            let value = match t.bits() {
+                8 => i64::from(*n as i8),
+                16 => i64::from(*n as i16),
+                32 => i64::from(*n as i32),
+                _ => *n as i64,
+            };
+            (vec![b.ins().iconst(flat(t, l)[0], value)], t.clone())
+        }
+        Expr::Float(value, Type::F32, _) => (vec![b.ins().f32const(*value as f32)], Type::F32),
+        Expr::Float(value, ..) => (vec![b.ins().f64const(*value)], Type::F64),
         Expr::Bool(value) => (
             vec![b.ins().iconst(types::I8, i64::from(*value))],
             Type::Bool,
@@ -3937,12 +3962,11 @@ fn lower_inner(
         }
         Expr::Neg(value) => {
             let (values, ty) = lower(b, value, v, ids, m, l);
-            if ty == Type::Float {
+            if ty.is_float() {
                 return (vec![b.ins().fneg(values[0])], ty);
             }
-            let zero = b.ins().iconst(flat(&ty, l)[0], 0);
-            let values = b.ins().ssub_overflow(zero, values[0]);
-            (vec![checked_integer_operation(b, m, v, l, values)], ty)
+            let zero: Vec<Value> = flat(&ty, l).into_iter().map(|lane| b.ins().iconst(lane, 0)).collect();
+            (integer_arithmetic(b, m, v, l, '-', &zero, &values, &ty), ty)
         }
         Expr::Conditional { condition, then, otherwise } => {
             let condition = lower(b, condition, v, ids, m, l).0[0];
@@ -4237,34 +4261,9 @@ fn lower_inner(
                 return (vec![list], Type::List(Box::new(element)));
             }
             if super::check::conversion(name).is_some() && !ids.contains_key(name) {
+                let target = super::check::conversion(name).expect("checked above");
                 let (value, source_type) = lower_operand(b, &arguments[0], v, ids, m, l);
-                // Towards zero, and to the nearest integer that fits.
-                let whole = |b: &mut FunctionBuilder| b.ins().fcvt_to_sint_sat(types::I64, value[0]);
-                let (value, source_type) = match (name.as_str(), source_type) {
-                    ("float", Type::Float) => return (value, Type::Float),
-                    ("float", _) => {
-                        return (vec![b.ins().fcvt_from_sint(types::F64, value[0])], Type::Float);
-                    }
-                    (_, Type::Float) => (vec![whole(b)], Type::I64),
-                    (_, source_type) => (value.clone(), source_type),
-                };
-                return match (name.as_str(), source_type) {
-                    ("i32", Type::I32) => (value, Type::I32),
-                    ("i64", Type::I64) => (value, Type::I64),
-                    ("i64", Type::I32) => (vec![b.ins().sextend(types::I64, value[0])], Type::I64),
-                    ("i32", Type::I64) => {
-                        let narrowed = runtime_call(
-                            b,
-                            m,
-                            "xenith_i32_checked",
-                            vec![AbiParam::new(types::I64)],
-                            vec![AbiParam::new(types::I32)],
-                            &[value[0]],
-                        )[0];
-                        (vec![narrowed], Type::I32)
-                    }
-                    _ => unreachable!("integer conversion was type checked"),
-                };
+                return (convert(b, m, v, l, value, &source_type, &target), target);
             }
             if name == "__xenith_map_key" {
                 let (map, _) = lower_operand(b, &arguments[0], v, ids, m, l);
@@ -5477,7 +5476,7 @@ fn lower_inner(
                         b.ins().load(types::I64, MemFlags::new(), args[3], 0),
                         b.ins().load(types::I64, MemFlags::new(), args[4], 0),
                     ],
-                    Type::Tuple(vec![Type::Float, Type::String]),
+                    Type::Tuple(vec![Type::F64, Type::String]),
                 );
             }
             if name == "json_float_text" {
@@ -5881,7 +5880,7 @@ fn lower_inner(
                 let (symbol, ret, ty) = match name.as_str() {
                     "db_step" => ("xenith_db_step", types::I32, Type::Bool),
                     "db_column_i64" => ("xenith_db_column_i64", types::I64, Type::I64),
-                    "db_column_float" => ("xenith_db_column_float", types::F64, Type::Float),
+                    "db_column_float" => ("xenith_db_column_float", types::F64, Type::F64),
                     "db_column_is_null" => ("xenith_db_column_is_null", types::I8, Type::Bool),
                     _ => ("xenith_db_column_count", types::I32, Type::I32),
                 };
@@ -7352,7 +7351,9 @@ fn lower_inner(
                         );
                         return (found, Type::Bool);
                     }
-                    if matches!(*element, Type::Named(_)) {
+                    // The other sizes of whole numbers are compared lane by lane, as a struct is.
+                    let by_lanes = element.is_integer() && *element != Type::I32 || *element == Type::Char;
+                    if matches!(*element, Type::Named(_)) || by_lanes {
                         let (width, lanes) = return_layout(&element, l);
                         let slot = b.create_sized_stack_slot(StackSlotData::new(
                             StackSlotKind::ExplicitSlot,
@@ -7503,9 +7504,12 @@ fn lower_inner(
                 };
                 return (vec![value], Type::Bool);
             }
+            if ty.bits() == 128 {
+                return (vec![wide_comparison(b, operator, &left, &right, ty.is_signed())], Type::Bool);
+            }
             let x = left[0];
             let y = right[0];
-            if ty == Type::Float {
+            if ty.is_float() {
                 let cc = match operator.as_str() {
                     "<" => FloatCC::LessThan,
                     ">" => FloatCC::GreaterThan,
@@ -7517,13 +7521,19 @@ fn lower_inner(
                 };
                 return (vec![b.ins().fcmp(cc, x, y)], Type::Bool);
             }
-            let cc = match operator.as_str() {
-                "<" => IntCC::SignedLessThan,
-                ">" => IntCC::SignedGreaterThan,
-                "<=" => IntCC::SignedLessThanOrEqual,
-                ">=" => IntCC::SignedGreaterThanOrEqual,
-                "==" => IntCC::Equal,
-                "!=" => IntCC::NotEqual,
+            // A `char` and the unsigned integers have no values below zero.
+            let unsigned = ty == Type::Char || ty.is_integer() && !ty.is_signed();
+            let cc = match (operator.as_str(), unsigned) {
+                ("<", false) => IntCC::SignedLessThan,
+                (">", false) => IntCC::SignedGreaterThan,
+                ("<=", false) => IntCC::SignedLessThanOrEqual,
+                (">=", false) => IntCC::SignedGreaterThanOrEqual,
+                ("<", true) => IntCC::UnsignedLessThan,
+                (">", true) => IntCC::UnsignedGreaterThan,
+                ("<=", true) => IntCC::UnsignedLessThanOrEqual,
+                (">=", true) => IntCC::UnsignedGreaterThanOrEqual,
+                ("==", _) => IntCC::Equal,
+                ("!=", _) => IntCC::NotEqual,
                 _ => IntCC::SignedLessThan,
             };
             (vec![b.ins().icmp(cc, x, y)], Type::Bool)
@@ -7544,34 +7554,322 @@ fn lower_inner(
                 let right = lower_operand(b, c, v, ids, m, l).0;
                 return (join_pieces(b, &[left, right], m), Type::String);
             }
-            let x = left[0];
-            let y = lower(b, c, v, ids, m, l).0[0];
+            let right = lower(b, c, v, ids, m, l).0;
             locate_errors(*span);
-            (
-                vec![match *o {
-                    '+' if ty == Type::Float => b.ins().fadd(x, y),
-                    '-' if ty == Type::Float => b.ins().fsub(x, y),
-                    '*' if ty == Type::Float => b.ins().fmul(x, y),
-                    '/' if ty == Type::Float => b.ins().fdiv(x, y),
-                    UNCHECKED_ADD => b.ins().iadd(x, y),
-                    '+' => {
-                        let values = b.ins().sadd_overflow(x, y);
-                        checked_integer_operation(b, m, v, l, values)
-                    }
-                    '-' => {
-                        let values = b.ins().ssub_overflow(x, y);
-                        checked_integer_operation(b, m, v, l, values)
-                    }
-                    '*' => {
-                        let values = b.ins().smul_overflow(x, y);
-                        checked_integer_operation(b, m, v, l, values)
-                    }
-                    _ => checked_integer_division(b, m, v, l, x, y, &ty),
-                }],
-                ty,
-            )
+            let (x, y) = (left[0], right[0]);
+            let result = match *o {
+                '+' if ty.is_float() => vec![b.ins().fadd(x, y)],
+                '-' if ty.is_float() => vec![b.ins().fsub(x, y)],
+                '*' if ty.is_float() => vec![b.ins().fmul(x, y)],
+                '/' if ty.is_float() => vec![b.ins().fdiv(x, y)],
+                UNCHECKED_ADD => vec![b.ins().iadd(x, y)],
+                operator => integer_arithmetic(b, m, v, l, operator, &left, &right, &ty),
+            };
+            (result, ty)
         }
     }
+}
+
+/// A whole number of at most 64 bits as one of 64 bits.
+fn widen(b: &mut FunctionBuilder, value: Value, ty: &Type) -> Value {
+    if b.func.dfg.value_type(value) == types::I64 {
+        value
+    } else if ty.is_signed() {
+        b.ins().sextend(types::I64, value)
+    } else {
+        b.ins().uextend(types::I64, value)
+    }
+}
+
+/// `left operator right` on whole numbers of the type `ty`. What the type can't hold is
+/// an error and never another number.
+fn integer_arithmetic(
+    b: &mut FunctionBuilder,
+    m: &mut ObjectModule,
+    values: &Values,
+    layouts: &HashMap<String, StructLayout>,
+    operator: char,
+    left: &[Value],
+    right: &[Value],
+    ty: &Type,
+) -> Vec<Value> {
+    let (x, y) = (left[0], right[0]);
+    match ty {
+        Type::I32 | Type::I64 => vec![match operator {
+            '+' => {
+                let result = b.ins().sadd_overflow(x, y);
+                checked_integer_operation(b, m, values, layouts, result)
+            }
+            '-' => {
+                let result = b.ins().ssub_overflow(x, y);
+                checked_integer_operation(b, m, values, layouts, result)
+            }
+            '*' => {
+                let result = b.ins().smul_overflow(x, y);
+                checked_integer_operation(b, m, values, layouts, result)
+            }
+            _ => checked_integer_division(b, m, values, layouts, x, y, ty),
+        }],
+        Type::U64 => vec![match operator {
+            '+' => {
+                let result = b.ins().uadd_overflow(x, y);
+                checked_integer_operation(b, m, values, layouts, result)
+            }
+            '-' => {
+                let result = b.ins().usub_overflow(x, y);
+                checked_integer_operation(b, m, values, layouts, result)
+            }
+            '*' => {
+                let result = b.ins().umul_overflow(x, y);
+                checked_integer_operation(b, m, values, layouts, result)
+            }
+            _ => {
+                raise_if_zero(b, m, values, layouts, y);
+                b.ins().udiv(x, y)
+            }
+        }],
+        Type::I128 | Type::U128 => {
+            let slot = b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 16, 3));
+            let out = b.ins().stack_addr(types::I64, slot, 0);
+            let operator = b.ins().iconst(types::I64, operator as i64);
+            let unsigned = b.ins().iconst(types::I64, i64::from(!ty.is_signed()));
+            let _ = runtime_call(
+                b,
+                m,
+                "xenith_wide_arithmetic",
+                vec![AbiParam::new(types::I64); 7],
+                vec![],
+                &[left[0], left[1], right[0], right[1], operator, unsigned, out],
+            );
+            vec![b.ins().stack_load(types::I64, slot, 0), b.ins().stack_load(types::I64, slot, 8)]
+        }
+        // The smaller ones are worked out in 64 bits, which hold any result of theirs.
+        _ => {
+            let (x, y) = (widen(b, x, ty), widen(b, y, ty));
+            let result = match operator {
+                '+' => b.ins().iadd(x, y),
+                '-' => b.ins().isub(x, y),
+                '*' => b.ins().imul(x, y),
+                _ => {
+                    raise_if_zero(b, m, values, layouts, y);
+                    b.ins().sdiv(x, y)
+                }
+            };
+            let (least, most) = ty.limits().expect("an integer type");
+            let below = b.ins().icmp_imm(IntCC::SignedLessThan, result, least as i64);
+            let above = b.ins().icmp_imm(IntCC::SignedGreaterThan, result, most as i64);
+            let outside = b.ins().bor(below, above);
+            raise_if(b, m, values, layouts, outside, raise_overflow);
+            vec![b.ins().ireduce(flat(ty, layouts)[0], result)]
+        }
+    }
+}
+
+fn raise_if_zero(
+    b: &mut FunctionBuilder,
+    m: &mut ObjectModule,
+    values: &Values,
+    layouts: &HashMap<String, StructLayout>,
+    divisor: Value,
+) {
+    let by_zero = b.ins().icmp_imm(IntCC::Equal, divisor, 0);
+    raise_if(b, m, values, layouts, by_zero, |b, m| {
+        let _ = runtime_call(b, m, "xenith_raise_division_by_zero", vec![], vec![], &[]);
+    });
+}
+
+/// Compares two numbers of 128 bits, each a low and a high half.
+fn wide_comparison(b: &mut FunctionBuilder, operator: &str, left: &[Value], right: &[Value], signed: bool) -> Value {
+    let not = |b: &mut FunctionBuilder, value: Value| b.ins().icmp_imm(IntCC::Equal, value, 0);
+    let less = |b: &mut FunctionBuilder, x: &[Value], y: &[Value]| {
+        let high = if signed { IntCC::SignedLessThan } else { IntCC::UnsignedLessThan };
+        let high_less = b.ins().icmp(high, x[1], y[1]);
+        let high_equal = b.ins().icmp(IntCC::Equal, x[1], y[1]);
+        let low_less = b.ins().icmp(IntCC::UnsignedLessThan, x[0], y[0]);
+        let low_decides = b.ins().band(high_equal, low_less);
+        b.ins().bor(high_less, low_decides)
+    };
+    match operator {
+        "<" => less(b, left, right),
+        ">" => less(b, right, left),
+        "<=" => {
+            let greater = less(b, right, left);
+            not(b, greater)
+        }
+        ">=" => {
+            let smaller = less(b, left, right);
+            not(b, smaller)
+        }
+        _ => {
+            let low = b.ins().icmp(IntCC::Equal, left[0], right[0]);
+            let high = b.ins().icmp(IntCC::Equal, left[1], right[1]);
+            let equal = b.ins().band(low, high);
+            if operator == "!=" { not(b, equal) } else { equal }
+        }
+    }
+}
+
+/// `u8(x)`, `f32(x)`, `char(x)` and the like: the value of the type `from` as one of the
+/// type `to`. A number with a fraction loses it, towards zero. A value that the new type
+/// doesn't have is an error.
+fn convert(
+    b: &mut FunctionBuilder,
+    m: &mut ObjectModule,
+    values: &Values,
+    layouts: &HashMap<String, StructLayout>,
+    value: Vec<Value>,
+    from: &Type,
+    to: &Type,
+) -> Vec<Value> {
+    if from == to {
+        return value;
+    }
+    let lane = flat(to, layouts)[0];
+    let unsigned = |b: &mut FunctionBuilder, ty: &Type| b.ins().iconst(types::I64, i64::from(!ty.is_signed()));
+    if to.is_float() {
+        return vec![match from {
+            Type::F32 => b.ins().fpromote(types::F64, value[0]),
+            Type::F64 => b.ins().fdemote(types::F32, value[0]),
+            Type::I128 | Type::U128 => {
+                let name = if *to == Type::F32 { "xenith_wide_to_f32" } else { "xenith_wide_to_f64" };
+                let unsigned = unsigned(b, from);
+                runtime_call(
+                    b,
+                    m,
+                    name,
+                    vec![AbiParam::new(types::I64); 3],
+                    vec![AbiParam::new(lane)],
+                    &[value[0], value[1], unsigned],
+                )[0]
+            }
+            Type::U64 => b.ins().fcvt_from_uint(lane, value[0]),
+            _ => {
+                let wide = widen(b, value[0], from);
+                b.ins().fcvt_from_sint(lane, wide)
+            }
+        }];
+    }
+    if from.is_float() {
+        let number = if *from == Type::F32 { b.ins().fpromote(types::F64, value[0]) } else { value[0] };
+        if to.bits() == 128 {
+            let slot = b.create_sized_stack_slot(StackSlotData::new(StackSlotKind::ExplicitSlot, 16, 3));
+            let out = b.ins().stack_addr(types::I64, slot, 0);
+            let unsigned = unsigned(b, to);
+            let _ = runtime_call(
+                b,
+                m,
+                "xenith_f64_to_wide",
+                vec![AbiParam::new(types::F64), AbiParam::new(types::I64), AbiParam::new(types::I64)],
+                vec![],
+                &[number, unsigned, out],
+            );
+            return vec![b.ins().stack_load(types::I64, slot, 0), b.ins().stack_load(types::I64, slot, 8)];
+        }
+        // Without its fraction it has to be a value of the type. Neither bound is true of
+        // a number that is none (NaN), so that is an error too.
+        let bits = to.bits() as i32;
+        let (above, below) = if to.is_signed() {
+            (2f64.powi(bits - 1), -(2f64.powi(bits - 1)))
+        } else {
+            (2f64.powi(bits), 0.0)
+        };
+        let above = b.ins().f64const(above);
+        let high = b.ins().fcmp(FloatCC::LessThan, number, above);
+        // The smallest `i64` is a float itself, and the one below it is not.
+        let low = if *to == Type::I64 {
+            let below = b.ins().f64const(below);
+            b.ins().fcmp(FloatCC::GreaterThanOrEqual, number, below)
+        } else {
+            let below = b.ins().f64const(below - 1.0);
+            b.ins().fcmp(FloatCC::GreaterThan, number, below)
+        };
+        let fits = b.ins().band(high, low);
+        let outside = b.ins().icmp_imm(IntCC::Equal, fits, 0);
+        raise_if(b, m, values, layouts, outside, raise_overflow);
+        let whole = if *to == Type::U64 {
+            b.ins().fcvt_to_uint_sat(types::I64, number)
+        } else {
+            b.ins().fcvt_to_sint_sat(types::I64, number)
+        };
+        return vec![if lane == types::I64 { whole } else { b.ins().ireduce(lane, whole) }];
+    }
+    // From here both are whole numbers, or the `char` that is the number of its character.
+    let range = |ty: &Type| ty.limits().unwrap_or((0, 0x10FFFF));
+    let (mut least, mut most) = range(from);
+    let mut wide = if from.bits() == 128 {
+        let (low, high) = (value[0], value[1]);
+        if to.bits() == 128 {
+            // The same bits are another number only when the first of them is set.
+            let outside = b.ins().icmp_imm(IntCC::SignedLessThan, high, 0);
+            raise_if(b, m, values, layouts, outside, raise_overflow);
+            return value;
+        }
+        let outside = if *to == Type::U64 {
+            (least, most) = range(to);
+            b.ins().icmp_imm(IntCC::NotEqual, high, 0)
+        } else {
+            (least, most) = range(&Type::I64);
+            let negative = b.ins().icmp_imm(IntCC::SignedLessThan, low, 0);
+            if from.is_signed() {
+                // The high half only repeats the sign of a number that 64 bits hold.
+                let sign = b.ins().sshr_imm(low, 63);
+                b.ins().icmp(IntCC::NotEqual, high, sign)
+            } else {
+                let large = b.ins().icmp_imm(IntCC::NotEqual, high, 0);
+                b.ins().bor(large, negative)
+            }
+        };
+        raise_if(b, m, values, layouts, outside, raise_overflow);
+        low
+    } else {
+        widen(b, value[0], from)
+    };
+    if to.bits() == 128 {
+        if from.is_signed() && !to.is_signed() {
+            let negative = b.ins().icmp_imm(IntCC::SignedLessThan, wide, 0);
+            raise_if(b, m, values, layouts, negative, raise_overflow);
+        }
+        let high = if from.is_signed() { b.ins().sshr_imm(wide, 63) } else { b.ins().iconst(types::I64, 0) };
+        return vec![wide, high];
+    }
+    if *to == Type::Char {
+        // More than a range: the numbers in the middle that are no character are left out.
+        if most > i64::MAX as u128 {
+            let outside = b.ins().icmp_imm(IntCC::SignedLessThan, wide, 0);
+            raise_if(b, m, values, layouts, outside, raise_overflow);
+        }
+        return runtime_call(
+            b,
+            m,
+            "xenith_char_checked",
+            vec![AbiParam::new(types::I64)],
+            vec![AbiParam::new(types::I32)],
+            &[wide],
+        );
+    }
+    let (target_least, target_most) = range(to);
+    let mut outside = Vec::new();
+    if most > i64::MAX as u128 {
+        // A `u64`: every bit counts, and none is a sign.
+        if target_most < most {
+            outside.push(b.ins().icmp_imm(IntCC::UnsignedGreaterThan, wide, target_most as i64));
+        }
+    } else {
+        if least < target_least {
+            outside.push(b.ins().icmp_imm(IntCC::SignedLessThan, wide, target_least as i64));
+        }
+        if most > target_most {
+            outside.push(b.ins().icmp_imm(IntCC::SignedGreaterThan, wide, target_most as i64));
+        }
+    }
+    if let Some(first) = outside.first().copied() {
+        let any = outside[1..].iter().fold(first, |any, other| b.ins().bor(any, *other));
+        raise_if(b, m, values, layouts, any, raise_overflow);
+    }
+    if lane != types::I64 {
+        wide = b.ins().ireduce(lane, wide);
+    }
+    vec![wide]
 }
 
 /// Runtime functions that can't raise an error, or that report one.
@@ -7586,7 +7884,13 @@ const NEVER_RAISE: &[&str] = &[
     "xenith_error_catch",
     "xenith_set_descriptor",
     "xenith_format_i64",
+    "xenith_format_u64",
+    "xenith_format_wide",
     "xenith_format_f64",
+    "xenith_format_f32",
+    "xenith_format_char",
+    "xenith_wide_to_f64",
+    "xenith_wide_to_f32",
     "xenith_return_texts",
 ];
 

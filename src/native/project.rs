@@ -425,13 +425,13 @@ fn standard_native_source(name: &str) -> Option<&'static str> {
              export function execute(handle: i64, sql: string) -> null { let error: string = db_exec(handle, sql); if (len(error) != 0) { panic(error); } return null; }\n\
              export function prepare(handle: i64, sql: string) -> i64 { return db_prepare(handle, sql); }\n\
              export function bind_i64(statement: i64, index: i32, value: i64) -> null { return db_bind_i64(statement, index, value); }\n\
-             export function bind_float(statement: i64, index: i32, value: float) -> null { return db_bind_float(statement, index, value); }\n\
+             export function bind_f64(statement: i64, index: i32, value: f64) -> null { return db_bind_float(statement, index, value); }\n\
              export function bind_string(statement: i64, index: i32, value: string) -> null { return db_bind_string(statement, index, value); }\n\
              export function bind_bool(statement: i64, index: i32, value: bool) -> null { return db_bind_bool(statement, index, value); }\n\
              export function bind_null(statement: i64, index: i32) -> null { return db_bind_null(statement, index); }\n\
              export function step(statement: i64) -> bool { return db_step(statement); }\n\
              export function column_i64(statement: i64, column: i32) -> i64 { return db_column_i64(statement, column); }\n\
-             export function column_float(statement: i64, column: i32) -> float { return db_column_float(statement, column); }\n\
+             export function column_f64(statement: i64, column: i32) -> f64 { return db_column_float(statement, column); }\n\
              export function column_string(statement: i64, column: i32) -> string { return db_column_string(statement, column); }\n\
              export function column_is_null(statement: i64, column: i32) -> bool { return db_column_is_null(statement, column); }\n\
              export function column_name(statement: i64, column: i32) -> string { return host_db_column_name(statement, column); }\n\
@@ -479,8 +479,8 @@ fn standard_native_source(name: &str) -> Option<&'static str> {
              export function create_array() -> Value { return Value { raw: json_array_new() }; }\n\
              export function string_value(value: string) -> Value { return Value { raw: json_escape(value) }; }\n\
              export function integer(value: i64) -> Value { return Value { raw: \"{value}\" }; }\n\
-             export function float_value(value: float) -> Outcome<Value, JsonError> { let result: tuple<string, string> = json_float_text(value); if (len(result[1]) != 0) { return Outcome<Value, JsonError>::Fail(JsonError { code: \"XEN-JSON\", message: result[1], help: \"provide a finite floating-point value\" }); } return Outcome<Value, JsonError>::Pass(Value { raw: result[0] }); }\n\
-             export function float_value_or_panic(value: float) -> Value { let result: tuple<string, string> = json_float_text(value); if (len(result[1]) != 0) { panic(result[1]); } return Value { raw: result[0] }; }\n\
+             export function f64_value(value: f64) -> Outcome<Value, JsonError> { let result: tuple<string, string> = json_float_text(value); if (len(result[1]) != 0) { return Outcome<Value, JsonError>::Fail(JsonError { code: \"XEN-JSON\", message: result[1], help: \"provide a finite floating-point value\" }); } return Outcome<Value, JsonError>::Pass(Value { raw: result[0] }); }\n\
+             export function f64_value_or_panic(value: f64) -> Value { let result: tuple<string, string> = json_float_text(value); if (len(result[1]) != 0) { panic(result[1]); } return Value { raw: result[0] }; }\n\
              export function boolean_value(value: bool) -> Value { if (value) { return Value { raw: \"true\" }; } else { return Value { raw: \"false\" }; } }\n\
              export function null_value() -> Value { return Value { raw: \"null\" }; }\n\
              export function set(value: Value, key: string, child: Value) -> Outcome<Value, JsonError> { let result: tuple<string, string> = json_object_set(value.raw, key, child.raw); if (len(result[1]) != 0) { return Outcome<Value, JsonError>::Fail(JsonError { code: \"XEN-JSON\", message: result[1], help: \"set requires a JSON object; use an array operation for arrays\" }); } return Outcome<Value, JsonError>::Pass(Value { raw: result[0] }); }\n\
@@ -505,8 +505,8 @@ fn standard_native_source(name: &str) -> Option<&'static str> {
              export function as_string_or_panic(value: Value) -> string { let result: tuple<string, string> = json_string(value.raw); if (len(result[1]) != 0) { panic(result[1]); } return result[0]; }\n\
              export function as_i64(value: Value) -> Outcome<i64, JsonError> { let result: tuple<i64, string> = json_i64(value.raw); if (len(result[1]) != 0) { return Outcome<i64, JsonError>::Fail(JsonError { code: \"XEN-JSON\", message: result[1], help: \"check that the JSON value is an integer in the i64 range\" }); } return Outcome<i64, JsonError>::Pass(result[0]); }\n\
              export function as_i64_or_panic(value: Value) -> i64 { let result: tuple<i64, string> = json_i64(value.raw); if (len(result[1]) != 0) { panic(result[1]); } return result[0]; }\n\
-             export function as_float(value: Value) -> Outcome<float, JsonError> { let result: tuple<float, string> = json_float(value.raw); if (len(result[1]) != 0) { return Outcome<float, JsonError>::Fail(JsonError { code: \"XEN-JSON\", message: result[1], help: \"check that the JSON value is a number\" }); } return Outcome<float, JsonError>::Pass(result[0]); }\n\
-             export function as_float_or_panic(value: Value) -> float { let result: tuple<float, string> = json_float(value.raw); if (len(result[1]) != 0) { panic(result[1]); } return result[0]; }\n\
+             export function as_f64(value: Value) -> Outcome<f64, JsonError> { let result: tuple<f64, string> = json_float(value.raw); if (len(result[1]) != 0) { return Outcome<f64, JsonError>::Fail(JsonError { code: \"XEN-JSON\", message: result[1], help: \"check that the JSON value is a number\" }); } return Outcome<f64, JsonError>::Pass(result[0]); }\n\
+             export function as_f64_or_panic(value: Value) -> f64 { let result: tuple<f64, string> = json_float(value.raw); if (len(result[1]) != 0) { panic(result[1]); } return result[0]; }\n\
              export function as_boolean(value: Value) -> Outcome<bool, JsonError> { let result: tuple<bool, string> = json_bool(value.raw); if (len(result[1]) != 0) { return Outcome<bool, JsonError>::Fail(JsonError { code: \"XEN-JSON\", message: result[1], help: \"check that the JSON value is true or false\" }); } return Outcome<bool, JsonError>::Pass(result[0]); }\n\
              export function as_boolean_or_panic(value: Value) -> bool { let result: tuple<bool, string> = json_bool(value.raw); if (len(result[1]) != 0) { panic(result[1]); } return result[0]; }\n\
              export function stringify(value: Value) -> Outcome<string, JsonError> { let result: tuple<string, string> = json_format(value.raw); if (len(result[1]) != 0) { return Outcome<string, JsonError>::Fail(JsonError { code: \"XEN-JSON\", message: result[1], help: \"ensure the Value contains valid JSON text before formatting\" }); } return Outcome<string, JsonError>::Pass(result[0]); }\n\
@@ -558,7 +558,7 @@ fn standard_native_source(name: &str) -> Option<&'static str> {
              export function Decimal::compare(left: Decimal, right: Decimal) -> i32 { if (left.places == right.places) { if (left.units < right.units) return -1; return left.units > right.units ? 1 : 0; } let order = host_decimal_operate(\"<\", left.units, left.places, right.units, right.places)[0]; if (order < 0i64) return -1; return order > 0i64 ? 1 : 0; }\n\
              export function Decimal::round(number: Decimal, places: i32) -> Decimal { return made(host_decimal_round(number.units, number.places, places)); }\n\
              export function Decimal::fixed(number: Decimal, places: i32) -> string { let rounded = Decimal::round(number, places); return host_decimal_text(rounded.units, rounded.places, places); }\n\
-             export function Decimal::to_float(number: Decimal) -> float { return host_decimal_float(number.units, number.places); }",
+             export function Decimal::to_f64(number: Decimal) -> f64 { return host_decimal_float(number.units, number.places); }",
         ),
         "uuid" => Some(
             "export struct Uuid { text: string }\n\
@@ -609,8 +609,10 @@ fn standard_native_source(name: &str) -> Option<&'static str> {
              export function lower(text: string) -> string { return host_text_lower(text); }\n\
              export function upper(text: string) -> string { return host_text_upper(text); }\n\
              export function replace(text: string, part: string, replacement: string) -> string { return host_text_replace(text, part, replacement); }\n\
+             export function chars(text: string) -> list<char> { return host_text_chars(text); }\n\
+             export function from_chars(characters: list<char>) -> string { let mut text = \"\"; for (character in characters) text = text + \"{character}\"; return text; }\n\
              export function parse_i64(text: string) -> Option<i64> { let result = host_text_parse_i64(text); if (result[1]) return Some(result[0]); return None; }\n\
-             export function parse_float(text: string) -> Option<float> { let result = host_text_parse_float(text); if (result[1]) return Some(result[0]); return None; }\n\
+             export function parse_f64(text: string) -> Option<f64> { let result = host_text_parse_float(text); if (result[1]) return Some(result[0]); return None; }\n\
              export function from_bytes(data: bytes) -> Outcome<string, TextError> { let result = host_text_from_bytes(data); if (result[1]) return Outcome<string, TextError>::Pass(result[0]); return Outcome<string, TextError>::Fail(TextError { code: \"XEN-TEXT\", message: \"the bytes are not UTF-8 text\", help: \"check that the data is text, and that no character was cut off\" }); }",
         ),
         "bytes" => Some(
@@ -624,10 +626,10 @@ fn standard_native_source(name: &str) -> Option<&'static str> {
              export function to_le_bytes(value: i64, size: i32) -> bytes { return host_bytes_of_i64(value, size, true); }\n\
              export function from_be_bytes(data: bytes, start: i32, size: i32) -> i64 { return host_bytes_to_i64(data, start, size, false); }\n\
              export function from_le_bytes(data: bytes, start: i32, size: i32) -> i64 { return host_bytes_to_i64(data, start, size, true); }\n\
-             export function float_to_be_bytes(value: float) -> bytes { return host_bytes_of_float(value, false); }\n\
-             export function float_to_le_bytes(value: float) -> bytes { return host_bytes_of_float(value, true); }\n\
-             export function float_from_be_bytes(data: bytes, start: i32, size: i32) -> float { return host_bytes_to_float(data, start, size, false); }\n\
-             export function float_from_le_bytes(data: bytes, start: i32, size: i32) -> float { return host_bytes_to_float(data, start, size, true); }\n\
+             export function f64_to_be_bytes(value: f64) -> bytes { return host_bytes_of_float(value, false); }\n\
+             export function f64_to_le_bytes(value: f64) -> bytes { return host_bytes_of_float(value, true); }\n\
+             export function f64_from_be_bytes(data: bytes, start: i32, size: i32) -> f64 { return host_bytes_to_float(data, start, size, false); }\n\
+             export function f64_from_le_bytes(data: bytes, start: i32, size: i32) -> f64 { return host_bytes_to_float(data, start, size, true); }\n\
              export function to_base64(data: bytes) -> string { return host_bytes_to_base64(data, false); }\n\
              export function from_base64(text: string) -> Option<bytes> { let result: tuple<bytes, bool> = host_bytes_from_base64(text, false); if (!result[1]) return None; return Some(result[0]); }\n\
              export function to_base64url(data: bytes) -> string { return host_bytes_to_base64(data, true); }\n\

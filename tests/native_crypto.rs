@@ -368,7 +368,7 @@ function main() -> i32 {
 #[test]
 fn numbers_become_bytes_and_back() {
     let source = format!(
-        r#"grab {{ to_be_bytes, to_le_bytes, from_be_bytes, from_le_bytes, float_to_be_bytes, float_to_le_bytes, float_from_be_bytes, float_from_le_bytes, from_list }} from "std::bytes";
+        r#"grab {{ to_be_bytes, to_le_bytes, from_be_bytes, from_le_bytes, f64_to_be_bytes, f64_to_le_bytes, f64_from_be_bytes, f64_from_le_bytes, from_list }} from "std::bytes";
 {HELPERS}
 function fails(work: fn() -> null) -> null {{
     try {{
@@ -383,14 +383,14 @@ function main() -> i32 {{
     let data = from_list([9, 1, 2, 3, 255]);
     echo("{{from_be_bytes(data, 1, 3)}} {{from_le_bytes(data, 1, 3)}} {{from_be_bytes(data, 4, 1)}}");
     for (number in [0i64, -1i64, 9223372036854775807i64]) echo("{{from_be_bytes(to_be_bytes(number, 8), 0, 8)}} {{from_le_bytes(to_le_bytes(number, 8), 0, 8)}}");
-    echo("{{hex(float_to_be_bytes(1.5))}} {{float_from_be_bytes(float_to_be_bytes(-0.1), 0, 8)}} {{float_from_le_bytes(float_to_le_bytes(2.25), 0, 8)}}");
-    echo("{{float_from_le_bytes(from_list([0, 0, 192, 63]), 0, 4)}}");
+    echo("{{hex(f64_to_be_bytes(1.5))}} {{f64_from_be_bytes(f64_to_be_bytes(-0.1), 0, 8)}} {{f64_from_le_bytes(f64_to_le_bytes(2.25), 0, 8)}}");
+    echo("{{f64_from_le_bytes(from_list([0, 0, 192, 63]), 0, 4)}}");
     fails(fn() -> null {{ to_be_bytes(256i64, 1); }});
     fails(fn() -> null {{ to_be_bytes(-129i64, 1); }});
     fails(fn() -> null {{ to_be_bytes(1i64, 9); }});
     fails(fn() -> null {{ from_be_bytes(data, 2, 4); }});
     fails(fn() -> null {{ from_be_bytes(data, -1, 4); }});
-    fails(fn() -> null {{ float_from_be_bytes(data, 0, 3); }});
+    fails(fn() -> null {{ f64_from_be_bytes(data, 0, 3); }});
     return 0;
 }}"#
     );

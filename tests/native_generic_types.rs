@@ -118,7 +118,7 @@ fn mistakes_show_the_type_as_it_is_written() {
 fn lists_of_any_type_can_be_mapped_and_filtered() {
     let output = run(&[("main.xen", r#"
 struct Big {
-    a: float,
+    a: f64,
     b: Option<string>,
     c: list<i32>,
     d: bool,
@@ -131,12 +131,12 @@ function main() -> i32 {
         Big { a: 1.5, b: Some("x"), c: [1], d: true, e: (1, "q"), f: "one" },
         Big { a: 2.5, b: None, c: [], d: false, e: (2, "r"), f: "two" }
     ];
-    echo(serialize(items.map(fn(b: Big) -> float => b.a)));
+    echo(serialize(items.map(fn(b: Big) -> f64 => b.a)));
     echo(serialize(items.map(fn(b: Big) -> bool => b.d)));
     echo(serialize(items.map(fn(b: Big) -> Option<string> => b.b)));
     echo(serialize(items.filter(fn(b: Big) -> bool => !b.d)));
-    echo(serialize([1.5, 2.5].map(fn(n: float) -> list<float> => [n, n])));
-    echo(serialize([1.5, 2.5].filter(fn(n: float) -> bool => n > 2.0)));
+    echo(serialize([1.5, 2.5].map(fn(n: f64) -> list<f64> => [n, n])));
+    echo(serialize([1.5, 2.5].filter(fn(n: f64) -> bool => n > 2.0)));
 
     let two = items.find(fn(b: Big) -> bool => b.f == "two");
     let none = items.find(fn(b: Big) -> bool => b.f == "six");

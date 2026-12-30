@@ -26,9 +26,10 @@ fn written_all(types: &[Type]) -> String {
 
 fn written(ty: &Type) -> String {
     match ty {
-        Type::I32 => "i32".into(),
-        Type::I64 => "i64".into(),
-        Type::Float => "float".into(),
+        ty if ty.scalar_name().is_some() => ty.scalar_name().unwrap_or_default().into(),
+        Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::I128 => unreachable!("a number has a name"),
+        Type::U8 | Type::U16 | Type::U32 | Type::U64 | Type::U128 => unreachable!("a number has a name"),
+        Type::F32 | Type::F64 | Type::Char => unreachable!("a number has a name"),
         Type::Bool => "bool".into(),
         Type::Null => "null".into(),
         Type::String => "string".into(),
@@ -100,9 +101,8 @@ impl Reader<'_> {
         self.rest = rest;
         if !self.take("<") {
             return Some(match name {
-                "i32" => Type::I32,
-                "i64" => Type::I64,
-                "float" => Type::Float,
+                name if Type::number(name).is_some() => Type::number(name)?,
+                "char" => Type::Char,
                 "bool" => Type::Bool,
                 "null" => Type::Null,
                 "string" => Type::String,
@@ -432,7 +432,7 @@ mod tests {
             vec![list(named("User$app~1$")), Type::Generic("T".into())],
             vec![Type::Map(Box::new(Type::String), Box::new(named("Pair<i32, 'V>")))],
             vec![Type::Function(vec![Type::I64, list(Type::Bool)], Box::new(Type::Null)), Type::Bytes],
-            vec![Type::Function(vec![], Box::new(Type::Function(vec![Type::Float], Box::new(Type::String))))],
+            vec![Type::Function(vec![], Box::new(Type::Function(vec![Type::F64], Box::new(Type::String))))],
             vec![Type::Tuple(vec![Type::Task(Box::new(Type::Null)), named("A<B<C>>")]), Type::String],
         ];
         for arguments in cases {

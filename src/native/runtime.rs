@@ -267,6 +267,76 @@ void xenith_format_f64(double value, unsigned char *buffer, int64_t *out_len) { 
 int32_t xenith_i32_checked(int64_t value) { if (value < INT32_MIN || value > INT32_MAX) { const unsigned char message[] = "integer overflow"; const unsigned char code[] = "XEN017"; const unsigned char name[] = "Integer Overflow"; xenith_error_raise(message, sizeof(message) - 1, code, sizeof(code) - 1, name, sizeof(name) - 1); return 0; } return (int32_t)value; }
 void xenith_raise_overflow(void) { xenith_raise("integer overflow", "XEN017", "Integer Overflow"); }
 void xenith_raise_division_by_zero(void) { xenith_raise("cannot divide by zero", "XEN003", "Division by Zero"); }
+// The whole numbers of 128 bits come as a low and a high half.
+typedef unsigned __int128 xenith_u128;
+typedef __int128 xenith_i128;
+static xenith_u128 xenith_wide(uint64_t low, int64_t high) { return ((xenith_u128)(uint64_t)high << 64) | low; }
+static void xenith_wide_out(xenith_u128 value, uint64_t *out) { out[0] = (uint64_t)value; out[1] = (uint64_t)(value >> 64); }
+// Multiplying without __builtin_mul_overflow, which some C libraries have no 128 bits of.
+static int xenith_wide_multiply(xenith_u128 a, xenith_u128 b, xenith_u128 *result) { *result = a * b; return a && b > ~(xenith_u128)0 / a; }
+void xenith_wide_arithmetic(uint64_t low, int64_t high, uint64_t other_low, int64_t other_high, int64_t operator, int64_t is_unsigned, uint64_t *out) {
+    out[0] = out[1] = 0;
+    xenith_u128 a = xenith_wide(low, high), b = xenith_wide(other_low, other_high), result = 0; int overflow = 0;
+    if (operator == '/' && !b) { xenith_raise_division_by_zero(); return; }
+    if (is_unsigned) {
+        if (operator == '+') overflow = __builtin_add_overflow(a, b, &result);
+        else if (operator == '-') overflow = __builtin_sub_overflow(a, b, &result);
+        else if (operator == '*') overflow = xenith_wide_multiply(a, b, &result);
+        else result = a / b;
+    } else {
+        xenith_i128 x = (xenith_i128)a, y = (xenith_i128)b, signed_result = 0;
+        if (operator == '+') overflow = __builtin_add_overflow(x, y, &signed_result);
+        else if (operator == '-') overflow = __builtin_sub_overflow(x, y, &signed_result);
+        else {
+            // On the sizes of the two, and then the sign: the smallest has no positive counterpart.
+            int negative = (x < 0) != (y < 0); xenith_u128 size = 0, most = (xenith_u128)1 << 127;
+            xenith_u128 first = x < 0 ? 0 - a : a, second = y < 0 ? 0 - b : b;
+            if (operator == '*') overflow = xenith_wide_multiply(first, second, &size); else size = first / second;
+            if (size > most || (size == most && !negative)) overflow = 1;
+            signed_result = (xenith_i128)(negative ? 0 - size : size);
+        }
+        result = (xenith_u128)signed_result;
+    }
+    if (overflow) { xenith_raise_overflow(); return; }
+    xenith_wide_out(result, out);
+}
+double xenith_wide_to_f64(uint64_t low, int64_t high, int64_t is_unsigned) { xenith_u128 value = xenith_wide(low, high); return is_unsigned ? (double)value : (double)(xenith_i128)value; }
+float xenith_wide_to_f32(uint64_t low, int64_t high, int64_t is_unsigned) { xenith_u128 value = xenith_wide(low, high); return is_unsigned ? (float)value : (float)(xenith_i128)value; }
+void xenith_f64_to_wide(double value, int64_t is_unsigned, uint64_t *out) {
+    out[0] = out[1] = 0;
+    if (is_unsigned ? !(value > -1.0 && value < 0x1p128) : !(value >= -0x1p127 && value < 0x1p127)) { xenith_raise_overflow(); return; }
+    xenith_wide_out(is_unsigned ? (xenith_u128)value : (xenith_u128)(xenith_i128)value, out);
+}
+void xenith_format_wide(uint64_t low, int64_t high, int64_t is_unsigned, unsigned char *buffer, int64_t *out_len) {
+    xenith_u128 value = xenith_wide(low, high); int negative = !is_unsigned && high < 0; if (negative) value = 0 - value;
+    unsigned char digits[40]; int at = 40;
+    do { digits[--at] = (unsigned char)('0' + (int)(value % 10)); value /= 10; } while (value);
+    int64_t length = 0; if (negative) buffer[length++] = '-';
+    memcpy(buffer + length, digits + at, (size_t)(40 - at)); *out_len = length + 40 - at;
+}
+void xenith_format_u64(uint64_t value, unsigned char *buffer, int64_t *out_len) { xenith_format_wide(value, 0, 1, buffer, out_len); }
+// As xenith_format_f64, with the digits that tell one float of 32 bits from the next.
+void xenith_format_f32(float value, unsigned char *buffer, int64_t *out_len) {
+    char text[48]; int length = 0;
+    if (isnan(value)) length = snprintf(text, sizeof(text), "nan");
+    else if (isinf(value)) length = snprintf(text, sizeof(text), value < 0 ? "-inf" : "inf");
+    else {
+        for (int precision = 6; precision <= 9; precision++) { length = snprintf(text, sizeof(text), "%.*g", precision, (double)value); if (strtof(text, NULL) == value) break; }
+        if (strchr(text, 'e') && fabsf(value) >= 1 && fabsf(value) < 1e15f) length = snprintf(text, sizeof(text), "%.0f", (double)value);
+        if (length > 0 && length < 29 && !strpbrk(text, ".e")) { memcpy(text + length, ".0", 3); length += 2; }
+    }
+    if (length < 0) length = 0; if (length > 31) length = 31;
+    memcpy(buffer, text, (size_t)length); *out_len = length;
+}
+static int xenith_is_character(int64_t value) { return value >= 0 && value <= 0x10FFFF && !(value >= 0xD800 && value <= 0xDFFF); }
+int32_t xenith_char_checked(int64_t value) { if (!xenith_is_character(value)) { xenith_raise("the number is not a Unicode character", "XEN019", "Invalid Character"); return 0; } return (int32_t)value; }
+static int64_t xenith_utf8_put(uint32_t c, unsigned char *out) {
+    if (c < 0x80) { out[0] = (unsigned char)c; return 1; }
+    if (c < 0x800) { out[0] = (unsigned char)(0xC0 | c >> 6); out[1] = (unsigned char)(0x80 | (c & 0x3F)); return 2; }
+    if (c < 0x10000) { out[0] = (unsigned char)(0xE0 | c >> 12); out[1] = (unsigned char)(0x80 | (c >> 6 & 0x3F)); out[2] = (unsigned char)(0x80 | (c & 0x3F)); return 3; }
+    out[0] = (unsigned char)(0xF0 | c >> 18); out[1] = (unsigned char)(0x80 | (c >> 12 & 0x3F)); out[2] = (unsigned char)(0x80 | (c >> 6 & 0x3F)); out[3] = (unsigned char)(0x80 | (c & 0x3F)); return 4;
+}
+void xenith_format_char(int32_t value, unsigned char *buffer, int64_t *out_len) { *out_len = xenith_utf8_put((uint32_t)value, buffer); }
 // Waiting, in tasks.c. While there are other tasks, they run in the meantime.
 typedef struct XenithTask XenithTask;
 static int64_t xenith_task_count;
@@ -1287,7 +1357,7 @@ void *xenith_list_filter_i64(void *raw, int64_t callback, int64_t environment) {
 int8_t xenith_list_contains_bool(void *raw, int8_t needle) { XenithList *list = raw; for (int64_t i = 0; i < list->length; i++) { int8_t value = 0; memcpy(&value, list->data + i * list->width, 1); if (value == needle) return 1; } return 0; }
 int8_t xenith_list_contains_i32(void *raw, int32_t needle) { XenithList *list = raw; for (int64_t i = 0; i < list->length; i++) { int32_t value = 0; memcpy(&value, list->data + i * list->width, 4); if (value == needle) return 1; } return 0; }
 int8_t xenith_list_contains_lanes(void *raw, const unsigned char *needle, int64_t count, const int64_t *offsets, const int64_t *widths) { XenithList *list = raw; if (count < 0 || count > 8) return 0; for (int64_t i = 0; i < list->length; i++) { unsigned char *value = list->data + i * list->width; int8_t equal = 1; for (int64_t lane = 0; lane < count; lane++) { int64_t width = widths[lane]; if ((width != 1 && width != 4 && width != 8) || memcmp(value + offsets[lane], needle + offsets[lane], (size_t)width)) { equal = 0; break; } } if (equal) return 1; } return 0; }
-int8_t xenith_list_contains_managed(void *raw, const unsigned char *needle, int64_t count, const int64_t *offsets, const int64_t *widths, const int64_t *kinds) { XenithList *list = raw; if (count < 0 || count > 8) return 0; for (int64_t i = 0; i < list->length; i++) { unsigned char *value = list->data + i * list->width; int8_t equal = 1; for (int64_t lane = 0; lane < count; lane++) { int64_t width = widths[lane]; if (kinds[lane] == 1) { void *left = NULL; void *right = NULL; int64_t left_len = 0; int64_t right_len = 0; memcpy(&left, value + offsets[lane], 8); memcpy(&right, needle + offsets[lane], 8); memcpy(&left_len, value + offsets[lane] + 8, 8); memcpy(&right_len, needle + offsets[lane] + 8, 8); if (left_len != right_len || (left_len && (!left || !right || memcmp(left, right, (size_t)left_len)))) { equal = 0; break; } } else if ((width != 1 && width != 4 && width != 8) || memcmp(value + offsets[lane], needle + offsets[lane], (size_t)width)) { equal = 0; break; } } if (equal) return 1; } return 0; }
+int8_t xenith_list_contains_managed(void *raw, const unsigned char *needle, int64_t count, const int64_t *offsets, const int64_t *widths, const int64_t *kinds) { XenithList *list = raw; if (count < 0 || count > 8) return 0; for (int64_t i = 0; i < list->length; i++) { unsigned char *value = list->data + i * list->width; int8_t equal = 1; for (int64_t lane = 0; lane < count; lane++) { int64_t width = widths[lane]; if (kinds[lane] == 1) { void *left = NULL; void *right = NULL; int64_t left_len = 0; int64_t right_len = 0; memcpy(&left, value + offsets[lane], 8); memcpy(&right, needle + offsets[lane], 8); memcpy(&left_len, value + offsets[lane] + 8, 8); memcpy(&right_len, needle + offsets[lane] + 8, 8); if (left_len != right_len || (left_len && (!left || !right || memcmp(left, right, (size_t)left_len)))) { equal = 0; break; } } else if ((width != 1 && width != 2 && width != 4 && width != 8) || memcmp(value + offsets[lane], needle + offsets[lane], (size_t)width)) { equal = 0; break; } } if (equal) return 1; } return 0; }
 int8_t xenith_list_contains_string(void *raw, const unsigned char *needle, int64_t needle_len) { XenithList *list = raw; for (int64_t i = 0; i < list->length; i++) { unsigned char *value = list->data + i * list->width; unsigned char *pointer = NULL; int64_t length = 0; memcpy(&pointer, value, 8); memcpy(&length, value + 8, 8); if (length == needle_len && !memcmp(pointer, needle, (size_t)length)) return 1; } return 0; }
 int32_t xenith_list_find_i32(void *raw, int64_t callback, int64_t environment) { XenithList *list = raw; int8_t (*call)(int64_t, int32_t) = (int8_t (*)(int64_t, int32_t))(intptr_t)callback; for (int64_t i = 0; i < list->length; i++) { int32_t value = 0; memcpy(&value, list->data + i * list->width, 4); if (call(environment, value)) return (int32_t)i; if (xenith_error_pending()) return -1; } return -1; }
 int32_t xenith_list_find_i64(void *raw, int64_t callback, int64_t environment) { XenithList *list = raw; int8_t (*call)(int64_t, int64_t) = (int8_t (*)(int64_t, int64_t))(intptr_t)callback; for (int64_t i = 0; i < list->length; i++) { int64_t value = 0; memcpy(&value, list->data + i * list->width, 8); if (call(environment, value)) return (int32_t)i; if (xenith_error_pending()) return -1; } return -1; }
@@ -1363,6 +1433,26 @@ static int64_t xenith_index_of(const unsigned char *data, int64_t length, const 
     return found ? found - data : -1;
 }
 void xenith_host_text_index_of(const unsigned char *text, int64_t length, const unsigned char *part, int64_t part_length, int64_t start, int64_t *out) { out[0] = xenith_index_of(text, length, part, part_length, start); }
+// The characters of a text. Bytes that are not UTF-8 each become U+FFFD.
+static int64_t xenith_utf8_next(const unsigned char *text, int64_t length, uint32_t *out) {
+    unsigned char first = text[0]; int64_t size = first < 0x80 ? 1 : (first & 0xE0) == 0xC0 ? 2 : (first & 0xF0) == 0xE0 ? 3 : (first & 0xF8) == 0xF0 ? 4 : 0;
+    uint32_t value = size == 1 ? first : size == 2 ? first & 0x1F : size == 3 ? first & 0x0F : first & 0x07;
+    if (!size || size > length) { *out = 0xFFFD; return 1; }
+    for (int64_t i = 1; i < size; i++) { if ((text[i] & 0xC0) != 0x80) { *out = 0xFFFD; return 1; } value = value << 6 | (text[i] & 0x3F); }
+    static const uint32_t least[] = { 0, 0, 0x80, 0x800, 0x10000 };
+    if (value < least[size] || !xenith_is_character(value)) { *out = 0xFFFD; return 1; }
+    *out = value; return size;
+}
+void xenith_host_text_chars(const unsigned char *text, int64_t length, int64_t *out) {
+    out[0] = (int64_t)(intptr_t)&xenith_error_list;
+    int64_t count = 0; uint32_t character;
+    for (int64_t at = 0; at < length; at += xenith_utf8_next(text + at, length - at, &character)) count++;
+    XenithList *list = xenith_list_new(count, 4);
+    if (xenith_error_pending()) return;
+    count = 0;
+    for (int64_t at = 0; at < length; count++) { at += xenith_utf8_next(text + at, length - at, &character); memcpy(list->data + count * 4, &character, 4); }
+    out[0] = (int64_t)(intptr_t)list;
+}
 void xenith_host_text_split(const unsigned char *text, int64_t length, const unsigned char *separator, int64_t separator_length, int64_t *out) {
     out[0] = (int64_t)(intptr_t)&xenith_error_list;
     if (!separator_length) { xenith_raise("the separator to split at is empty", "XEN300", "Text Error"); return; }
@@ -1727,6 +1817,31 @@ outside:
 }
 void xenith_host_json_i32(const unsigned char *text, int64_t length, void *raw, int64_t at, int64_t *out) { (void)length; out[0] = xenith_json_whole(text, raw, at, INT32_MIN, INT32_MAX, "i32"); }
 void xenith_host_json_i64(const unsigned char *text, int64_t length, void *raw, int64_t at, int64_t *out) { (void)length; out[0] = xenith_json_whole(text, raw, at, INT64_MIN, INT64_MAX, "i64"); }
+// A whole number of up to 128 bits. The smaller types that an i64 doesn't cover are read as one and then narrowed.
+static void xenith_json_wide(const unsigned char *text, void *raw, int64_t at, int is_unsigned, int64_t *out) {
+    out[0] = out[1] = 0;
+    const XenithJsonNode *node = xenith_json_node(raw, at), *field = xenith_field_node(raw, at);
+    int64_t i = node->start, end = node->end;
+    if (field) {
+        i = xenith_field_text(text, field, &end) - text; end += i;
+        int64_t digits = i + (i < end && text[i] == '-'); if (!xenith_json_digits(text, end, &digits) || digits != end) { xenith_json_expected(text, raw, at, "a whole number"); return; }
+    } else if (node->kind != '0') { xenith_json_expected(text, raw, at, "a whole number"); return; }
+    int negative = text[i] == '-'; if (negative) i++;
+    xenith_u128 value = 0, most = is_unsigned ? ~(xenith_u128)0 : ((xenith_u128)1 << 127) - !negative;
+    for (; i < end; i++) {
+        if (text[i] < '0' || text[i] > '9') { xenith_json_problem(text, raw, at, "expected a whole number"); return; }
+        xenith_u128 digit = (xenith_u128)(text[i] - '0');
+        if (value > (most - digit) / 10) goto outside;
+        value = value * 10 + digit;
+    }
+    if (negative && is_unsigned && value) goto outside;
+    xenith_wide_out(negative ? 0 - value : value, (uint64_t *)out);
+    return;
+outside:
+    xenith_json_problem(text, raw, at, is_unsigned ? "the number doesn't fit in a u128" : "the number doesn't fit in an i128");
+}
+void xenith_host_json_i128(const unsigned char *text, int64_t length, void *raw, int64_t at, int64_t *out) { (void)length; xenith_json_wide(text, raw, at, 0, out); }
+void xenith_host_json_u128(const unsigned char *text, int64_t length, void *raw, int64_t at, int64_t *out) { (void)length; xenith_json_wide(text, raw, at, 1, out); }
 void xenith_host_json_float(const unsigned char *text, int64_t length, void *raw, int64_t at, int64_t *out) {
     (void)length; out[0] = 0;
     const XenithJsonNode *node = xenith_json_node(raw, at), *field = xenith_field_node(raw, at);
@@ -1744,7 +1859,7 @@ void xenith_host_json_float(const unsigned char *text, int64_t length, void *raw
     memcpy(buffer, number, size); buffer[size] = 0;
     double value = strtod(buffer, NULL);
     if (buffer != small) free(buffer);
-    if (!isfinite(value)) { xenith_json_problem(text, raw, at, "the number doesn't fit in a float"); return; }
+    if (!isfinite(value)) { xenith_json_problem(text, raw, at, "the number doesn't fit in an f64"); return; }
     memcpy(out, &value, 8);
 }
 void xenith_host_json_bool(const unsigned char *text, int64_t length, void *raw, int64_t at, int64_t *out) {
@@ -1804,6 +1919,12 @@ void xenith_host_json_word(const unsigned char *text, int64_t length, void *raw,
 void xenith_host_json_misfit(const unsigned char *text, int64_t length, void *raw, int64_t at, const unsigned char *name, int64_t name_length) {
     (void)length; char problem[128];
     snprintf(problem, sizeof(problem), "expected a %.*s", name_length > 80 ? 80 : (int)name_length, (const char *)name);
+    xenith_json_problem(text, raw, at, problem);
+}
+// A whole number that the type of its place doesn't hold. `name` is the type with its article, as in "a u8".
+void xenith_host_json_outside(const unsigned char *text, int64_t length, void *raw, int64_t at, const unsigned char *name, int64_t name_length) {
+    (void)length; char problem[128];
+    snprintf(problem, sizeof(problem), "the number doesn't fit in %.*s", name_length > 80 ? 80 : (int)name_length, (const char *)name);
     xenith_json_problem(text, raw, at, problem);
 }
 void xenith_host_json_unknown(const unsigned char *text, int64_t length, void *raw, int64_t at, const unsigned char *names, int64_t names_length) {

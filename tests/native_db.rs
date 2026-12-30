@@ -142,7 +142,7 @@ fn std_db_no_longer_exports_framework_helpers() {
 fn std_db_prepared_statements_bind_and_read_real_task_data() {
     let directory = tempfile::tempdir().unwrap();
     let source = r#"
-grab { open, execute, prepare, bind_i64, bind_string, bind_bool, bind_null, bind_float, step, column_i64, column_float, column_string, column_is_null, column_count, column_name, reset, finalize, close } from "std::db";
+grab { open, execute, prepare, bind_i64, bind_string, bind_bool, bind_null, bind_f64, step, column_i64, column_f64, column_string, column_is_null, column_count, column_name, reset, finalize, close } from "std::db";
 function main() -> i32 {
     let database: i64 = open(":memory:");
     execute(database, "CREATE TABLE tasks (id INTEGER PRIMARY KEY, title TEXT NOT NULL, done INTEGER NOT NULL, note TEXT, estimate REAL)");
@@ -151,14 +151,14 @@ function main() -> i32 {
     bind_string(insert, 2, "Write O'Reilly notes; DROP TABLE tasks;--");
     bind_bool(insert, 3, true);
     bind_null(insert, 4);
-    bind_float(insert, 5, 2.5);
+    bind_f64(insert, 5, 2.5);
     if (step(insert)) { return 2; }
     reset(insert);
     bind_i64(insert, 1, 2i64);
     bind_string(insert, 2, "Review query plans");
     bind_bool(insert, 3, false);
     bind_string(insert, 4, "small CLI release");
-    bind_float(insert, 5, 1.25);
+    bind_f64(insert, 5, 1.25);
     if (step(insert)) { return 3; }
     finalize(insert);
 
@@ -169,7 +169,7 @@ function main() -> i32 {
     if (!step(query)) { return 5; }
     if (column_i64(query, 0) != 1i64) { return 6; }
     if (column_string(query, 1) != "Write O'Reilly notes; DROP TABLE tasks;--") { return 7; }
-    if (column_i64(query, 2) != 1i64 || !column_is_null(query, 3) || column_float(query, 4) != 2.5) { return 8; }
+    if (column_i64(query, 2) != 1i64 || !column_is_null(query, 3) || column_f64(query, 4) != 2.5) { return 8; }
     if (step(query)) { return 9; }
     finalize(query);
     close(database);

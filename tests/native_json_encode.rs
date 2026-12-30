@@ -38,7 +38,7 @@ fn a_config_encodes_with_field_names_as_keys() {
     enum Action { Workspace(i64), MoveFocus(Dir), Close }
     struct Bind { mods: string, key: string, action: Action }
     struct Rule { app: string, title: Option<string> = None, float: bool = false }
-    struct General { gaps_in: i32 = 8, opacity: float = 0.9, name: string = "say \"hi\"\n" }
+    struct General { gaps_in: i32 = 8, opacity: f64 = 0.9, name: string = "say \"hi\"\n" }
     struct Config { general: General = General {}, binds: list<Bind> = [], rules: list<Rule> = [], env: map<string, i64> = {}, pair: tuple<i32, string> = (1, "x") }
     fn main() -> i32 {
         let config: Config = Config {

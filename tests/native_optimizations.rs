@@ -386,8 +386,8 @@ function main() -> i32 {
 #[test]
 fn values_are_kept_during_calls() {
     let output = run(r#"
-function mix(n: i32, a: float, b: float, c: float, d: i32, e: i32, f: i32) -> float {
-    if (n == 0) return a + b * 10.0 + c * 100.0 + float(d + e * 10 + f * 100);
+function mix(n: i32, a: f64, b: f64, c: f64, d: i32, e: i32, f: i32) -> f64 {
+    if (n == 0) return a + b * 10.0 + c * 100.0 + f64(d + e * 10 + f * 100);
 
     let x = a + 1.0;
     let y = b + 2.0;
@@ -398,7 +398,7 @@ function mix(n: i32, a: float, b: float, c: float, d: i32, e: i32, f: i32) -> fl
     let first = mix(n - 1, x, y, z, i, j, k);
     let second = mix(n - 1, z, x, y, k, i, j);
 
-    return first - second + x + y * 2.0 + z * 3.0 + float(i + j * 2 + k * 3 + n);
+    return first - second + x + y * 2.0 + z * 3.0 + f64(i + j * 2 + k * 3 + n);
 }
 function depth(n: i32, text: string) -> i32 {
     if (n == 0) return len(text);

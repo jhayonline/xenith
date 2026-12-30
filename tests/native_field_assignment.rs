@@ -26,7 +26,7 @@ fn output(source: &str) -> String {
 }
 
 const TYPES: &str = r#"
-struct Point { x: float, y: float }
+struct Point { x: f64, y: f64 }
 struct Body { name: string, on: bool, position: Point, tags: list<i32>, hits: i32 }
 function body(name: string) -> Body {
     return Body { name: name, on: true, position: Point { x: 1.0, y: 2.0 }, tags: [1], hits: 0 };
@@ -166,7 +166,7 @@ fn invalid_targets_are_explained() {
     );
     assert_eq!(
         error(&format!("{point} p.x = \"two\";")),
-        "type mismatch for `x`: expected `float`, found `string`"
+        "type mismatch for `x`: expected `f64`, found `string`"
     );
     assert!(error(&format!("{point} p.z = 2.0;")).contains('z'));
     assert_eq!(error("body(\"a\").hits = 1"), "invalid assignment target");

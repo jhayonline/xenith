@@ -70,8 +70,8 @@ fn interpolation_takes_any_expression() {
         let bind: Bind = Bind { mods: "SUPER", key: "Q" };
         let gap: i32 = 8;
         let wide: i64 = 5000000000;
-        let ratio: float = 0.25;
-        let whole: float = 3.0;
+        let ratio: f64 = 0.25;
+        let whole: f64 = 3.0;
         let on: bool = true;
         let names: list<string> = ["a", "b"];
         for (i in range(1, 3)) {

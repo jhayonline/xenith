@@ -175,7 +175,7 @@ function main() -> i32 {
 #[test]
 fn numbers_are_read_from_text() {
     let source = r#"
-grab { parse_i64, parse_float } from "std::text";
+grab { parse_i64, parse_f64 } from "std::text";
 
 function main() -> i32 {
     for (text in ["42", "-7", "+3", "9223372036854775807", "-9223372036854775808", "9223372036854775808", "", "-", "4x", " 4", "0x10"]) {
@@ -185,7 +185,7 @@ function main() -> i32 {
         });
     }
     for (text in ["1.5", "-2e3", "7", ".5", "", ".", "nan", "inf", "0x1p3", "1e999", "1.5 "]) {
-        echo(match parse_float(text) {
+        echo(match parse_f64(text) {
             Some(number) => "{number}"
             None => "no"
         });

@@ -46,7 +46,7 @@ function main() -> i32 {
     let a = Decimal::of("0.3"); let b = Decimal::of("0.30"); let c = Decimal::of("-9.99");
     echo("{a == b} {a < price} {a >= price} {a != c} {c < a} {-0.005 < 1.0}");
     echo("{c.fixed(1)} ");
-    let sum = total([a, b, price], Decimal::whole(1)); echo("{sum} {sum.to_float()}");
+    let sum = total([a, b, price], Decimal::whole(1)); echo("{sum} {sum.to_f64()}");
     let heat = total([Celsius { degrees: 2 }, Celsius { degrees: 3 }], Celsius { degrees: 1 }); echo("{heat}");
     let id = Uuid::new(); echo("{len(id.to_text())} {id == id} {id != Uuid::new()}");
     let text = "{{\"id\":\"936DA01F-9ABD-4D9D-80C7-02AF85C822A8\",\"price\":12.50,\"sold\":\"3\",\"made\":\"2026-12-28T14:30:00.250+01:00\"}}";

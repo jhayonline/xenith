@@ -87,7 +87,7 @@ fn structure<const N: usize>(name: &str, fields: [(&str, Expr); N]) -> Expr {
 
 /// The default as JSON, for a text, number or bool.
 fn default(field: &Field) -> Expr {
-    let simple = matches!(field.ty, Type::String | Type::I32 | Type::I64 | Type::Float | Type::Bool);
+    let simple = field.ty.is_number() || matches!(field.ty, Type::String | Type::Bool | Type::Char);
     match field.default.as_ref().filter(|_| simple) {
         Some(value) => call("Some", vec![call("serialize", vec![unlocated(value).clone()])]),
         None => Expr::Name("None".into()),

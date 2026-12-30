@@ -33,7 +33,7 @@ fn left_out_fields_take_their_defaults() {
     let output = run(r##"
     enum Dir { Left, Right }
     struct General { gaps_in: i32 = 8, gaps_out: i32 = 8, focus_follows_mouse: bool = true }
-    struct Decoration { rounding: i64 = 10, border: string = "#ffffff", opacity: float = 0.9 }
+    struct Decoration { rounding: i64 = 10, border: string = "#ffffff", opacity: f64 = 0.9 }
     struct Notch { screenshots: bool = false, side: Dir = Dir::Left, apps: list<string> = [] }
     struct Config { general: General = General {}, name: string }
     fn describe(general: General) -> string {

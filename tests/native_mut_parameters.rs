@@ -22,7 +22,7 @@ fn output(source: &str) -> String {
 }
 
 const SHAPES: &str = r#"
-struct Point { x: float, y: float }
+struct Point { x: f64, y: f64 }
 struct Body { name: string, at: Point, tags: list<string>, hits: i32 }
 
 function move(mut body: Body, by: Point) -> null {

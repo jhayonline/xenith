@@ -34,7 +34,7 @@ fn compiles_native_unit_enum_variant() {
 
 #[test]
 fn compiles_native_payload_enum_variant() {
-    let source = "enum Shape { Circle(float), Empty } fn main() -> i32 { let shape: Shape = Shape::Circle(2.0); return 42; }";
+    let source = "enum Shape { Circle(f64), Empty } fn main() -> i32 { let shape: Shape = Shape::Circle(2.0); return 42; }";
     let program = parse(Path::new("src/main.xen"), source).unwrap();
     let typed = check(&program).unwrap();
     let directory = tempfile::tempdir().unwrap();

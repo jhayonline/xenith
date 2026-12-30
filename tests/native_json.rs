@@ -172,17 +172,17 @@ function main() -> i32 {
 #[test]
 fn std_json_traverses_builds_mutates_and_serializes_recursive_values() {
     let source = r#"
-grab { Value, parse_or_panic, get_or_panic as get_value, at_or_panic, kind_or_panic, as_string_or_panic, as_float_or_panic, as_boolean_or_panic, is_null_or_panic, create_object, create_array, string_value, integer, float_value_or_panic, boolean_value, null_value, set_or_panic, append_or_panic, length_or_panic, keys_or_panic, stringify_or_panic } from "std::json";
+grab { Value, parse_or_panic, get_or_panic as get_value, at_or_panic, kind_or_panic, as_string_or_panic, as_f64_or_panic, as_boolean_or_panic, is_null_or_panic, create_object, create_array, string_value, integer, f64_value_or_panic, boolean_value, null_value, set_or_panic, append_or_panic, length_or_panic, keys_or_panic, stringify_or_panic } from "std::json";
 function main() -> i32 {
     let parsed = parse_or_panic("{{\"items\":[{{\"name\":\"A\\uD83D\\uDE00\",\"score\":3.5}}],\"enabled\":true}}");
     let items = get_value(parsed, "items");
     if (length_or_panic(items) != 1i64) { return 1; }
     let first = at_or_panic(items, 0i64);
     if (as_string_or_panic(get_value(first, "name")) != "A😀") { return 2; }
-    if (as_float_or_panic(get_value(first, "score")) != 3.5) { return 3; }
+    if (as_f64_or_panic(get_value(first, "score")) != 3.5) { return 3; }
     if (!as_boolean_or_panic(get_value(parsed, "enabled"))) { return 4; }
     if (!is_null_or_panic(null_value())) { return 5; }
-    if (as_float_or_panic(float_value_or_panic(2.25)) != 2.25) { return 6; }
+    if (as_f64_or_panic(f64_value_or_panic(2.25)) != 2.25) { return 6; }
     if (as_string_or_panic(string_value("quote: \"")) != "quote: \"") { return 7; }
     let names = keys_or_panic(first);
     if (length_or_panic(names) != 2i64 || as_string_or_panic(at_or_panic(names, 0i64)) != "name") { return 8; }
@@ -220,7 +220,7 @@ function main() -> i32 {
 fn std_json_scalar_conversions_follow_json_number_and_whitespace_rules() {
     let source = r#"
 grab { Outcome } from "std::outcome";
-grab { Value, JsonError, parse_or_panic, as_i64_or_panic, as_float_or_panic, as_boolean_or_panic, i64 as parse_i64 } from "std::json";
+grab { Value, JsonError, parse_or_panic, as_i64_or_panic, as_f64_or_panic, as_boolean_or_panic, i64 as parse_i64 } from "std::json";
 function invalid_integer(input: string) -> bool {
     return match parse_i64(input) {
         Outcome<i64, JsonError>::Pass(value) => false
@@ -229,7 +229,7 @@ function invalid_integer(input: string) -> bool {
 }
 function main() -> i32 {
     if (as_i64_or_panic(parse_or_panic("  -42 \n")) != -42i64) { return 1; }
-    if (as_float_or_panic(parse_or_panic(" 1.25e2 \t")) != 125.0) { return 2; }
+    if (as_f64_or_panic(parse_or_panic(" 1.25e2 \t")) != 125.0) { return 2; }
     if (!as_boolean_or_panic(parse_or_panic(" true \n"))) { return 3; }
     if (!invalid_integer("+1") || !invalid_integer("1.0")) { return 4; }
     return 0;

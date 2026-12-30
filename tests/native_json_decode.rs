@@ -70,7 +70,7 @@ struct User {
     age: i32,
     email: Option<string>,
     tags: list<string> = ["new"],
-    score: float = 1.5,
+    score: f64 = 1.5,
     dir: Dir = Dir::Left
 }
 struct All {
@@ -121,7 +121,7 @@ fn errors_say_what_does_not_fit_and_where() {
         (r#"{"users":[{"name":"a","age":2147483648}]}"#, "users[0].age: the number doesn't fit in an i32"),
         (r#"{"users":[{"name":"a","age":1,"email":5}]}"#, "users[0].email: expected a string, found a number"),
         (r#"{"users":[{"name":"a","age":1,"tags":null}]}"#, "users[0].tags: expected a list, found null"),
-        (r#"{"users":[{"name":"a","age":1,"score":1e999}]}"#, "users[0].score: the number doesn't fit in a float"),
+        (r#"{"users":[{"name":"a","age":1,"score":1e999}]}"#, "users[0].score: the number doesn't fit in an f64"),
         (r#"{"users":[{"name":"a","age":1,"dir":"Up"}]}"#, "users[0].dir: expected one of Left, Right"),
         (r#"{"users":[{"name":"\ud800","age":1}]}"#, "users[0].name: JSON string has an unmatched Unicode surrogate"),
         (r#"{"users":[],"env":{"a":1,"b":9223372036854775808}}"#, "env.b: the number doesn't fit in an i64"),
@@ -178,7 +178,7 @@ fn deep_documents_are_refused_before_they_use_up_a_task() {
     let source = r#"grab { spawn, wait } from "std::task";
 struct Node {
     name: string,
-    values: tuple<float, float, float, float> = (0.0, 0.0, 0.0, 0.0),
+    values: tuple<f64, f64, f64, f64> = (0.0, 0.0, 0.0, 0.0),
     kids: list<Node> = []
 }
 function nested(depth: i32) -> string {

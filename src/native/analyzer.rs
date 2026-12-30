@@ -2837,13 +2837,18 @@ fn infer_expression_type(
         .next()
         .is_some_and(|character| character.is_ascii_digit())
     {
-        return Some(if token.text.ends_with("i32") {
-            Type::I32
-        } else if token.text.contains('.') {
-            Type::Float
-        } else {
-            Type::I64
-        });
+        // The type that it ends with, as in `255u8`, or the one of a plain number.
+        let hexadecimal = token.text.starts_with("0x");
+        let suffix = syntax::NUMBER_TYPES
+            .iter()
+            .filter(|(_, ty)| !(hexadecimal && ty.is_float()))
+            .find(|(name, _)| token.text.ends_with(name))
+            .map(|(_, ty)| ty.clone());
+        let plain = if token.text.contains('.') { Type::F64 } else { Type::I32 };
+        return Some(suffix.unwrap_or(plain));
+    }
+    if token.text.starts_with('\'') {
+        return Some(Type::Char);
     }
     if token.text == "[" {
         let element = tokens.get(index + 1)?;
@@ -3027,9 +3032,8 @@ fn infer_generic_type(
 
 fn primitive_or_named_type(name: &str) -> Type {
     match name {
-        "i32" => Type::I32,
-        "i64" => Type::I64,
-        "float" => Type::Float,
+        name if Type::number(name).is_some() => Type::number(name).expect("checked"),
+        "char" => Type::Char,
         "bool" => Type::Bool,
         "string" => Type::String,
         "bytes" => Type::Bytes,
@@ -3669,9 +3673,10 @@ pub fn enum_detail(enumeration: &Enum) -> String {
 
 pub fn display_type(ty: &Type) -> String {
     match ty {
-        Type::I32 => "i32".into(),
-        Type::I64 => "i64".into(),
-        Type::Float => "float".into(),
+        ty if ty.scalar_name().is_some() => ty.scalar_name().unwrap_or_default().into(),
+        Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::I128 => unreachable!("a number has a name"),
+        Type::U8 | Type::U16 | Type::U32 | Type::U64 | Type::U128 => unreachable!("a number has a name"),
+        Type::F32 | Type::F64 | Type::Char => unreachable!("a number has a name"),
         Type::Bool => "bool".into(),
         Type::Null => "null".into(),
         Type::String => "string".into(),
@@ -3854,6 +3859,30 @@ pub fn lex(source: &str) -> Vec<NameToken> {
             });
             continue;
         }
+        // A `char` such as `'a'`. One that is never closed ends with its line.
+        if character == '\'' {
+            let mut escaped = false;
+            let mut end = start + character.len_utf8();
+            while let Some((_, next)) = chars.peek().copied() {
+                if next == '\n' {
+                    break;
+                }
+                chars.next();
+                end += next.len_utf8();
+                if escaped {
+                    escaped = false;
+                } else if next == '\\' {
+                    escaped = true;
+                } else if next == '\'' {
+                    break;
+                }
+            }
+            result.push(NameToken {
+                text: source[start..end].to_owned(),
+                span: Span::new(start, end),
+            });
+            continue;
+        }
         let end = if character == '_' || character.is_alphabetic() {
             let mut end = start + character.len_utf8();
             while let Some((index, next)) = chars.peek().copied() {
@@ -3982,13 +4011,23 @@ pub fn completion_words(analysis: &Analysis) -> Vec<(String, String, CompletionI
         ("match", "pattern match", CompletionItemKind::KEYWORD),
         ("grab", "import declaration", CompletionItemKind::KEYWORD),
         ("from", "import source", CompletionItemKind::KEYWORD),
-        ("i32", "32-bit integer", CompletionItemKind::TYPE_PARAMETER),
+        ("i8", "8-bit integer, -128 to 127", CompletionItemKind::TYPE_PARAMETER),
+        ("i16", "16-bit integer, -32768 to 32767", CompletionItemKind::TYPE_PARAMETER),
+        ("i32", "32-bit integer, the type of a plain whole number", CompletionItemKind::TYPE_PARAMETER),
         ("i64", "64-bit integer", CompletionItemKind::TYPE_PARAMETER),
+        ("i128", "128-bit integer", CompletionItemKind::TYPE_PARAMETER),
+        ("u8", "8-bit integer without a sign, 0 to 255", CompletionItemKind::TYPE_PARAMETER),
+        ("u16", "16-bit integer without a sign, 0 to 65535", CompletionItemKind::TYPE_PARAMETER),
+        ("u32", "32-bit integer without a sign", CompletionItemKind::TYPE_PARAMETER),
+        ("u64", "64-bit integer without a sign", CompletionItemKind::TYPE_PARAMETER),
+        ("u128", "128-bit integer without a sign", CompletionItemKind::TYPE_PARAMETER),
+        ("f32", "32-bit floating-point number, single precision", CompletionItemKind::TYPE_PARAMETER),
         (
-            "float",
-            "64-bit floating-point number",
+            "f64",
+            "64-bit floating-point number, the type of a plain number with a point",
             CompletionItemKind::TYPE_PARAMETER,
         ),
+        ("char", "one Unicode character, written 'a'", CompletionItemKind::TYPE_PARAMETER),
         ("bool", "boolean", CompletionItemKind::TYPE_PARAMETER),
         ("string", "UTF-8 string", CompletionItemKind::TYPE_PARAMETER),
         (
@@ -4107,6 +4146,16 @@ fn completion_kind(kind: SymbolKind) -> CompletionItemKind {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_char_is_one_token() {
+        let tokens = |source: &str| lex(source).into_iter().map(|token| token.text).collect::<Vec<_>>();
+        assert_eq!(tokens("let a = 'x';"), ["let", "a", "=", "'x'", ";"]);
+        assert_eq!(tokens(r#"['"', '\'', '#', '🔥'] # 'c"#), ["[", r#"'"'"#, ",", r"'\''", ",", "'#'", ",", "'🔥'", "]"]);
+        assert_eq!(tokens("let a = 'x\nlet b = 1;"), ["let", "a", "=", "'x", "let", "b", "=", "1", ";"]);
+        assert!(completion_words(&Analysis::new(Path::new("main.xen"), "")).iter().any(|word| word.0 == "u128"));
+        assert!(completion_words(&Analysis::new(Path::new("main.xen"), "")).iter().all(|word| word.0 != "float"));
+    }
 
     #[test]
     fn a_raw_text_ends_at_the_next_quote() {

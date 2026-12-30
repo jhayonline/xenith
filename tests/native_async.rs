@@ -174,7 +174,7 @@ fn results_can_be_of_any_type() {
         r#"
 async function nothing() -> null { }
 async function number() -> i32 { return 7; }
-async function fraction() -> float { return 1.5; }
+async function fraction() -> f64 { return 1.5; }
 async function truth() -> bool { return true; }
 async function data() -> bytes { return bytes("abc"); }
 async function pair() -> tuple<i32, string> { return (1, "x"); }

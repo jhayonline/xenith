@@ -3,9 +3,20 @@ use std::path::Path;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Type {
+    I8,
+    I16,
     I32,
     I64,
-    Float,
+    I128,
+    U8,
+    U16,
+    U32,
+    U64,
+    U128,
+    F32,
+    F64,
+    /// One Unicode character.
+    Char,
     Bool,
     Null,
     String,
@@ -20,6 +31,97 @@ pub enum Type {
     /// A type parameter declared on a generic function.
     Generic(String),
 }
+/// The number types, by the name each is written with.
+pub const NUMBER_TYPES: [(&str, Type); 12] = [
+    ("i8", Type::I8),
+    ("i16", Type::I16),
+    ("i32", Type::I32),
+    ("i64", Type::I64),
+    ("i128", Type::I128),
+    ("u8", Type::U8),
+    ("u16", Type::U16),
+    ("u32", Type::U32),
+    ("u64", Type::U64),
+    ("u128", Type::U128),
+    ("f32", Type::F32),
+    ("f64", Type::F64),
+];
+
+impl Type {
+    /// The number type written `name`.
+    pub fn number(name: &str) -> Option<Type> {
+        NUMBER_TYPES.iter().find(|(written, _)| *written == name).map(|(_, ty)| ty.clone())
+    }
+
+    /// How a number type or `char` is written.
+    pub fn scalar_name(&self) -> Option<&'static str> {
+        if *self == Type::Char {
+            return Some("char");
+        }
+        NUMBER_TYPES.iter().find(|(_, ty)| ty == self).map(|(name, _)| *name)
+    }
+
+    pub fn is_integer(&self) -> bool {
+        self.limits().is_some()
+    }
+
+    pub fn is_float(&self) -> bool {
+        matches!(self, Type::F32 | Type::F64)
+    }
+
+    /// Whether it is an integer or a floating-point number.
+    pub fn is_number(&self) -> bool {
+        self.is_integer() || self.is_float()
+    }
+
+    /// Whether an integer type has values below zero.
+    pub fn is_signed(&self) -> bool {
+        matches!(self, Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::I128)
+    }
+
+    /// How many bits a number or a `char` takes.
+    pub fn bits(&self) -> u32 {
+        match self {
+            Type::I8 | Type::U8 => 8,
+            Type::I16 | Type::U16 => 16,
+            Type::I32 | Type::U32 | Type::F32 | Type::Char => 32,
+            Type::I64 | Type::U64 | Type::F64 => 64,
+            Type::I128 | Type::U128 => 128,
+            _ => 0,
+        }
+    }
+
+    /// The smallest and the largest value of an integer type.
+    pub fn limits(&self) -> Option<(i128, u128)> {
+        Some(match self {
+            Type::I8 => (i8::MIN.into(), i8::MAX as u128),
+            Type::I16 => (i16::MIN.into(), i16::MAX as u128),
+            Type::I32 => (i32::MIN.into(), i32::MAX as u128),
+            Type::I64 => (i64::MIN.into(), i64::MAX as u128),
+            Type::I128 => (i128::MIN, i128::MAX as u128),
+            Type::U8 => (0, u8::MAX.into()),
+            Type::U16 => (0, u16::MAX.into()),
+            Type::U32 => (0, u32::MAX.into()),
+            Type::U64 => (0, u64::MAX.into()),
+            Type::U128 => (0, u128::MAX),
+            _ => return None,
+        })
+    }
+}
+
+/// Whether the integer literal `value`, which the parser gave the type `from`, is a value
+/// of the integer type `to`. A `u128` above the largest `i128` is kept as its bits, which
+/// read as an `i128` are below zero.
+pub fn literal_fits(value: i128, from: &Type, to: &Type) -> bool {
+    let Some((smallest, largest)) = to.limits() else {
+        return false;
+    };
+    if *from == Type::U128 && value < 0 {
+        return *to == Type::U128;
+    }
+    if value < 0 { value >= smallest } else { value as u128 <= largest }
+}
+
 #[derive(Debug, Clone)]
 pub struct Program {
     pub file: String,
@@ -200,8 +302,10 @@ pub enum Expr {
     /// The value, its type, and whether a suffix (`i32` or `i64`) fixed that
     /// type. An unsuffixed literal is `i32` unless its context needs `i64`;
     /// the checker decides.
-    Int(i64, Type, bool),
-    Float(f64),
+    Int(i128, Type, bool),
+    /// The value, and like an integer its type and whether a suffix (`f32` or `f64`)
+    /// fixed it. Without one it is an `f64` unless its context needs an `f32`.
+    Float(f64, Type, bool),
     Bool(bool),
     Null,
     String(String),
@@ -289,7 +393,7 @@ pub fn place_root(place: &Expr) -> Option<&str> {
 /// nothing else.
 pub fn same_every_time(expression: &Expr) -> bool {
     match unlocated(expression) {
-        Expr::Int(..) | Expr::Float(_) | Expr::Bool(_) | Expr::String(_) | Expr::Name(_) => true,
+        Expr::Int(..) | Expr::Float(..) | Expr::Bool(_) | Expr::String(_) | Expr::Name(_) => true,
         Expr::Field { base, .. } => same_every_time(base),
         Expr::Index { base, index, .. } => same_every_time(base) && same_every_time(index),
         Expr::Neg(value) => same_every_time(value),
@@ -381,7 +485,24 @@ fn lex(source: &str) -> Vec<Token> {
     let mut in_string = false;
     let mut raw = false;
     let mut escaped = false;
+    // Inside a `char` such as `'a'`.
+    let mut in_character = false;
     for (index, c) in source.char_indices() {
+        if in_character {
+            word.push(c);
+            let closes = c == '\'' && !escaped;
+            escaped = c == '\\' && !escaped;
+            // One that is never closed ends with its line, so that the rest still reads.
+            if closes || c == '\n' {
+                out.push(Token {
+                    text: std::mem::take(&mut word),
+                    span: Span::new(word_start, index + c.len_utf8()),
+                });
+                in_character = false;
+                escaped = false;
+            }
+            continue;
+        }
         if in_string {
             word.push(c);
             if escaped {
@@ -415,6 +536,16 @@ fn lex(source: &str) -> Vec<Token> {
             word.push(c);
             raw = opens_raw(out.iter().map(|token| token.text.as_str()));
             in_string = true;
+        } else if c == '\'' {
+            if !word.is_empty() {
+                out.push(Token {
+                    text: std::mem::take(&mut word),
+                    span: Span::new(word_start, index),
+                });
+            }
+            word_start = index;
+            word.push(c);
+            in_character = true;
         } else if c == '#' {
             if !word.is_empty() {
                 out.push(Token {
@@ -520,6 +651,9 @@ fn lex(source: &str) -> Vec<Token> {
     }
     merged
 }
+/// What is wrong with the type `float`, which is how `f64` was written once.
+pub const NO_FLOAT: &str = "there is no type `float`: write `f64`, or `f32` for the smaller one";
+
 /// The file that declarations written by the compiler are in.
 pub const GENERATED: &str = "std::generated";
 
@@ -601,10 +735,10 @@ struct Parser {
     waits: bool,
 }
 /// What is wrong when a statement or declaration has no `;`.
-pub const MATCH_ON_VALUE: &str = "`match` is for the variants of an enum, not for texts, numbers or bools";
+pub const MATCH_ON_VALUE: &str = "`match` is for the variants of an enum, not for texts, chars, numbers or bools";
 /// A text, a number or a bool, as opposed to a name.
 fn is_plain_value(token: &str) -> bool {
-    matches!(token, "true" | "false" | "-") || token.starts_with(|first: char| first == '"' || first.is_ascii_digit())
+    matches!(token, "true" | "false" | "-") || token.starts_with(|first: char| first == '"' || first == '\'' || first.is_ascii_digit())
 }
 pub const MISSING_SEMICOLON: &str = "expected `;`";
 /// What is wrong when a condition isn't in parentheses.
@@ -828,9 +962,13 @@ impl Parser {
     }
     fn ty(&mut self) -> Result<Type, Vec<Diagnostic>> {
         match self.take().as_deref() {
-            Some("i32") => Ok(Type::I32),
-            Some("i64") => Ok(Type::I64),
-            Some("float") => Ok(Type::Float),
+            Some(name) if Type::number(name).is_some() => Ok(Type::number(name).expect("checked")),
+            Some("char") => Ok(Type::Char),
+            // It is read as the `f64` that it was, so that every one in a file is reported at once.
+            Some("float") => {
+                self.missing.push(Diagnostic::at(NO_FLOAT, self.previous_location()));
+                Ok(Type::F64)
+            }
             Some("bool") => Ok(Type::Bool),
             Some("null") => Ok(Type::Null),
             Some("string") => Ok(Type::String),
@@ -1986,7 +2124,7 @@ impl Parser {
             let fraction = self.tokens.get(self.i + 1).map(String::as_str) == Some(".");
             if fraction {
                 return Ok(match self.atom()? {
-                    Expr::Float(value) => Expr::Float(-value),
+                    Expr::Float(value, ty, explicit) => Expr::Float(-value, ty, explicit),
                     operand => Expr::Neg(Box::new(self.postfix(operand)?)),
                 });
             }
@@ -2195,62 +2333,26 @@ impl Parser {
             }
             return Ok(Expr::Interpolated(parts, span));
         }
-        if let Some(literal) = non_decimal_integer_literal(&s, span) {
-            return literal;
+        if s.starts_with('\'') {
+            return character_literal(&s, span);
         }
         if matches!(s.as_str(), "i32" | "i64") && self.peek() != Some("(") {
             return Ok(Expr::Name(s));
         }
-        if let Some(n) = s
-            .strip_suffix("i64")
-            .filter(|number| !number.is_empty())
-            .or_else(|| s.strip_suffix("i32").filter(|number| !number.is_empty()))
-        {
-            if n.chars().enumerate().all(|(index, character)| {
-                character.is_ascii_digit() || (index == 0 && character == '-')
-            }) {
-                let ty = if s.ends_with("i64") {
-                    Type::I64
-                } else {
-                    Type::I32
-                };
-                let value = n.parse::<i64>().map_err(|_| {
-                    vec![Diagnostic::at(
-                        format!("{:?} integer literal out of range", ty).to_lowercase(),
-                        span,
-                    )]
-                })?;
-                if ty == Type::I32 && i32::try_from(value).is_err() {
-                    return Err(vec![Diagnostic::at(
-                        "i32 integer literal out of range",
-                        span,
-                    )]);
-                }
-                return Ok(Expr::Int(value, ty, true));
-            }
-        }
         if self.peek() == Some(".")
-            && self
-                .tokens
-                .get(self.i + 1)
-                .is_some_and(|part| part.chars().all(|c| c.is_ascii_digit()))
             && s.chars().all(|c| c.is_ascii_digit())
+            && let Some(fraction) = self.tokens.get(self.i + 1)
+            && let (digits, suffix) = float_suffix(fraction)
+            && !digits.is_empty()
+            && digits.chars().all(|c| c.is_ascii_digit())
         {
+            let literal = format!("{s}.{digits}");
             self.take();
-            let fraction = self.take().unwrap();
-            let literal = format!("{s}.{fraction}");
-            return literal
-                .parse::<f64>()
-                .map(Expr::Float)
-                .map_err(|_| vec![Diagnostic::at("invalid float literal", span)]);
+            self.take();
+            return float_literal(&literal, suffix, span);
         }
-        if let Ok(n) = s.parse::<i64>() {
-            // Too big for i32, an unsuffixed literal can only be an i64.
-            return Ok(if i32::try_from(n).is_ok() {
-                Expr::Int(n, Type::I32, false)
-            } else {
-                Expr::Int(n, Type::I64, true)
-            });
+        if let Some(literal) = number_literal(&s, span) {
+            return literal;
         }
         if s.strip_prefix('-')
             .unwrap_or(&s)
@@ -2592,43 +2694,127 @@ fn genericize_expr(expression: &mut Expr, names: &std::collections::HashSet<Stri
     }
 }
 
-fn non_decimal_integer_literal(text: &str, span: Span) -> Option<Result<Expr, Vec<Diagnostic>>> {
-    let (negative, text) = match text.strip_prefix('-') {
-        Some(text) => (true, text),
+/// The `f32` or `f64` that the digits of a number end with, if any, and the digits.
+fn float_suffix(text: &str) -> (&str, Option<Type>) {
+    for (name, ty) in [("f32", Type::F32), ("f64", Type::F64)] {
+        if let Some(digits) = text.strip_suffix(name) {
+            return (digits, Some(ty));
+        }
+    }
+    (text, None)
+}
+
+fn float_literal(digits: &str, suffix: Option<Type>, span: Span) -> Result<Expr, Vec<Diagnostic>> {
+    let value = digits.parse::<f64>().map_err(|_| vec![Diagnostic::at("invalid float literal", span)])?;
+    if suffix == Some(Type::F32) && value.is_finite() && !(value as f32).is_finite() {
+        return Err(vec![Diagnostic::at("f32 literal out of range", span)]);
+    }
+    let explicit = suffix.is_some();
+    Ok(Expr::Float(value, suffix.unwrap_or(Type::F64), explicit))
+}
+
+/// A number written without a `.`: `7`, `-1`, `255u8`, `0xff`, `0b101i64` or `2f32`. None
+/// if `text` does not start like a number.
+fn number_literal(text: &str, span: Span) -> Option<Result<Expr, Vec<Diagnostic>>> {
+    let (negative, unsigned) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
         None => (false, text),
     };
-    let (radix, digits) = text
-        .strip_prefix("0x")
-        .map(|digits| (16, digits))
-        .or_else(|| text.strip_prefix("0b").map(|digits| (2, digits)))?;
-    let (digits, mut ty, mut explicit) = if let Some(digits) = digits.strip_suffix("i64") {
-        (digits, Type::I64, true)
-    } else if let Some(digits) = digits.strip_suffix("i32") {
-        (digits, Type::I32, true)
+    if !unsigned.starts_with(|c: char| c.is_ascii_digit()) {
+        return None;
+    }
+    let invalid = || Some(Err(vec![Diagnostic::at("invalid numeric literal", span)]));
+    let (radix, body) = match (unsigned.strip_prefix("0x"), unsigned.strip_prefix("0b")) {
+        (Some(digits), _) => (16, digits),
+        (_, Some(digits)) => (2, digits),
+        _ => (10, unsigned),
+    };
+    if radix == 10
+        && let (digits, Some(ty)) = float_suffix(body)
+    {
+        if digits.is_empty() || !digits.chars().all(|c| c.is_ascii_digit()) {
+            return invalid();
+        }
+        let sign = if negative { "-" } else { "" };
+        return Some(float_literal(&format!("{sign}{digits}"), Some(ty), span));
+    }
+    let integers = NUMBER_TYPES.iter().filter(|(_, ty)| ty.is_integer());
+    let suffixed = integers.filter_map(|(name, ty)| Some((body.strip_suffix(name)?, ty.clone()))).next();
+    let (digits, suffix) = match suffixed {
+        Some((digits, ty)) => (digits, Some(ty)),
+        None => (body, None),
+    };
+    if digits.is_empty() || !digits.chars().all(|c| c.is_digit(radix)) {
+        return invalid();
+    }
+    let out_of_range = |ty: &Type| {
+        let name = ty.scalar_name().unwrap_or("integer");
+        Some(Err(vec![Diagnostic::at(format!("{name} integer literal out of range"), span)]))
+    };
+    let Ok(magnitude) = u128::from_str_radix(digits, radix) else {
+        return out_of_range(suffix.as_ref().unwrap_or(&Type::U128));
+    };
+    // Above the largest `i128` only a `u128` is left, and it is kept as its bits.
+    let (value, natural) = if negative {
+        if magnitude > i128::MAX as u128 + 1 {
+            return out_of_range(suffix.as_ref().unwrap_or(&Type::I128));
+        }
+        ((magnitude as i128).wrapping_neg(), Type::I128)
+    } else if magnitude > i128::MAX as u128 {
+        (magnitude as i128, Type::U128)
     } else {
-        (digits, Type::I32, false)
+        (magnitude as i128, Type::I128)
     };
-    let magnitude = match i128::from_str_radix(digits, radix) {
-        Ok(value) => value,
-        Err(_) => return Some(Err(vec![Diagnostic::at("invalid numeric literal", span)])),
-    };
-    let value = if negative { -magnitude } else { magnitude };
-    if !explicit && (value < i32::MIN as i128 || value > i32::MAX as i128) {
-        ty = Type::I64;
-        explicit = true;
+    if let Some(ty) = suffix {
+        if !literal_fits(value, &natural, &ty) {
+            return out_of_range(&ty);
+        }
+        return Some(Ok(Expr::Int(value, ty, true)));
     }
-    let in_range = match ty {
-        Type::I32 => value >= i32::MIN as i128 && value <= i32::MAX as i128,
-        Type::I64 => value >= i64::MIN as i128 && value <= i64::MAX as i128,
-        _ => unreachable!("integer literals only have integer types"),
+    // Without a suffix it is the first of these that holds it, until the checker finds
+    // that its place needs another integer type.
+    let ty = [Type::I32, Type::I64, Type::I128, Type::U128]
+        .into_iter()
+        .find(|ty| literal_fits(value, &natural, ty))
+        .expect("a u128 holds any magnitude");
+    Some(Ok(Expr::Int(value, ty, false)))
+}
+
+/// A `char` such as `'a'`, `'\n'` or `'\u{1F525}'`.
+fn character_literal(text: &str, span: Span) -> Result<Expr, Vec<Diagnostic>> {
+    let wrong = |message: &str| Err(vec![Diagnostic::at(message, span)]);
+    let Some(inside) = text.strip_prefix('\'').and_then(|rest| rest.strip_suffix('\'')).filter(|_| text.len() >= 2)
+    else {
+        return wrong("a char is not closed: write it as in `'a'`");
     };
-    if !in_range {
-        return Some(Err(vec![Diagnostic::at(
-            format!("{:?} integer literal out of range", ty).to_lowercase(),
-            span,
-        )]));
+    let mut characters = inside.chars();
+    let character = match (characters.next(), characters.next()) {
+        (None, _) => return wrong("a char holds one character, and this one is empty"),
+        (Some('\\'), Some('u')) => {
+            let digits = characters.as_str().strip_prefix('{').and_then(|rest| rest.strip_suffix('}'));
+            let code = digits.and_then(|digits| u32::from_str_radix(digits, 16).ok());
+            let Some(character) = code.and_then(char::from_u32) else {
+                return wrong("a Unicode escape is written `'\\u{1F525}'`, with the number of a character");
+            };
+            return Ok(Expr::Int(character as i128, Type::Char, true));
+        }
+        (Some('\\'), Some('\'')) => '\'',
+        (Some('\\'), Some(escaped)) => match escaped_character(escaped).filter(|_| !matches!(escaped, '{' | '}')) {
+            Some(character) => character,
+            None => return wrong("unsupported char escape"),
+        },
+        (Some('\\'), None) => return wrong("incomplete char escape"),
+        (Some(character), following) => {
+            if following.is_some() {
+                return wrong("a char holds one character: use a string for more, as in `\"ab\"`");
+            }
+            return Ok(Expr::Int(character as i128, Type::Char, true));
+        }
+    };
+    if characters.next().is_some() {
+        return wrong("a char holds one character: use a string for more, as in `\"ab\"`");
     }
-    Some(Ok(Expr::Int(value as i64, ty, explicit)))
+    Ok(Expr::Int(character as i128, Type::Char, true))
 }
 
 fn is_identifier(name: &str) -> bool {

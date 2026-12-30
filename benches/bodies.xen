@@ -1,14 +1,14 @@
 # Native compiler benchmark: 1,000 updates of 10,000 structs in a list.
 struct Body {
-    x: float = 0.0,
-    y: float = 0.0,
-    rotation: float = 0.0,
-    vx: float = 1.0,
-    vy: float = 2.0,
-    spin: float = 0.5
+    x: f64 = 0.0,
+    y: f64 = 0.0,
+    rotation: f64 = 0.0,
+    vx: f64 = 1.0,
+    vy: f64 = 2.0,
+    spin: f64 = 0.5
 }
 
-function step(body: Body, delta: float) -> Body {
+function step(body: Body, delta: f64) -> Body {
     return {
         x: body.x + body.vx * delta,
         y: body.y + body.vy * delta,

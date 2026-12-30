@@ -256,7 +256,8 @@ pub fn typo_suggestion(source: &str, message: &str) -> Option<(String, String)> 
         .split(|character: char| !(character.is_ascii_alphanumeric() || character == '_'))
         .filter(|word| !word.is_empty())
         .map(str::to_owned)
-        .chain(["string", "i32", "i64", "float", "bool", "bytes", "null"].map(str::to_owned))
+        .chain(["string", "char", "bool", "bytes", "null"].map(str::to_owned))
+        .chain(super::syntax::NUMBER_TYPES.iter().map(|(name, _)| (*name).to_owned()))
         .collect();
     candidates.sort();
     candidates.dedup();
@@ -436,7 +437,7 @@ pub fn diagnostic_help(message: &str) -> Option<(&'static str, Option<&'static s
     } else if message == "arithmetic operands require integers" {
         Some((
             "arithmetic operators need numeric operands of compatible types",
-            Some("check that both sides are `i32`, `i64`, or `float` values"),
+            Some("check that both sides are numbers of the same type, such as two `i32` or two `f64` values"),
         ))
     } else if message == "comparison operands must have the same type" {
         Some((
@@ -605,7 +606,7 @@ pub fn diagnostic_help(message: &str) -> Option<(&'static str, Option<&'static s
     } else if message == "unary `-` requires an integer" {
         Some((
             "unary minus can only be applied to a numeric value",
-            Some("use an `i32`, `i64`, or `float` value after `-`"),
+            Some("use a number that can be below zero after `-`, such as an `i32` or an `f64`"),
         ))
     } else if message == "integer overflow" {
         Some((

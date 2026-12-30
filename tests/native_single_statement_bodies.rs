@@ -30,7 +30,7 @@ fn run(source: &str) -> String {
 #[test]
 fn one_statement_is_a_body() {
     let output = run(r#"
-function absolute(value: float) -> float {
+function absolute(value: f64) -> f64 {
     if (value < 0.0) return -value;
     return value;
 }

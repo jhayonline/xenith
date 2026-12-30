@@ -476,7 +476,7 @@ impl Writer<'_> {
         });
         let element = |index: usize| Expr::Index {
             base: Box::new(Expr::Name(temporary.clone())),
-            index: Box::new(Expr::Int(index as i64, Type::I32, false)),
+            index: Box::new(Expr::Int(index as i128, Type::I32, false)),
             span: call.span,
         };
         let first = usize::from(call.mutating.returns_value);

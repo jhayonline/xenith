@@ -228,7 +228,7 @@ fn check_with_stats(
     previous: Option<&TypedProgram>,
 ) -> Result<(TypedProgram, usize), Vec<LocatedDiagnostic>> {
     let mut errors = vec![];
-    WIDENED_LITERALS.with(|widened| widened.borrow_mut().clear());
+    TYPED_LITERALS.with(|typed| typed.borrow_mut().clear());
     super::hints::clear();
     JSON_ENCODE_CALLS.with(|calls| calls.borrow_mut().clear());
     ANONYMOUS_STRUCTS.with(|structs| structs.borrow_mut().clear());
@@ -897,9 +897,10 @@ fn specialization_key(types: &[Type]) -> String {
 
 fn type_key(ty: &Type) -> String {
     match ty {
-        Type::I32 => "i32".into(),
-        Type::I64 => "i64".into(),
-        Type::Float => "float".into(),
+        ty if ty.scalar_name().is_some() => ty.scalar_name().unwrap_or_default().into(),
+        Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::I128 => unreachable!("a number has a name"),
+        Type::U8 | Type::U16 | Type::U32 | Type::U64 | Type::U128 => unreachable!("a number has a name"),
+        Type::F32 | Type::F64 | Type::Char => unreachable!("a number has a name"),
         Type::Bool => "bool".into(),
         Type::Null => "null".into(),
         Type::String => "string".into(),
@@ -1020,7 +1021,10 @@ fn callback_collection_supported(ty: &Type, layouts: &HashMap<String, StructLayo
                     .iter()
                     .try_fold(0usize, |sum, (_, field)| Some(sum + lanes(field, layouts)?))
             }),
-            Type::Float | Type::Null | Type::Generic(_) => None,
+            // The builtins that call back are made for these lanes. A list of another
+            // number is gone through by a loop that the compiler writes.
+            Type::I8 | Type::I16 | Type::I128 | Type::U8 | Type::U16 | Type::U32 | Type::U64 | Type::U128 => None,
+            Type::F32 | Type::F64 | Type::Char | Type::Null | Type::Generic(_) => None,
         }
     }
     lanes(ty, layouts).is_some_and(|count| count > 0 && count <= 8)
@@ -1139,8 +1143,7 @@ fn infer_generic_expr(
 ) -> Option<Type> {
     match expr {
         Expr::Located(inner, _) => infer_generic_expr(inner, env, signatures),
-        Expr::Int(_, ty, _) => Some(ty.clone()),
-        Expr::Float(_) => Some(Type::Float),
+        Expr::Int(_, ty, _) | Expr::Float(_, ty, _) => Some(ty.clone()),
         Expr::Bool(_) => Some(Type::Bool),
         Expr::Null => Some(Type::Null),
         Expr::String(_) | Expr::Interpolated(_, _) => Some(Type::String),
@@ -2379,7 +2382,7 @@ fn layouts(program: &Program, errors: &mut Vec<Diagnostic>) -> HashMap<String, S
 
 /// The types that an `Option` is often made of without anyone writing it, as in `Some(3)`.
 fn simple_types() -> Vec<Type> {
-    let mut types = vec![Type::I32, Type::I64, Type::Float, Type::Bool, Type::String, Type::Bytes, Type::Null];
+    let mut types = vec![Type::I32, Type::I64, Type::F64, Type::Bool, Type::String, Type::Bytes, Type::Null];
     types.extend(types.clone().into_iter().map(|ty| Type::List(Box::new(ty))));
     types.push(Type::Map(Box::new(Type::String), Box::new(Type::String)));
     types
@@ -2427,7 +2430,7 @@ fn abi_lanes(ty: &Type, layouts: &HashMap<String, StructLayout>) -> usize {
 /// validate_layout reports, ends the count instead of recursing forever.
 fn abi_lanes_within(ty: &Type, layouts: &HashMap<String, StructLayout>, visiting: &mut Vec<String>) -> usize {
     match ty {
-        Type::String | Type::Function(_, _) => 2,
+        Type::String | Type::Function(_, _) | Type::I128 | Type::U128 => 2,
         Type::Tuple(items) => items
             .iter()
             .map(|item| abi_lanes_within(item, layouts, visiting))
@@ -2514,6 +2517,7 @@ fn host_functions() -> Vec<(&'static str, Vec<Type>, Type)> {
         ("bytes", vec![Type::String], Type::Bytes),
         ("host_text_from_bytes", vec![Type::Bytes], Type::Tuple(vec![Type::String, Type::Bool])),
         ("host_text_contains", vec![Type::String, Type::String], Type::Bool),
+        ("host_text_chars", vec![Type::String], list(Type::Char)),
         ("host_text_index_of", vec![Type::String, Type::String, Type::I32], Type::I32),
         ("host_text_split", vec![Type::String, Type::String], list(Type::String)),
         ("host_text_join", vec![list(Type::String), Type::String], Type::String),
@@ -2525,14 +2529,14 @@ fn host_functions() -> Vec<(&'static str, Vec<Type>, Type)> {
         ("host_text_upper", vec![Type::String], Type::String),
         ("host_text_replace", vec![Type::String, Type::String, Type::String], Type::String),
         ("host_text_parse_i64", vec![Type::String], Type::Tuple(vec![Type::I64, Type::Bool])),
-        ("host_text_parse_float", vec![Type::String], Type::Tuple(vec![Type::Float, Type::Bool])),
+        ("host_text_parse_float", vec![Type::String], Type::Tuple(vec![Type::F64, Type::Bool])),
         ("host_bytes_add", vec![Type::Bytes, Type::Bytes], Type::Bytes),
         ("host_bytes_from_list", vec![list(Type::I32)], Type::Bytes),
         ("host_bytes_index_of", vec![Type::Bytes, Type::Bytes, Type::I32], Type::I32),
         ("host_bytes_of_i64", vec![Type::I64, Type::I32, Type::Bool], Type::Bytes),
         ("host_bytes_to_i64", vec![Type::Bytes, Type::I32, Type::I32, Type::Bool], Type::I64),
-        ("host_bytes_of_float", vec![Type::Float, Type::Bool], Type::Bytes),
-        ("host_bytes_to_float", vec![Type::Bytes, Type::I32, Type::I32, Type::Bool], Type::Float),
+        ("host_bytes_of_float", vec![Type::F64, Type::Bool], Type::Bytes),
+        ("host_bytes_to_float", vec![Type::Bytes, Type::I32, Type::I32, Type::Bool], Type::F64),
         ("host_db_column_name", vec![Type::I64, Type::I32], Type::String),
         ("host_db_row", vec![Type::I64], list(Type::Named(generics::applied("Option", &[Type::String])))),
         ("host_task_spawn", vec![Type::Function(vec![], Box::new(Type::Null))], Type::I64),
@@ -2609,7 +2613,7 @@ fn host_functions() -> Vec<(&'static str, Vec<Type>, Type)> {
             Type::Tuple(vec![Type::I64, Type::I32]),
         ),
         ("host_decimal_text", vec![Type::I64, Type::I32, Type::I32], Type::String),
-        ("host_decimal_float", vec![Type::I64, Type::I32], Type::Float),
+        ("host_decimal_float", vec![Type::I64, Type::I32], Type::F64),
         ("host_date_read", vec![Type::String], Type::Tuple(vec![Type::I64, Type::Bool])),
         ("host_date_parts", vec![Type::I64], Type::Tuple(vec![Type::I32; 7])),
         ("host_date_text", vec![Type::I64], Type::String),
@@ -2638,7 +2642,9 @@ fn json_host_functions() -> Vec<(&'static str, Vec<Type>, Type)> {
         ("host_json_text", place(), Type::String),
         ("host_json_i32", place(), Type::I32),
         ("host_json_i64", place(), Type::I64),
-        ("host_json_float", place(), Type::Float),
+        ("host_json_i128", place(), Type::I128),
+        ("host_json_u128", place(), Type::U128),
+        ("host_json_float", place(), Type::F64),
         ("host_json_bool", place(), Type::Bool),
         ("host_json_null", place(), Type::Null),
         ("host_json_is_null", vec![Type::Bytes, Type::I64], Type::Bool),
@@ -2651,6 +2657,7 @@ fn json_host_functions() -> Vec<(&'static str, Vec<Type>, Type)> {
         ("host_json_unknown", with(place(), vec![Type::String]), Type::Null),
         ("host_json_word", place(), Type::String),
         ("host_json_misfit", with(place(), vec![Type::String]), Type::Null),
+        ("host_json_outside", with(place(), vec![Type::String]), Type::Null),
     ]
 }
 
@@ -2803,7 +2810,7 @@ fn signatures(
         ),
         (
             "db_bind_float",
-            vec![Type::I64, Type::I32, Type::Float],
+            vec![Type::I64, Type::I32, Type::F64],
             Type::Null,
         ),
         (
@@ -2819,7 +2826,7 @@ fn signatures(
         ("db_bind_null", vec![Type::I64, Type::I32], Type::Null),
         ("db_step", vec![Type::I64], Type::Bool),
         ("db_column_i64", vec![Type::I64, Type::I32], Type::I64),
-        ("db_column_float", vec![Type::I64, Type::I32], Type::Float),
+        ("db_column_float", vec![Type::I64, Type::I32], Type::F64),
         ("db_column_string", vec![Type::I64, Type::I32], Type::String),
         ("db_column_is_null", vec![Type::I64, Type::I32], Type::Bool),
         ("db_column_count", vec![Type::I64], Type::I32),
@@ -3052,11 +3059,11 @@ fn signatures(
         (
             "json_float",
             vec![Type::String],
-            Type::Tuple(vec![Type::Float, Type::String]),
+            Type::Tuple(vec![Type::F64, Type::String]),
         ),
         (
             "json_float_text",
-            vec![Type::Float],
+            vec![Type::F64],
             Type::Tuple(vec![Type::String, Type::String]),
         ),
         (
@@ -3130,14 +3137,12 @@ fn signatures(
     signatures
 }
 
-/// The type that `i32(x)`, `i64(x)` or `float(x)` converts to.
+/// The type that `i32(x)`, `u8(x)`, `f64(x)`, `char(x)` and the like convert to.
 pub(super) fn conversion(name: &str) -> Option<Type> {
-    match name {
-        "i32" => Some(Type::I32),
-        "i64" => Some(Type::I64),
-        "float" => Some(Type::Float),
-        _ => None,
+    if name == "char" {
+        return Some(Type::Char);
     }
+    Type::number(name)
 }
 
 /// Keeps the type found for a name that was written without one, for an editor to show.
@@ -3880,8 +3885,7 @@ fn expr(
             }
             ty
         }
-        Expr::Int(_, ty, _) => Some(ty.clone()),
-        Expr::Float(_) => Some(Type::Float),
+        Expr::Int(_, ty, _) | Expr::Float(_, ty, _) => Some(ty.clone()),
         Expr::Bool(_) => Some(Type::Bool),
         Expr::Null => Some(Type::Null),
         Expr::Tuple(elements) => Some(Type::Tuple(
@@ -3906,11 +3910,12 @@ fn expr(
                         }
                     }
                     if let Some(ty) = ty
-                        && !matches!(ty, Type::String | Type::I32 | Type::I64 | Type::Float | Type::Bool)
+                        && !matches!(ty, Type::String | Type::Bool | Type::Char)
+                        && !ty.is_number()
                     {
                         errors.push(Diagnostic {
                             message: format!(
-                                "cannot interpolate a value of type `{}`: interpolation takes string, i32, i64, float and bool values, and types with a `to_text` function",
+                                "cannot interpolate a value of type `{}`: interpolation takes string, char, number and bool values, and types with a `to_text` function",
                                 super::analyzer::display_type(&ty)
                             ),
                             span: expression_span(inner),
@@ -3974,10 +3979,8 @@ fn expr(
         }
         Expr::Block(_) => unreachable!("only closures have blocks"),
         Expr::List(elements, _) => {
-            let inferred: Vec<_> = elements
-                .iter()
-                .map(|element| expr(element, names, signatures, layouts, errors))
-                .collect();
+            let parts: Vec<&Expr> = elements.iter().collect();
+            let inferred = part_types(&parts, names, signatures, layouts, errors);
             let first = inferred.first().cloned().flatten();
             if first.is_none() {
                 errors.push(Diagnostic {
@@ -4002,10 +4005,8 @@ fn expr(
                     None => expr(key, names, signatures, layouts, errors),
                 })
                 .collect();
-            let values: Vec<_> = pairs
-                .iter()
-                .map(|(_, value)| expr(value, names, signatures, layouts, errors))
-                .collect();
+            let parts: Vec<&Expr> = pairs.iter().map(|(_, value)| value).collect();
+            let values = part_types(&parts, names, signatures, layouts, errors);
             let key = keys.first().cloned().flatten();
             let value = values.first().cloned().flatten();
             if key.is_none() || value.is_none() {
@@ -4082,7 +4083,15 @@ fn expr(
         Expr::Match { subject, arms } => match_type(subject, arms, None, names, signatures, layouts, errors),
         Expr::Neg(value) => {
             let ty = expr(value, names, signatures, layouts, errors);
-            if !matches!(ty, Some(Type::I32 | Type::I64 | Type::Float)) {
+            if let Some(unsigned) = ty.as_ref().filter(|ty| ty.is_integer() && !ty.is_signed()) {
+                errors.push(Diagnostic {
+                    message: format!(
+                        "unary `-` on a `{}`, which has no values below zero",
+                        super::analyzer::display_type(unsigned)
+                    ),
+                    span: None,
+                });
+            } else if !ty.as_ref().is_some_and(Type::is_number) {
                 errors.push(Diagnostic {
                     message: "unary `-` requires an integer".into(),
                     span: None,
@@ -4247,10 +4256,27 @@ fn expr(
                     });
                     return Some(target);
                 }
-                let argument_type = expr(&arguments[0], names, signatures, layouts, errors);
-                if !matches!(argument_type, Some(Type::I32 | Type::I64 | Type::Float)) {
+                // A literal is the type it converts to, or it is an error here and not later.
+                let argument_type = if target.is_integer() && flexible_integer(&arguments[0]) {
+                    expect_type(&arguments[0], Some(&target), names, signatures, layouts, errors)
+                } else {
+                    expr(&arguments[0], names, signatures, layouts, errors)
+                };
+                let given = argument_type.as_ref();
+                // A `char` is the number of its character, and only a whole number is one.
+                let takes = match &target {
+                    Type::Char => given.is_some_and(|ty| ty.is_integer() || *ty == Type::Char),
+                    target if target.is_integer() => given.is_some_and(|ty| ty.is_number() || *ty == Type::Char),
+                    _ => given.is_some_and(Type::is_number),
+                };
+                if !takes && given.is_some() {
+                    let expects = match &target {
+                        Type::Char => "a whole number",
+                        target if target.is_integer() => "a number or a char",
+                        _ => "a number",
+                    };
                     errors.push(Diagnostic {
-                        message: format!("{name} conversion expects i32, i64 or float"),
+                        message: format!("{name} conversion expects {expects}"),
                         span: None,
                     });
                 }
@@ -4665,7 +4691,12 @@ fn expr(
                         return Some(Type::Bool);
                     }
                     let map_type = expr(&arguments[0], names, signatures, layouts, errors);
-                    let key_type = expr(&arguments[1], names, signatures, layouts, errors);
+                    // A plain number that is looked for is of the type of the elements.
+                    let wanted = match &map_type {
+                        Some(Type::List(element)) => Some((**element).clone()),
+                        _ => None,
+                    };
+                    let key_type = expect_type(&arguments[1], wanted.as_ref(), names, signatures, layouts, errors);
                     if let Some(Type::List(element)) = map_type.clone() {
                         if key_type != Some(*element.clone()) {
                             errors.push(Diagnostic {
@@ -4676,6 +4707,8 @@ fn expr(
                         if !scalar_collection_supported(&element, layouts)
                             && !map_collection_supported(&element, layouts)
                             && *element != Type::String
+                            && *element != Type::Char
+                            && !element.is_integer()
                         {
                             errors.push(Diagnostic { message: "contains supports scalar lists and struct or enum elements with at most eight managed lanes".into(), span: None });
                         }
@@ -4910,7 +4943,7 @@ fn expr(
             let (left, right) = operand_types(left, right, names, signatures, layouts, errors);
             if left != right {
                 errors.push(Diagnostic {
-                    message: "comparison operands must have same type".into(),
+                    message: format!("comparison operands must have same type{}", mixed_numbers(&left, &right)),
                     span: None,
                 });
             } else if let Some((function, _)) =
@@ -4926,7 +4959,7 @@ fn expr(
                     span: None,
                 });
             } else if !matches!(operator.as_str(), "==" | "!=")
-                && !matches!(left, Some(Type::I32 | Type::I64 | Type::Float))
+                && !left.as_ref().is_some_and(|ty| ty.is_number() || *ty == Type::Char)
             {
                 errors.push(Diagnostic {
                     message: "ordering comparisons require integer operands".into(),
@@ -4961,15 +4994,15 @@ fn expr(
             }
             if left_type != right_type {
                 errors.push(Diagnostic {
-                    message: "numeric operands must have same type".into(),
+                    message: format!("numeric operands must have same type{}", mixed_numbers(&left_type, &right_type)),
                     span: Some(*operator_span),
                 });
-            } else if !matches!(left_type, Some(Type::I32 | Type::I64 | Type::Float)) {
+            } else if !left_type.as_ref().is_some_and(Type::is_number) {
                 errors.push(Diagnostic {
                     message: "arithmetic operands require integers".into(),
                     span: Some(*operator_span),
                 });
-            } else if *operator == '/' && matches!(unlocated(right), Expr::Int(0, ..)) {
+            } else if *operator == '/' && matches!(unlocated(right), Expr::Int(0, ty, _) if ty.is_integer()) {
                 errors.push(Diagnostic {
                     message: "division by zero".into(),
                     span: Some(*operator_span),
@@ -4986,38 +5019,157 @@ fn expr(
 }
 
 thread_local! {
-    /// Unsuffixed integer literals the checker typed as `i64` because their
-    /// context required it, by node address. check_with_stats writes `i64`
-    /// into exactly these nodes once checking succeeds, so codegen emits each
-    /// literal at the type it was checked as.
-    static WIDENED_LITERALS: std::cell::RefCell<HashSet<usize>> =
-        std::cell::RefCell::new(HashSet::new());
+    /// Unsuffixed number literals that the checker gave another type than the parser did,
+    /// because their place needs it, by node address. check_with_stats writes the type
+    /// into exactly these nodes once checking succeeds, so codegen emits each literal at
+    /// the type it was checked as.
+    static TYPED_LITERALS: std::cell::RefCell<HashMap<usize, Type>> =
+        std::cell::RefCell::new(HashMap::new());
 }
 
 /// An expression built only from unsuffixed integer literals, such as `5`,
 /// `-1` or `2 * 3`. Its integer type can come from where it is used.
 fn flexible_integer(expression: &Expr) -> bool {
     match unlocated(expression) {
-        Expr::Int(_, Type::I32, false) => true,
+        Expr::Int(_, ty, false) => ty.is_integer(),
         Expr::Neg(inner) => flexible_integer(inner),
         Expr::Binary(left, _, right, _) => flexible_integer(left) && flexible_integer(right),
         _ => false,
     }
 }
 
-fn widen_literals(expression: &Expr) {
+/// The same for numbers written with a `.` and no suffix, such as `0.5` or `-1.0 * 2.0`.
+fn flexible_float(expression: &Expr) -> bool {
     match unlocated(expression) {
-        literal @ Expr::Int(..) => {
-            WIDENED_LITERALS.with(|widened| {
-                widened.borrow_mut().insert(literal as *const Expr as usize)
-            });
+        Expr::Float(_, _, false) => true,
+        Expr::Neg(inner) => flexible_float(inner),
+        Expr::Binary(left, _, right, _) => flexible_float(left) && flexible_float(right),
+        _ => false,
+    }
+}
+
+/// Whether the literals of `expression` take the type `expected` from their place.
+fn takes_type(expression: &Expr, expected: &Type) -> bool {
+    expected.is_integer() && flexible_integer(expression) || expected.is_float() && flexible_float(expression)
+}
+
+/// The integer type that the unsuffixed literals of `expression` have when nothing around
+/// them asks for one: an `i32`, or the first larger type that holds them all.
+fn natural_integer(expression: &Expr) -> Type {
+    match unlocated(expression) {
+        Expr::Int(_, ty, _) => ty.clone(),
+        Expr::Neg(inner) => natural_integer(inner),
+        Expr::Binary(left, _, right, _) => larger_integer(natural_integer(left), natural_integer(right)),
+        _ => Type::I32,
+    }
+}
+
+/// The one of two types of plain literals that holds the values of the other.
+fn larger_integer(left: Type, right: Type) -> Type {
+    const BY_SIZE: [Type; 4] = [Type::I32, Type::I64, Type::I128, Type::U128];
+    let size = |ty: &Type| BY_SIZE.iter().position(|other| other == ty).unwrap_or(0);
+    if size(&left) >= size(&right) { left } else { right }
+}
+
+/// Gives the literals of `expression` the type `ty`. One that the type can't hold is an
+/// error here, where it is written, and not when the program runs.
+fn type_literals(expression: &Expr, ty: &Type, errors: &mut Vec<Diagnostic>) {
+    match unlocated(expression) {
+        literal @ Expr::Int(value, written, _) => {
+            if !literal_fits(*value, written, ty) {
+                let shown = if *written == Type::U128 { (*value as u128).to_string() } else { value.to_string() };
+                errors.push(Diagnostic {
+                    message: format!(
+                        "`{shown}` does not fit in `{}`, which holds {}",
+                        super::analyzer::display_type(ty),
+                        range_of(ty)
+                    ),
+                    span: expression_span(expression),
+                });
+            }
+            TYPED_LITERALS.with(|typed| typed.borrow_mut().insert(literal as *const Expr as usize, ty.clone()));
         }
-        Expr::Neg(inner) => widen_literals(inner),
-        Expr::Binary(left, _, right, _) => {
-            widen_literals(left);
-            widen_literals(right);
+        literal @ Expr::Float(value, _, _) => {
+            if *ty == Type::F32 && value.is_finite() && !(*value as f32).is_finite() {
+                errors.push(Diagnostic {
+                    message: format!("`{value}` does not fit in `f32`"),
+                    span: expression_span(expression),
+                });
+            }
+            TYPED_LITERALS.with(|typed| typed.borrow_mut().insert(literal as *const Expr as usize, ty.clone()));
+        }
+        Expr::Neg(inner) => {
+            let before = errors.len();
+            type_literals(inner, ty, errors);
+            if errors.len() == before && constant_negation_overflows(inner, Some(ty)) {
+                errors.push(Diagnostic { message: "integer overflow".into(), span: expression_span(expression) });
+            }
+        }
+        Expr::Binary(left, operator, right, span) => {
+            let before = errors.len();
+            type_literals(left, ty, errors);
+            type_literals(right, ty, errors);
+            if errors.len() != before {
+                return;
+            }
+            let by_zero = *operator == '/' && matches!(unlocated(right), Expr::Int(0, ..)) && ty.is_integer();
+            if by_zero {
+                errors.push(Diagnostic { message: "division by zero".into(), span: Some(*span) });
+            } else if constant_arithmetic_overflows(left, *operator, right, Some(ty)) {
+                errors.push(Diagnostic { message: "integer overflow".into(), span: Some(*span) });
+            }
         }
         _ => {}
+    }
+}
+
+/// The types of the elements of a list, or of the values of a map. The plain numbers among
+/// them are of the type of the first one that says its own, so `[1u8, 2, 3]` is a `list<u8>`.
+fn part_types(
+    parts: &[&Expr],
+    names: &HashMap<String, (Type, bool)>,
+    signatures: &HashMap<String, FunctionSignature>,
+    layouts: &HashMap<String, StructLayout>,
+    errors: &mut Vec<Diagnostic>,
+) -> Vec<Option<Type>> {
+    let plain = |part: &Expr| flexible_integer(part) || flexible_float(part);
+    let leading = parts.iter().position(|part| !plain(part));
+    let said = leading.and_then(|index| expr(parts[index], names, signatures, layouts, errors));
+    let mut types: Vec<Option<Type>> = Vec::with_capacity(parts.len());
+    for (index, part) in parts.iter().enumerate() {
+        types.push(if Some(index) == leading {
+            said.clone()
+        } else if plain(part) && said.is_some() {
+            expect_type(part, said.as_ref(), names, signatures, layouts, errors)
+        } else if plain(part) && index > 0 {
+            // All of them are plain, and so of the type of the first.
+            let first = types[0].clone();
+            expect_type(part, first.as_ref(), names, signatures, layouts, errors)
+        } else {
+            expr(part, names, signatures, layouts, errors)
+        });
+    }
+    types
+}
+
+/// What to say after "must have same type" about two numbers of different types, which
+/// never mix: `: this has a `u8` and an `i32`, so convert one, as in `i32(value)``.
+fn mixed_numbers(left: &Option<Type>, right: &Option<Type>) -> String {
+    let scalar = |ty: &Type| ty.is_number() || *ty == Type::Char;
+    match (left, right) {
+        (Some(left), Some(right)) if scalar(left) && scalar(right) => {
+            let (left, right) = (super::analyzer::display_type(left), super::analyzer::display_type(right));
+            format!(": one is `{left}` and the other `{right}`, so convert one of them, as in `{right}(value)`")
+        }
+        _ => String::new(),
+    }
+}
+
+/// The values of an integer type, for a message: `0 to 255`.
+fn range_of(ty: &Type) -> String {
+    match ty.limits() {
+        Some((least, most)) => format!("{least} to {most}"),
+        None => "no whole numbers".into(),
     }
 }
 
@@ -5045,9 +5197,9 @@ fn expect_type(
         }
         return ty;
     }
-    if expected == Some(&Type::I64) && flexible_integer(expression) {
-        widen_literals(expression);
-        return Some(Type::I64);
+    if let Some(expected) = expected.filter(|expected| takes_type(expression, expected)) {
+        type_literals(expression, expected, errors);
+        return Some(expected.clone());
     }
     if let node @ Expr::Call { name, type_arguments, arguments, .. } = unlocated(expression)
         && type_arguments.is_empty()
@@ -5960,7 +6112,15 @@ fn operand_types(
     layouts: &HashMap<String, StructLayout>,
     errors: &mut Vec<Diagnostic>,
 ) -> (Option<Type>, Option<Type>) {
-    if flexible_integer(left) && !flexible_integer(right) {
+    if flexible_integer(left) && flexible_integer(right) {
+        // Nothing says what they are, so they are the smallest type that holds them both.
+        let ty = larger_integer(natural_integer(left), natural_integer(right));
+        type_literals(left, &ty, errors);
+        type_literals(right, &ty, errors);
+        return (Some(ty.clone()), Some(ty));
+    }
+    let literal = |expression: &Expr| flexible_integer(expression) || flexible_float(expression);
+    if literal(left) && !literal(right) {
         let right_type = expr(right, names, signatures, layouts, errors);
         let left_type = expect_type(left, right_type.as_ref(), names, signatures, layouts, errors);
         (left_type, right_type)
@@ -6144,7 +6304,7 @@ fn fill_struct_defaults(
 fn constant_default(expression: &Expr, variants: &HashSet<String>) -> bool {
     let constant = |expression: &Expr| constant_default(expression, variants);
     match unlocated(expression) {
-        Expr::Int(..) | Expr::Float(_) | Expr::Bool(_) | Expr::String(_) | Expr::Null => true,
+        Expr::Int(..) | Expr::Float(..) | Expr::Bool(_) | Expr::String(_) | Expr::Null => true,
         Expr::Name(name) => variants.contains(name),
         Expr::Call { name, arguments, .. } => {
             variants.contains(name) && arguments.iter().all(constant)
@@ -6198,7 +6358,10 @@ fn json_encodable(
     visiting: &mut Vec<String>,
 ) -> Result<(), String> {
     match ty {
-        Type::I32 | Type::I64 | Type::Float | Type::Bool | Type::Null | Type::String => Ok(()),
+        Type::Bool | Type::Null | Type::String | Type::Char => Ok(()),
+        ty if ty.is_number() => Ok(()),
+        Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::I128 => unreachable!("a number"),
+        Type::U8 | Type::U16 | Type::U32 | Type::U64 | Type::U128 | Type::F32 | Type::F64 => unreachable!("a number"),
         Type::Bytes => Err("bytes have no JSON form".into()),
         Type::Function(_, _) => Err("functions have no JSON form".into()),
         Type::Task(_) => Err("a task has no JSON form: `await` its result first".into()),
@@ -6251,7 +6414,8 @@ fn fields_type() -> Type {
 fn fields_decodable(ty: &Type, layouts: &HashMap<String, StructLayout>) -> Result<(), String> {
     fn one(ty: &Type, layouts: &HashMap<String, StructLayout>) -> bool {
         match ty {
-            Type::I32 | Type::I64 | Type::Float | Type::Bool | Type::String => true,
+            Type::Bool | Type::String | Type::Char => true,
+            ty if ty.is_number() => true,
             Type::Named(name) => layouts
                 .get(name)
                 .and_then(|layout| layout.variants.as_ref())
@@ -6407,9 +6571,10 @@ fn encoder_name(ty: &Type) -> String {
 /// Type syntax that parses back to `ty`.
 fn type_source(ty: &Type) -> String {
     match ty {
-        Type::I32 => "i32".into(),
-        Type::I64 => "i64".into(),
-        Type::Float => "float".into(),
+        ty if ty.scalar_name().is_some() => ty.scalar_name().unwrap_or_default().into(),
+        Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::I128 => unreachable!("a number has a name"),
+        Type::U8 | Type::U16 | Type::U32 | Type::U64 | Type::U128 => unreachable!("a number has a name"),
+        Type::F32 | Type::F64 | Type::Char => unreachable!("a number has a name"),
         Type::Bool => "bool".into(),
         Type::Null => "null".into(),
         Type::String => "string".into(),
@@ -6437,9 +6602,13 @@ fn encoder_source(ty: &Type, layouts: &HashMap<String, StructLayout>) -> String 
     let name = encoder_name(ty);
     let parameter = type_source(ty);
     let body = match ty {
-        Type::I32 | Type::I64 | Type::Float | Type::Bool => "    return \"{__value}\";".to_string(),
+        Type::Bool => "    return \"{__value}\";".to_string(),
+        ty if ty.is_number() => "    return \"{__value}\";".to_string(),
+        Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::I128 => unreachable!("a number"),
+        Type::U8 | Type::U16 | Type::U32 | Type::U64 | Type::U128 | Type::F32 | Type::F64 => unreachable!("a number"),
         Type::Null => "    return \"null\";".to_string(),
         Type::String => "    return json_escape(__value);".to_string(),
+        Type::Char => "    return json_escape(\"{__value}\");".to_string(),
         Type::List(element) => format!(
             "    let mut __out: string = \"[\";\n    for (__item in __value) __out = __out + (len(__out) == 1 ? \"\" : \",\") + {}(__item);\n    __out = __out + \"]\";\n    return __out;",
             encoder_name(element)
@@ -6587,7 +6756,20 @@ fn decoder_source(
     let body = match ty {
         Type::I32 => scalar("i32"),
         Type::I64 => scalar("i64"),
-        Type::Float => scalar("float"),
+        Type::F64 => scalar("float"),
+        // A number that is too large for an `f32` is read as infinity, as a literal is.
+        Type::F32 => "    return f32(host_json_float(__text, __index, __at));".to_string(),
+        Type::I128 => scalar("i128"),
+        Type::U128 => scalar("u128"),
+        // An `i128` holds every value of the smaller ones, so it is read as one and then narrowed.
+        Type::I8 | Type::I16 | Type::U8 | Type::U16 | Type::U32 | Type::U64 => {
+            let (least, most) = ty.limits().expect("an integer");
+            let article = if ty.is_signed() { "an" } else { "a" };
+            format!(
+                "    let __number = host_json_i128(__text, __index, __at);\n    if (__number < {least}i128 || __number > {most}i128) host_json_outside(__text, __index, __at, \"{article} {shown}\");\n    return {shown}(__number);"
+            )
+        }
+        Type::Char => "    let __one = host_text_chars(host_json_text(__text, __index, __at));\n    if (len(__one) != 1) host_json_misfit(__text, __index, __at, \"single character\");\n    return __one[0];".to_string(),
         Type::Bool => scalar("bool"),
         Type::String => scalar("text"),
         Type::Null => scalar("null"),
@@ -6736,7 +6918,7 @@ fn encoder_types(ty: &Type, layouts: &HashMap<String, StructLayout>, unwraps: bo
 /// What checking decided about individual nodes, by address: literals that
 /// became i64, bare enum variants, unnamed struct literals, and indexes into tuples.
 struct Rewrites {
-    widened: HashSet<usize>,
+    typed: HashMap<usize, Type>,
     variants: HashMap<usize, String>,
     anonymous: HashMap<usize, String>,
     constants: HashMap<usize, String>,
@@ -6749,7 +6931,7 @@ struct Rewrites {
 impl Rewrites {
     fn take() -> Self {
         Self {
-            widened: WIDENED_LITERALS.with(|widened| std::mem::take(&mut *widened.borrow_mut())),
+            typed: TYPED_LITERALS.with(|typed| std::mem::take(&mut *typed.borrow_mut())),
             variants: CONTEXTUAL_VARIANTS.with(|variants| std::mem::take(&mut *variants.borrow_mut())),
             anonymous: ANONYMOUS_STRUCTS.with(|structs| std::mem::take(&mut *structs.borrow_mut())),
             constants: CONSTANT_USES.with(|uses| std::mem::take(&mut *uses.borrow_mut())),
@@ -6803,10 +6985,10 @@ fn apply_rewrite(expression: &mut Expr, rewrites: &Rewrites, defaults: &HashMap<
         }
         return;
     }
-    if let Expr::Int(_, ty, _) = expression
-        && rewrites.widened.contains(&address)
+    if let Expr::Int(_, ty, _) | Expr::Float(_, ty, _) = expression
+        && let Some(typed) = rewrites.typed.get(&address)
     {
-        *ty = Type::I64;
+        ty.clone_from(typed);
     }
     if let Some(enum_name) = rewrites.variants.get(&address) {
         let rewritten = match expression {
@@ -6914,9 +7096,9 @@ fn typed_literal(
     errors: &mut Vec<Diagnostic>,
 ) -> Option<Type> {
     match (annotation, unlocated(value)) {
-        (Some(Type::I64), _) if flexible_integer(value) => {
-            widen_literals(value);
-            Some(Type::I64)
+        (Some(annotation), _) if takes_type(value, annotation) => {
+            type_literals(value, annotation, errors);
+            Some(annotation.clone())
         }
         (Some(Type::List(element)), Expr::List(elements, _)) if elements.is_empty() => {
             Some(Type::List(element.clone()))
@@ -7178,43 +7360,32 @@ fn constant_arithmetic_overflows(
     let (Expr::Int(left, ..), Expr::Int(right, ..)) = (unlocated(left), unlocated(right)) else {
         return false;
     };
-    match ty {
-        Some(Type::I32) => {
-            let (Ok(left), Ok(right)) = (i32::try_from(*left), i32::try_from(*right)) else {
-                return true;
-            };
-            match operator {
-                '+' => left.checked_add(right),
-                '-' => left.checked_sub(right),
-                '*' => left.checked_mul(right),
-                '/' => left.checked_div(right),
-                _ => Some(left),
-            }
-            .is_none()
-        }
-        Some(Type::I64) => match operator {
-            '+' => left.checked_add(*right),
-            '-' => left.checked_sub(*right),
-            '*' => left.checked_mul(*right),
-            '/' => left.checked_div(*right),
-            _ => Some(*left),
-        }
-        .is_none(),
-        _ => false,
+    // What a `u128` above the largest `i128` does is found when the program runs.
+    let Some(ty) = ty.filter(|ty| ty.is_integer() && **ty != Type::U128) else {
+        return false;
+    };
+    let fits = |value: i128| literal_fits(value, &Type::I128, ty);
+    if !fits(*left) || !fits(*right) {
+        return true;
     }
+    let result = match operator {
+        '+' => left.checked_add(*right),
+        '-' => left.checked_sub(*right),
+        '*' => left.checked_mul(*right),
+        '/' => left.checked_div(*right),
+        _ => Some(*left),
+    };
+    !result.is_some_and(fits)
 }
 
 fn constant_negation_overflows(value: &Expr, ty: Option<&Type>) -> bool {
     let Expr::Int(value, ..) = unlocated(value) else {
         return false;
     };
-    match ty {
-        Some(Type::I32) => {
-            i32::try_from(*value).is_err() || (*value as i32).checked_neg().is_none()
-        }
-        Some(Type::I64) => value.checked_neg().is_none(),
-        _ => false,
-    }
+    let Some(ty) = ty.filter(|ty| ty.is_integer() && **ty != Type::U128) else {
+        return false;
+    };
+    !value.checked_neg().is_some_and(|negated| literal_fits(negated, &Type::I128, ty))
 }
 
 /// A position written in the source, or none for code the compiler made up, which sits

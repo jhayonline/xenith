@@ -33,7 +33,7 @@ enum Key {
 }
 
 struct Ball {
-    x: float,
+    x: f64,
     tag: string
 }
 

@@ -257,7 +257,7 @@ fn native_program_converts_integer_widths_explicitly() {
 fn integer_casts_reject_non_integer_and_wrong_arity() {
     assert_error(
         "fn main() -> i32 { return i32(true); }",
-        "expects i32, i64 or float",
+        "expects a number or a char",
     );
     assert_error(
         "fn main() -> i32 { return i64(1, 2); }",
@@ -399,9 +399,8 @@ fn parses_typed_function_and_call() {
 
 #[test]
 fn rejects_an_unsuffixed_literal_too_big_for_i32_where_i32_is_needed() {
-    // Too big for i32, an unsuffixed literal is an i64, which an i32 context
-    // rejects; an i64 context accepts it.
-    assert_error("fn main() -> i32 { return 2147483648; }", "found `i64`");
+    // An unsuffixed literal takes the type of its place, and has to be one of its values.
+    assert_error("fn main() -> i32 { return 2147483648; }", "`2147483648` does not fit in `i32`");
     assert!(check_source("fn main() -> i32 { let big: i64 = 2147483648; return 0; }").is_ok());
 }
 

@@ -23,7 +23,7 @@ grab { Body, spawn, lucky, grow } from "engine";
 
 struct Pair { body: Body, name: string }
 
-export function move(mut body: Body, step: float) -> null {
+export function move(mut body: Body, step: f64) -> null {
     body.x += step;
     body.y += lucky(2);
     if (body.x > 100.0) { panic("too far"); }
@@ -40,9 +40,9 @@ export function generic<T>(value: T) -> T { return value; }
 "#;
 
 const ENGINE: &str = r#"
-export struct Body { x: float, y: float, hits: i32, pad: i32 = 0 }
+export struct Body { x: f64, y: f64, hits: i32, pad: i32 = 0 }
 export external function spawn<T>(value: T) -> i32;
-export external function lucky(n: i32) -> float;
+export external function lucky(n: i32) -> f64;
 export external function grow(mut body: Body, by: i32) -> i32;
 "#;
 
@@ -109,7 +109,7 @@ fn a_program_can_load_a_library() {
         moving["parameters"],
         serde_json::json!([
             { "name": "body", "type": "Body", "mutable": true },
-            { "name": "step", "type": "float", "mutable": false },
+            { "name": "step", "type": "f64", "mutable": false },
         ])
     );
     assert_eq!(moving["result"], "null");

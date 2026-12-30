@@ -1,4 +1,4 @@
-//! `i32`, `i64` and `float` convert between numbers.
+//! `i32`, `i64` and `f64` convert between numbers.
 
 use std::{path::Path, process::Command};
 
@@ -9,10 +9,10 @@ function same<T>(value: T) -> T { return value; }
 function main() -> i32 {
     let n = 7;
     let wide = 5000000000i64;
-    echo("{float(n) / 2.0} {float(wide)} {float(1.5)} {i32(2.9)} {i32(-2.9)} {i64(10000000000.0)}");
-    let halves = [float(n), float(n + 1)];
-    let half = fn() -> float => float(n) * 0.5;
-    echo("{halves[1]} {half()} {same(float(n))} {i32(float(n) * 0.5)}");
+    echo("{f64(n) / 2.0} {f64(wide)} {f64(1.5)} {i32(2.9)} {i32(-2.9)} {i64(10000000000.0)}");
+    let halves = [f64(n), f64(n + 1)];
+    let half = fn() -> f64 => f64(n) * 0.5;
+    echo("{halves[1]} {half()} {same(f64(n))} {i32(f64(n) * 0.5)}");
     try { echo("{i32(3000000000.0)}"); } catch (problem) { echo(problem.message); }
     return 0;
 }
