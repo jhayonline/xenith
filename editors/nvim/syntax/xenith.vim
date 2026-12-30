@@ -34,7 +34,8 @@ syn keyword xenithInclude grab from export
 syn keyword xenithConversion as
 
 " --- Types ----------------------------------------------------------------
-syn keyword xenithType i32 i64 float string bytes bool list map tuple fn
+syn keyword xenithType i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64
+syn keyword xenithType char string bytes bool list map tuple fn
 " PascalCase is the convention for named structs and enums. Requiring a
 " lowercase letter keeps SCREAMING_SNAKE constants out of this group.
 syn match xenithUserType "\<\u\w*\l\w*\>"
@@ -50,8 +51,12 @@ syn keyword xenithNull null
 
 " Where two matches start at the same column Vim prefers the one defined last,
 " so the float rule must come second or it would lose `1` out of `1.5`.
-syn match xenithNumber "\<\d\+\>"
-syn match xenithFloat "\<\d\+\.\d*"
+" A number may end with its type, as in `255u8` or `1.5f32`.
+syn match xenithNumber "\<\d\+\%([iu]\%(8\|16\|32\|64\|128\)\)\?\>"
+syn match xenithNumber "\<0x\x\+\%([iu]\%(8\|16\|32\|64\|128\)\)\?\>"
+syn match xenithNumber "\<0b[01]\+\%([iu]\%(8\|16\|32\|64\|128\)\)\?\>"
+syn match xenithFloat "\<\d\+\%(f32\|f64\)\>"
+syn match xenithFloat "\<\d\+\.\d*\%(f32\|f64\)\?"
 
 " --- Built-ins ------------------------------------------------------------
 " --- Functions ------------------------------------------------------------
@@ -69,6 +74,8 @@ syn match xenithEscape contained "\\."
 
 syn region xenithString start=+"+ skip=+\\.+ end=+"+
       \ contains=xenithEscape,@Spell
+" A `char` is one character or one escape between single quotes: `'a'`, `'\n'`, `'\u{1F525}'`.
+syn match xenithCharacter "'\%(\\u{\x\+}\|\\.\|[^\\']\)'" contains=xenithEscape
 " In `raw("...")` every character stands for itself.
 syn region xenithRawString start=+\%(\%(\.\|::\)\@<!\<raw(\)\@<="+ end=+"+
 
@@ -108,6 +115,7 @@ hi def link xenithFunction      Function
 hi def link xenithFunctionCall  Function
 hi def link xenithMember        Identifier
 
+hi def link xenithCharacter     Character
 hi def link xenithString        String
 hi def link xenithRawString     String
 hi def link xenithEscape        SpecialChar

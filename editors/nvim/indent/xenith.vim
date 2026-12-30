@@ -28,7 +28,7 @@ function! s:StripTrailingComment(line) abort
   while l:index < strlen(a:line)
     let l:char = a:line[l:index]
     if l:quote !=# ''
-      if l:char ==# '\' && l:quote ==# '"' && !l:raw
+      if l:char ==# '\' && (l:quote ==# '"' || l:quote ==# "'") && !l:raw
         let l:result .= a:line[l:index : l:index + 1]
         let l:index += 2
         continue
@@ -36,10 +36,11 @@ function! s:StripTrailingComment(line) abort
       if l:char ==# l:quote
         let l:quote = ''
       endif
-    elseif l:char ==# '"' || l:char ==# '`'
+    elseif l:char ==# '"' || l:char ==# '`' || l:char ==# "'"
+      " The last is a `char`, such as '#' or '"'.
       let l:quote = l:char
       " In `raw("...")` a backslash stands for itself.
-      let l:raw = l:result =~# '\%(\.\|::\)\@<!\<raw($'
+      let l:raw = l:char ==# '"' && l:result =~# '\%(\.\|::\)\@<!\<raw($'
     elseif l:char ==# '#'
       break
     endif
