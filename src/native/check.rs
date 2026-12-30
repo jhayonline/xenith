@@ -4599,20 +4599,31 @@ fn expr(
                     return None;
                 }
                 let list_type = expr(&arguments[0], names, signatures, layouts, errors);
-                let initial_type = expr(&arguments[1], names, signatures, layouts, errors);
                 let callback_type = expr(&arguments[2], names, signatures, layouts, errors);
+                // A plain number to start with is of the type that the callback goes on with.
+                let wanted = match &callback_type {
+                    Some(Type::Function(parameters, _)) => parameters.first().cloned(),
+                    _ => None,
+                };
+                let initial_type = expect_type(&arguments[1], wanted.as_ref(), names, signatures, layouts, errors);
                 if let (
                     Some(Type::List(element)),
                     Some(initial),
                     Some(Type::Function(parameters, result)),
                 ) = (list_type, initial_type, callback_type)
                 {
-                    if !matches!(initial, Type::Bool | Type::I32 | Type::I64)
-                        || *element != initial
-                        || parameters != vec![initial.clone(), initial.clone()]
-                        || *result != initial
-                    {
-                        errors.push(Diagnostic { message: "reduce requires a list and matching bool, i32, or i64 accumulator callback types".into(), span: None });
+                    if parameters != vec![initial.clone(), (*element).clone()] || *result != initial {
+                        let (initial, element) =
+                            (super::analyzer::display_type(&initial), super::analyzer::display_type(&element));
+                        errors.push(Diagnostic {
+                            message: format!(
+                                "reduce callback must take what it has so far and an element, and return the same as it took: `fn({initial}, {element}) -> {initial}`"
+                            ),
+                            span: expression_span(&arguments[2]),
+                        });
+                    } else if !matches!(initial, Type::Bool | Type::I32 | Type::I64) || *element != initial {
+                        // Only these have a loop of their own in the runtime.
+                        remember_list_call(expression, "reduce", &element, &initial);
                     }
                     return Some(initial);
                 }
@@ -7139,6 +7150,12 @@ impl ListCall {
             }
             _ => ("i32".into(), "0", "if (__callback(__item)) return __out;\n        __out = __out + 1;", "-1"),
         };
+        if self.function == "reduce" {
+            return format!(
+                "function {}(__items: list<{element}>, __start: {result}, __callback: fn({result}, {element}) -> {result}) -> {result} {{\n    let mut __out: {result} = __start;\n    for (__item in __items) {{\n        __out = __callback(__out, __item);\n    }}\n    return __out;\n}}\n",
+                self.name(),
+            );
+        }
         format!(
             "function {}(__items: list<{element}>, __callback: fn({element}) -> {result}) -> {made} {{\n    let mut __out: {made} = {start};\n    for (__item in __items) {{\n        {step}\n    }}\n    return {end};\n}}\n",
             self.name(),

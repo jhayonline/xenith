@@ -582,6 +582,11 @@ pub fn diagnostic_help(message: &str) -> Option<(&'static str, Option<&'static s
                 "pass a typed list or bytes value and a predicate with the required input type and `bool` result",
             ),
         ))
+    } else if message.starts_with("reduce callback must") {
+        Some((
+            "the value to start with says what the callback keeps and returns",
+            Some("the first parameter and the result are of that type, and the second is an item of the list"),
+        ))
     } else if message.starts_with("match on `") && message.contains("add a `_` case") {
         Some((
             "the cases don't cover every value of the type",

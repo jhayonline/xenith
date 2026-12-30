@@ -419,6 +419,36 @@ function main() -> i32 {
 }
 ```
 
+`reduce` works a list down to one value. It takes the value to start with and a callback
+that gets what there is so far and the next item, and returns what there is then. That
+value can be of any type, and need not be the type of the items:
+
+```xenith
+struct Item {
+    name: string,
+    price: f64,
+}
+
+function main() -> i32 {
+    let items = [
+        Item {
+            name: "pen",
+            price: 1.5,
+        },
+        Item {
+            name: "book",
+            price: 12.25,
+        },
+    ];
+
+    let total = items.reduce(0.0, fn(sum: f64, item: Item) -> f64 => sum + item.price);
+    let names = items.reduce("", fn(text: string, item: Item) -> string => text + item.name + " ");
+    echo("{total} {names}");
+
+    return 0;
+}
+```
+
 A closure can have a body with several statements, as a function does:
 
 ```xenith
