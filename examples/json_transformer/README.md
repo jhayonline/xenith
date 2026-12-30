@@ -6,8 +6,8 @@ result to the terminal and a new file.
 It exercises process arguments, file I/O, JSON decoding, escaping and pretty
 formatting, collections, and explicit `Outcome` handling for JSON and file
 errors.
-The program uses `std::json.Value` to parse the object, access its fields,
-convert scalar values, and serialize the result.
+The program reads the object into a struct with `deserialize<Player>(text)`,
+changes it, and writes it with `serialize` and `format` of `std::json`.
 
 From this directory, build and run it with Xenith installed:
 

@@ -1,12 +1,12 @@
 grab * as env from "std::env";
 grab { FsError, read as read_file, write as write_file } from "std::fs";
 grab { Outcome } from "std::outcome";
-grab { Value, JsonError, parse, kind, length, at, get, as_string, as_i64, is_null, create_array, create_object, string_value, integer, set, append as json_append, stringify } from "std::json";
+grab { JsonError, format } from "std::json";
 grab * as db from "std::db";
 
 struct Record {
     name: string,
-    score: i64
+    score: i64,
 }
 
 function fail_fs_text(message: string) -> string {
@@ -33,51 +33,15 @@ function take_fs_done(result: Outcome<null, FsError>) -> null {
     };
 }
 
-function fail_json_value(message: string) -> Value {
-    panic(message);
-    return Value { raw: "null" };
-}
-
 function fail_json_text(message: string) -> string {
     panic(message);
     return "";
-}
-
-function fail_json_count(message: string) -> i64 {
-    panic(message);
-    return 0i64;
-}
-
-function fail_json_bool(message: string) -> bool {
-    panic(message);
-    return false;
-}
-
-function take_json_value(result: Outcome<Value, JsonError>) -> Value {
-    return match (result) {
-        Pass(value) => value
-        Fail(error) => fail_json_value(error.message)
-    };
 }
 
 function take_json_text(result: Outcome<string, JsonError>) -> string {
     return match (result) {
         Pass(value) => value
         Fail(error) => fail_json_text(error.message)
-    };
-}
-
-function take_json_count(result: Outcome<i64, JsonError>) -> i64 {
-    return match (result) {
-        Pass(value) => value
-        Fail(error) => fail_json_count(error.message)
-    };
-}
-
-function take_json_bool(result: Outcome<bool, JsonError>) -> bool {
-    return match (result) {
-        Pass(value) => value
-        Fail(error) => fail_json_bool(error.message)
     };
 }
 
@@ -98,30 +62,8 @@ function ignore_close(database: i64) -> null {
 
 function read_records(path: string) -> list<Record> {
     let input = take_fs_text(read_file(path));
-    let root = take_json_value(parse(input));
-    if (take_json_text(kind(root)) != "array") {
-        panic("input JSON must be an array of records");
-    }
 
-    let mut records: list<Record> = [];
-    let count: i64 = take_json_count(length(root));
-    let mut index: i64 = 0i64;
-    while (index < count) {
-        let value = take_json_value(at(root, index));
-        if (take_json_text(kind(value)) != "object") {
-            panic("each record must be a JSON object");
-        }
-        let name_value = take_json_value(get(value, "name"));
-        let score_value = take_json_value(get(value, "score"));
-        if (take_json_text(kind(name_value)) != "string" || take_json_bool(is_null(score_value)) || take_json_text(kind(score_value)) != "number") {
-            panic("each record needs a string name and integer score");
-        }
-        let name: string = take_json_text(as_string(name_value));
-        let score: i64 = take_json_count(as_i64(score_value));
-        records = append(records, Record { name: name, score: score });
-        index = index + 1i64;
-    }
-    return records;
+    return deserialize<list<Record>>(input);
 }
 
 function ensure_schema(database: i64) -> null {
@@ -193,25 +135,25 @@ function list_records(database_path: string) -> i32 {
 function export_records(database_path: string, output_path: string) -> i32 {
     let mut database: i64 = db.open(database_path);
     let mut statement: i64 = 0i64;
-    let mut records = create_array();
+    let mut records: list<Record> = [];
     try {
         ensure_schema(database);
         statement = db.prepare(database, "SELECT name, score FROM records ORDER BY id");
         while (db.step(statement)) {
             let name: string = db.column_string(statement, 0);
             let score: i64 = db.column_i64(statement, 1);
-            let mut record = create_object();
-            record = take_json_value(set(record, "name", string_value(name)));
-            record = take_json_value(set(record, "score", integer(score)));
-            records = take_json_value(json_append(records, record));
+            records = append(records, Record {
+                name: name,
+                score: score,
+            });
         }
         db.finalize(statement);
         statement = 0i64;
         db.close(database);
         database = 0i64;
-        let output = take_json_text(stringify(records));
+        let output = take_json_text(format(serialize(records)));
         take_fs_done(write_file(output_path, "{output}\n"));
-        let count: i64 = take_json_count(length(records));
+        let count = len(records);
         echo("exported {count} records");
         return 0;
     } catch (error) {

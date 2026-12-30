@@ -1,12 +1,12 @@
 grab { args } from "std::env";
 grab { open, execute, prepare, bind_i64, bind_string, step, column_i64, column_string, finalize, close } from "std::db";
-grab { i64 as parse_i64 } from "std::json";
+grab { parse_i64 } from "std::text";
 
 # Task ids start at 1, so 0 stands for text that isn't one.
 function parse_task_id(text: string) -> i64 {
     return match (parse_i64(text)) {
-        Pass(id) => id
-        Fail(_) => 0i64
+        Some(id) => id
+        None => 0i64
     };
 }
 

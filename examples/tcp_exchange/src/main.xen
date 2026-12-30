@@ -1,5 +1,5 @@
 grab { args } from "std::env";
-grab { JsonError, i64 as parse_i64 } from "std::json";
+grab { parse_i64 } from "std::text";
 grab { Outcome } from "std::outcome";
 grab { bind, accept, connect, read, write, close, local_address, peer_address, timeout } from "std::net";
 
@@ -109,10 +109,9 @@ function report_bool(error: NetError) -> bool {
 }
 
 function parse_timeout(value: string) -> i64 {
-    let parsed: Outcome<i64, JsonError> = parse_i64(value);
-    return match (parsed) {
-        Pass(milliseconds) => milliseconds
-        Fail(_) => -1i64
+    return match (parse_i64(value)) {
+        Some(milliseconds) => milliseconds
+        None => -1i64
     };
 }
 
