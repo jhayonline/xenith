@@ -36,8 +36,8 @@ return fail(404, "there is no such order");           # shown as  fail(status: 4
 
 These are the types and functions the checker found, so they are those of a build. In a
 generic function a name that follows a type parameter is shown as that: `let item: T`.
-A hint is left out where the code says it already, as in `let user = User { ... };`,
-`let name = "Ada";` or `rename(user, name)`.
+A hint is left out where the code says it already, as in `let user = User { ... };`
+or `rename(user, name)`.
 
 Install it with `cargo install --path .` and configure your editor to launch
 `xenith-analyzer` over stdio for `.xen` files.

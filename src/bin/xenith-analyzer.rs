@@ -714,11 +714,9 @@ fn type_hint(tokens: &[analyzer::NameToken], index: usize, span: syntax::Span, t
     if next == "=" {
         let waits = tokens.get(index + 2)?.text == "await";
         let value = tokens.get(index + 2 + usize::from(waits))?.text.as_str();
-        let after = tokens.get(index + 3).map(|token| token.text.as_str());
-        let literal = value.starts_with('"') || matches!(value, "true" | "false");
         // `let user = User { ... }`, `let router = Router::new()` and `let run = fn(...)`
-        // say what they are, and so does `let name = "Ada";`.
-        if value == ty || value == "fn" || literal && after == Some(";") {
+        // say what they are.
+        if value == ty || value == "fn" {
             return None;
         }
     }
@@ -1640,12 +1638,10 @@ mod tests {
         assert_eq!(shown("for (name in names) echo(name);", "string"), Some(": string".into()));
         // The type is written already, or the value says it.
         assert_eq!(shown("let name: string = lower(text);", "string"), None);
-        assert_eq!(shown("let name = \"Ada\";", "string"), None);
+        assert_eq!(shown("let name = \"Ada\";", "string"), Some(": string".into()));
         assert_eq!(shown("let name = User { id: 1 };", "User"), None);
         assert_eq!(shown("let name = await User::find(db);", "User"), None);
         assert_eq!(shown("let name = fn(n: i32) -> i32 => n;", "fn(i32) -> i32"), None);
-        // Text between values is no surer than the values.
-        assert_eq!(shown("let name = \"Ada\" + last;", "string"), Some(": string".into()));
     }
 
     #[test]
