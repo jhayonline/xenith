@@ -48,7 +48,7 @@ changes. Such a call needs a statement of its own, so that changes are easy to s
 function that returns nothing says `-> null`, and needs no `return` at its end:
 
 ```xenith
-function move(mut player: Player, seconds: float) -> null {
+function move(mut player: Player, seconds: f64) -> null {
     player.position.x += player.speed * seconds;
 }
 
@@ -56,23 +56,57 @@ move(player, 0.5);
 player.move(0.5);
 ```
 
-Types are explicit where inference is not enough. `i32`, `i64`, `float`,
-`bool`, `string`, and `bytes` are distinct. Conversions must be written
-explicitly. Use `i64(value)` to widen an integer or `i32(value)` to narrow it;
-narrowing checks the range and raises a catchable integer overflow if the value
-does not fit. `float(value)` turns an integer into a `float`, and `i32` and `i64` drop
-the fraction of a `float`.
+Types are explicit where inference is not enough. `bool`, `string`, `bytes`, `char` and
+each of the number types are distinct.
 
-An integer literal without a suffix takes its type from where it is used: it
-is an `i64` beside an `i64` value, in an `i64` field or argument, or where an
-`i64` is returned or assigned, and an `i32` otherwise. Values of different
-integer types still never mix. Write `5i64` or `5i32` to fix a literal's type.
+A number has a fixed size, which is part of its type:
+
+| Type | Values |
+|---|---|
+| `i8`, `i16`, `i32`, `i64`, `i128` | whole numbers, from `-128` to `127` for an `i8`, and on up |
+| `u8`, `u16`, `u32`, `u64`, `u128` | whole numbers from `0`, to `255` for a `u8`, and on up |
+| `f32` | numbers with a fraction, of about 7 digits (single precision) |
+| `f64` | numbers with a fraction, of about 16 digits (double precision) |
+
+A whole number written plainly is an `i32`, and one with a point is an `f64`. In a place
+that has another number type, it is of that type: beside a value of it, in a field or an
+argument of it, or where one is returned or assigned. It has to be a value of the type,
+which is found before the program runs. Write the type after a number to fix it: `255u8`,
+`5i64`, `0xffu8`, `1.5f32`.
 
 ```xenith
+let red: u8 = 255;
+let ratio: f32 = 0.5;
 let mut total: i64 = 0;
 for (let mut i: i64 = 1; i < 10; i = i + 1) {
     total = total + i;
 }
+
+let wrong: u8 = 256;    # an error: `256` does not fit in `u8`
+```
+
+Two types never mix, so `red + total` is an error. Write the conversion: the name of a
+number type turns any number into one of that type, as in `i64(red) + total`. A
+conversion to a whole number drops the fraction. If the value is not one of the new type,
+the program stops with an integer overflow, which `try` can catch, and so does arithmetic
+whose result its type can't hold. Nothing ever wraps around or is cut off silently.
+
+```xenith
+let wide = i64(red);        # 255
+let small = u8(total);      # stops the program unless total is 0 to 255
+let whole = i32(2.9);       # 2
+let half = f64(red) / 2.0;  # 127.5
+```
+
+A `char` is one Unicode character, in single quotes: `'a'`, `'é'`, `'🔥'`. It has the
+escapes of a string, `'\''` and `'\u{1F525}'`. `u32(letter)` is the number of the
+character and `char(number)` the character of a number, if it is one. Chars compare with
+`==` and `<`, and `"{letter}"` writes one. `chars(text)` and `from_chars(letters)` of
+`std::text` go between a string and its characters.
+
+```xenith
+let letter = 'a';
+let next = char(u32(letter) + 1);    # 'b'
 ```
 
 Conditions require `bool`. Those of `if` and `while` are always in parentheses:
@@ -108,7 +142,7 @@ let grade = score >= 90 ? "A" : score >= 80 ? "B" : "C";
 
 Strings support `\"`, `\\`, `\n`, `\r`, and `\t` escapes. `{...}` inside a
 string interpolates an expression, such as `{name}`, `{bind.key}`, `{i + 1}` or
-`{len(items)}`, whose value is a `string`, `i32`, `i64`, `float` or `bool`.
+`{len(items)}`, whose value is a `string`, a `char`, a number or a `bool`.
 Write `{{` and `}}` for literal braces inside a string. A string literal cannot
 appear inside the braces. `+` joins two strings, or two lists of the same
 type into a new list, leaving both unchanged:

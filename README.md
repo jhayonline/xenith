@@ -88,11 +88,12 @@ These are errors with a file and line, never undefined behavior:
 
 | Mistake | When it is caught |
 |---|---|
-| Wrong type, or mixing `i32` and `float` | Before the program runs |
+| Wrong type, or mixing two number types, such as `u8` and `i32` | Before the program runs |
+| A number written where its type can't hold it, such as `let level: u8 = 256` | Before the program runs |
 | `null` where a value is expected | Before the program runs |
 | Changing a variable that isn't `mut` | Before the program runs |
 | Index outside a list | While it runs |
-| Integer overflow, division by zero | While it runs |
+| Integer overflow in any size, a conversion that doesn't fit, division by zero | While it runs |
 
 Errors while a program runs can be handled with `try` and `catch`. Memory is
 reference-counted, so there is no use after free and no double free to make. Code in other languages

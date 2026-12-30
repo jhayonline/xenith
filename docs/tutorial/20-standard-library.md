@@ -29,7 +29,7 @@ are implemented in the generated native runtime.
 
 `std::json.parse`, `get`, `at`, `set`, `remove`, `append`, `set_at`,
 `remove_at`, `length`, `keys`, `kind`, `is_null`, `stringify`, `format`,
-`object`, `float_value`, scalar decoders, and `validate` return an `Outcome`.
+`object`, `f64_value`, scalar decoders, and `validate` return an `Outcome`.
 Match `Pass(value)` for success and `Fail(error)` for invalid JSON, missing
 keys, invalid array access, or invalid conversions; `JsonError` provides a
 stable code, message, and help text. Other standard-library calls are still
@@ -101,15 +101,15 @@ function main() -> i32 {
   returns a quoted JSON string from `escape`, decodes objects, and converts
   string, integer, floating-point, and boolean scalar values. `parse`, `get`,
   `at`, `set`, `remove`, `append`, `set_at`, `remove_at`, `length`, `keys`,
-  `kind`, `is_null`, `stringify`, `format`, `object`, `float_value`, scalar decoders, and `validate` return
+  `kind`, `is_null`, `stringify`, `format`, `object`, `f64_value`, scalar decoders, and `validate` return
   `Outcome` values; on success, `Value` is an immutable view. `get` and `at`
   traverse object fields and array elements recursively. Create objects and
   arrays with `create_object` and `create_array`; update them with `set`, object
   `remove`, `append`, `set_at`, and array `remove_at`. `length` counts object
   fields or array elements, and `keys` returns an array `Value` that can be traversed
   with `at`. Create scalar values with `string_value`, `integer`,
-  `float_value`, `boolean_value`, and `null_value`. Use `kind`, `is_null`,
-  `as_string`, `as_i64`, `as_float`, and `as_boolean` to inspect and read
+  `f64_value`, `boolean_value`, and `null_value`. Use `kind`, `is_null`,
+  `as_string`, `as_i64`, `as_f64`, and `as_boolean` to inspect and read
   values. `stringify` and `format` produce formatted JSON, and `object` decodes
   a JSON object into a string map. Successful mutations return new immutable
   values, leaving the original intact. `_or_panic` names are temporary
@@ -121,9 +121,9 @@ function main() -> i32 {
 - **`std::db`** works with SQLite connections, SQL execution, transactions,
   table queries, and typed row helpers. `prepare` creates a reusable SQLite
   statement; bind values by 1-based parameter index with `bind_i64`,
-  `bind_float`, `bind_string`, `bind_bool`, or `bind_null`. `step` returns true
+  `bind_f64`, `bind_string`, `bind_bool`, or `bind_null`. `step` returns true
   for a row and false when the statement is done. Read result columns by
-  0-based index with `column_i64`, `column_float`, `column_string`, and
+  0-based index with `column_i64`, `column_f64`, `column_string`, and
   `column_is_null`, and their number and names with `column_count` and
   `column_name`. `row` gives all columns at once, as a `list<Option<string>>`
   in which `NULL` is `None`. Use `reset` to reuse a statement and `finalize`
@@ -245,7 +245,7 @@ kept, so it is fine to call `Regex::new` where you need it.
 Each of these is an ordinary struct. `from_text` reads one from a text and gives `None` if it
 isn't one, `"{value}"` writes it, and in JSON it is a text.
 
-**`std::decimal`** has `Decimal`, a number that is exact, which a `float` isn't. Use it for
+**`std::decimal`** has `Decimal`, a number that is exact, which an `f64` isn't. Use it for
 money. It holds about 18 digits, and at most 18 of them after the point.
 
 ```xenith
@@ -266,7 +266,7 @@ if (total > price) echo("more than one");
 | `+`, `-`, `*`, `/` and comparisons | exact, except that `/` rounds the last digit it can hold |
 | `number.round(places)` | rounded; half goes away from zero, so `0.125` becomes `0.13` |
 | `number.fixed(places)` | a text with exactly that many places, such as `12.50` |
-| `number.to_float()` | the nearest float |
+| `number.to_f64()` | the nearest `f64` |
 
 A decimal has no zeros at the end, so `12.50` and `12.5` are the same value, written `12.5`.
 A result that doesn't fit raises an error.
@@ -339,10 +339,12 @@ Each alias has a `name` and its `arguments`, as `id_of` gives them. A field that
 | `starts_with(text, part)`, `ends_with(text, part)` | whether it does |
 | `lower(text)`, `upper(text)` | with the letters `A` to `Z` changed; others stay |
 | `replace(text, from, to)` | with every `from` replaced |
-| `parse_i64(text)`, `parse_float(text)` | `Some(number)`, or `None` if it isn't one |
+| `parse_i64(text)`, `parse_f64(text)` | `Some(number)`, or `None` if it isn't one |
+| `chars(text)` | the characters of `text`, a `list<char>` |
+| `from_chars(letters)` | the text of a `list<char>` |
 | `from_bytes(data)` | an `Outcome` with the text, if `data` is valid UTF-8 |
 
-Positions count bytes, as `len` does. `contains(text, part)` needs no import.
+Positions count bytes, as `len` does. To count or walk characters, use `chars`. `contains(text, part)` needs no import.
 
 ## Bytes
 
@@ -362,7 +364,7 @@ from the start again when the key ends. That hides data, and doesn't protect it.
 Protocols and file formats have numbers in them. `to_be_bytes(value, size)` writes an `i64` as 1
 to 8 bytes with the largest part first, and `to_le_bytes` with the smallest first.
 `from_be_bytes(data, start, size)` and `from_le_bytes` read one, without a sign unless it has all
-8 bytes. For floats there are `float_to_be_bytes(value)`, `float_from_be_bytes(data, start, size)`
+8 bytes. For floats there are `f64_to_be_bytes(value)`, `f64_from_be_bytes(data, start, size)`
 and the same two with `le`.
 
 ```xenith
