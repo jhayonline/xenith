@@ -2183,7 +2183,7 @@ impl WorkspaceIndex {
         };
         for module in self.importable_modules(from) {
             for (name, detail, kind) in self.offered_items(from, &module) {
-                if !name.starts_with(prefix) || has(&name) || !seen.insert((self.declared_in(from, &module, &name, 0), name.clone())) {
+                if !begins_with(&name, prefix) || has(&name) || !seen.insert((self.declared_in(from, &module, &name, 0), name.clone())) {
                     continue;
                 }
                 let import = import_edit(from, module.clone(), &name);
@@ -2198,6 +2198,8 @@ impl WorkspaceIndex {
                 });
             }
         }
+        // Those written as it was typed come first: `rou` is `router` before `Router`.
+        suggestions.sort_by_key(|suggestion| !suggestion.label.starts_with(prefix));
         suggestions
     }
 
@@ -2262,11 +2264,13 @@ impl WorkspaceIndex {
             return Some(Vec::new());
         }
         let prefix = word.map_or("", |word| &from.source[word.span.start..offset]);
-        let fits = |name: &str| name.starts_with(prefix) && !grab.listed.iter().any(|listed| listed == name);
+        let fits = |name: &str| begins_with(name, prefix) && !grab.listed.iter().any(|listed| listed == name);
         if let Some(path_token) = grab.path.map(|path| &tokens[path]) {
             let module = path_token.text.trim_matches('"').to_owned();
+            let mut items = self.offered_items(from, &module);
+            items.sort_by_key(|(name, _, _)| !name.starts_with(prefix));
             return Some(
-                self.offered_items(from, &module)
+                items
                     .into_iter()
                     .filter(|(name, _, _)| fits(name))
                     .map(|(label, detail, kind)| Suggestion {
@@ -2321,6 +2325,7 @@ impl WorkspaceIndex {
                 });
             }
         }
+        suggestions.sort_by_key(|suggestion| !suggestion.label.starts_with(prefix));
         Some(suggestions)
     }
 
@@ -2424,6 +2429,12 @@ fn import_paths(from: &Path, to: &Path, dependencies: &HashMap<String, PathBuf>)
     let directory = from.parent().unwrap_or(Path::new("."));
     paths.extend(target.strip_prefix(directory).ok().and_then(written));
     paths
+}
+
+/// Whether `name` starts with what was typed. The case of the letters doesn't count, so
+/// `circ` finds `Circle`.
+pub fn begins_with(name: &str, typed: &str) -> bool {
+    name.get(..typed.len()).is_some_and(|start| start.eq_ignore_ascii_case(typed))
 }
 
 fn import_edit(from: &IndexedModule, module: String, name: &str) -> MissingImport {
@@ -4739,19 +4750,34 @@ mod tests {
         let (_root, path, index) = web_program(main);
         let word = main.find("rou").unwrap()..main.find("rou").unwrap() + 3;
         let offered = index.importable(&path, "rou");
-        // Once, from the package itself, and not again from the file that declares it.
-        assert_eq!(offered.iter().map(|item| item.module.as_str()).collect::<Vec<_>>(), ["web"]);
+        // Once, from the package itself, and not again from the file that declares it. The
+        // type whose name starts with the same letters in another case comes after it.
+        assert_eq!(
+            offered.iter().map(|item| (item.label.as_str(), item.module.as_str())).collect::<Vec<_>>(),
+            [("router", "web"), ("Router", "web")]
+        );
         assert!(chosen(main, word, &offered[0]).starts_with(
             "grab { Request, router } from \"web\";\n\nfunction main() -> i32 {\n    let app = router;"
         ));
 
         let types: Vec<_> = index.importable(&path, "Ro").into_iter().map(|item| (item.label, item.module)).collect();
-        assert_eq!(types, [("Router".to_owned(), "web".to_owned()), ("Rows".to_owned(), "rows".to_owned())]);
+        assert_eq!(
+            types,
+            [
+                ("Router".to_owned(), "web".to_owned()),
+                ("Rows".to_owned(), "rows".to_owned()),
+                ("row".to_owned(), "std::db".to_owned()),
+                ("rollback".to_owned(), "std::db".to_owned()),
+                ("router".to_owned(), "web".to_owned())
+            ]
+        );
+        let lower: Vec<_> = index.importable(&path, "rows").into_iter().map(|item| item.label).collect();
+        assert_eq!(lower, ["Rows"]);
         let split = index.importable(&path, "spli");
         assert!(split.iter().any(|item| item.module == "std::text"));
         assert!(split[0].import.as_ref().unwrap().1.ends_with("grab { split } from \"std::text\";"));
 
-        assert!(index.importable(&path, "Requ").is_empty());
+        assert!(index.importable(&path, "Requ").iter().all(|item| item.label != "Request"));
         assert!(index.importable(&path, "secr").is_empty());
         assert!(index.importable(&path, "").is_empty());
     }
@@ -4775,14 +4801,14 @@ mod tests {
         let (_, _, names) = offered("grab { Request, | } from \"web\";");
         assert_eq!(labels(&names), ["query", "Router", "router", "add"]);
         let (_, _, names) = offered("grab { Request, ro| } from \"web\";");
-        assert_eq!(labels(&names), ["router"]);
+        assert_eq!(labels(&names), ["router", "Router"]);
         let (_, _, alias) = offered("grab { Request as R| } from \"web\";");
         assert!(alias.unwrap().is_empty());
 
         // Without a module, a name writes the rest of the statement.
         let (main, word, names) = offered("grab { Rou| }");
         let names = names.unwrap();
-        assert_eq!(names.len(), 1);
+        assert_eq!(names.iter().map(|item| item.label.as_str()).collect::<Vec<_>>(), ["Router", "router"]);
         assert!(chosen(&main, word, &names[0]).starts_with("grab { Router } from \"web\";\n"));
         let (main, word, names) = offered("grab { Rou|");
         assert!(chosen(&main, word, &names.unwrap()[0]).starts_with("grab { Router } from \"web\";\n"));

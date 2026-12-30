@@ -458,7 +458,7 @@ fn completion_items(
 ) -> Vec<CompletionItem> {
     candidates
         .into_iter()
-        .filter(|(label, _, _)| label.starts_with(prefix))
+        .filter(|(label, _, _)| analyzer::begins_with(label, prefix))
         .map(|(label, detail, kind)| CompletionItem {
             sort_text: Some(format!(
                 "{}{label}",
@@ -1130,7 +1130,11 @@ impl LanguageServer for Backend {
         items.extend(
             importable
                 .into_iter()
-                .map(|suggestion| suggestion_item(&source, replacement, suggestion, 5)),
+                .map(|suggestion| {
+                    // Those written as it was typed come before those in another case.
+                    let rank = if suggestion.label.starts_with(&prefix) { 5 } else { 6 };
+                    suggestion_item(&source, replacement, suggestion, rank)
+                }),
         );
         Ok(Some(CompletionResponse::Array(items)))
     }
