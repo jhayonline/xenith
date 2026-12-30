@@ -2,7 +2,7 @@
 
 The `xenith-analyzer` binary speaks the Language Server Protocol and uses
 Xenith's parser, project loader, and type checker. It provides completion,
-hover, signature help, semantic tokens, go to definition, references, rename,
+hover, signature help, inlay hints, semantic tokens, go to definition, references, rename,
 code actions, document symbols, workspace symbol search, and compiler
 diagnostics with error codes, explanations, typo suggestions, and quick fixes.
 Completion and hover follow the type a place expects: inside `{ }` written
@@ -22,6 +22,22 @@ first. With no module written yet, choosing a name writes the rest of the statem
 grab { Rou| }                  # choose Router
 grab { Router } from "web";    # and the statement is finished
 ```
+
+The analyzer also says what the code leaves unsaid, as inlay hints: text the editor
+shows beside the code, which is not in the file. A name written without a type gets its
+type after it, and a call with two or more arguments gets the name of the parameter
+before each of them:
+
+```xenith
+let found = await Order::find().limit(50).all(db);    # shown as  let found: list<Order> = ...
+for (item in order.items) total = total + item.price; # shown as  for (item: OrderItem in ...
+return fail(404, "there is no such order");           # shown as  fail(status: 404, message: "...")
+```
+
+These are the types and functions the checker found, so they are those of a build. In a
+generic function a name that follows a type parameter is shown as that: `let item: T`.
+A hint is left out where the code says it already, as in `let user = User { ... };`,
+`let name = "Ada";` or `rename(user, name)`.
 
 Install it with `cargo install --path .` and configure your editor to launch
 `xenith-analyzer` over stdio for `.xen` files.
