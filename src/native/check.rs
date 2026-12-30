@@ -131,12 +131,105 @@ fn with_starters(program: &Program) -> Program {
     program
 }
 
+thread_local! {
+    /// Whether generic functions are checked as they are written: see `check_generic_bodies`.
+    static AS_WRITTEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The type parameters that have a type of their own name for that.
+    static PARAMETER_TYPES: std::cell::RefCell<HashSet<String>> = std::cell::RefCell::default();
+}
+
+/// Checks each generic function as it is written, so that `hints` knows the types of the
+/// names in one that nothing calls, and which of them follow its type parameters.
+///
+/// A build checks a generic function once for each set of types it is called with, and
+/// never by itself. Here each type parameter is a struct of the same name with nothing in
+/// it, so `let item = items[0];` in `first<T>` is found to be a `T`. What such a struct
+/// can't do is an error that means nothing, so no error of this check is reported: the
+/// ones to report are those of `check`.
+pub fn check_generic_bodies(program: &Program) {
+    if program.functions.iter().all(|function| function.type_params.is_empty()) {
+        return;
+    }
+    let mut program = program.clone();
+    // The others were checked already, and what they call is of no use here.
+    for function in &mut program.functions {
+        if function.type_params.is_empty() {
+            function.body.clear();
+        }
+    }
+    AS_WRITTEN.with(|written| written.set(true));
+    // The checker was not written for types like these. If it gives up, there are no hints.
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| check_with_stats(&program, None)));
+    AS_WRITTEN.with(|written| written.set(false));
+}
+
+/// `program` with a struct for each type parameter of its generic functions, which has
+/// the parameter's name and nothing in it. A parameter named like a type gets none.
+fn with_parameter_types(program: &Program) -> Program {
+    let mut program = program.clone();
+    let mut names: Vec<&String> = program.functions.iter().flat_map(|function| &function.type_params).collect();
+    names.sort();
+    names.dedup();
+    let taken = |name: &String| {
+        declares_type(&program, name) || program.aliases.iter().any(|alias| alias.name == **name)
+    };
+    let names: Vec<String> = names.into_iter().filter(|name| !taken(name)).cloned().collect();
+    let source: String = names.iter().map(|name| format!("struct {name} {{}}\n")).collect();
+    if let Ok(declared) = parse(std::path::Path::new("std::parameters"), &source) {
+        program.structs.extend(declared.structs);
+        PARAMETER_TYPES.with(|types| *types.borrow_mut() = names.into_iter().collect());
+    }
+    program
+}
+
+/// A copy of the generic function `template` in which each type parameter is the struct
+/// that `with_parameter_types` made for it.
+fn specialize_as_written(
+    template: &Function,
+    signatures: &mut HashMap<String, FunctionSignature>,
+    cache: &mut HashMap<(String, String), String>,
+    generated: &mut Vec<Function>,
+) {
+    let known = PARAMETER_TYPES.with(|types| template.type_params.iter().all(|name| types.borrow().contains(name)));
+    if !known {
+        return;
+    }
+    let concrete: Vec<Type> = template.type_params.iter().cloned().map(Type::Named).collect();
+    let key_text = specialization_key(&concrete);
+    let key = (template.name.clone(), key_text.clone());
+    if cache.contains_key(&key) {
+        return;
+    }
+    let mangled = format!("{}__generic__{}", template.name, key_text);
+    cache.insert(key, mangled.clone());
+    let given: Vec<(String, Type)> = template.type_params.iter().cloned().zip(concrete).collect();
+    super::hints::specialized(&mangled, given.clone());
+    let substitutions: HashMap<String, Type> = given.into_iter().collect();
+    let mut specialized = template.clone();
+    specialized.name = mangled.clone();
+    specialized.type_params.clear();
+    for parameter in &mut specialized.params {
+        parameter.ty = generics::substitute(&parameter.ty, &substitutions);
+    }
+    specialized.result = generics::substitute(&specialized.result, &substitutions);
+    signatures.insert(
+        mangled,
+        FunctionSignature {
+            parameters: specialized.params.iter().map(|parameter| parameter.ty.clone()).collect(),
+            result: specialized.result.clone(),
+        },
+    );
+    substitute_statements(&mut specialized.body, &substitutions);
+    generated.push(specialized);
+}
+
 fn check_with_stats(
     program: &Program,
     previous: Option<&TypedProgram>,
 ) -> Result<(TypedProgram, usize), Vec<LocatedDiagnostic>> {
     let mut errors = vec![];
     WIDENED_LITERALS.with(|widened| widened.borrow_mut().clear());
+    super::hints::clear();
     JSON_ENCODE_CALLS.with(|calls| calls.borrow_mut().clear());
     ANONYMOUS_STRUCTS.with(|structs| structs.borrow_mut().clear());
     LIST_CONCATS.with(|concats| concats.borrow_mut().clear());
@@ -174,6 +267,14 @@ fn check_with_stats(
     } else {
         with_field = with_field_struct(program);
         &with_field
+    };
+    let as_written = AS_WRITTEN.with(|written| written.get());
+    let with_parameters;
+    let program = if as_written {
+        with_parameters = with_parameter_types(program);
+        &with_parameters
+    } else {
+        program
     };
     let started;
     let program = if program.functions.iter().any(|function| function.asynchronous) {
@@ -389,6 +490,7 @@ fn check_with_stats(
         }
     }
     let mut reused_functions = 0;
+    super::hints::functions(&program.functions);
     for function in &program.functions {
         for parameter in &function.params {
             validate_type(&parameter.ty, &layouts, &mut errors);
@@ -401,6 +503,7 @@ fn check_with_stats(
         if !unchanged {
             check_function(function, &signatures, &layouts, &mut errors);
         } else {
+            super::hints::keep(function);
             reused_functions += 1;
         }
         error_files.resize(errors.len(), Some(function.file.clone()));
@@ -657,6 +760,12 @@ fn monomorphize(program: &Program, layouts: &HashMap<String, StructLayout>) -> R
     let mut cache = HashMap::<(String, String), String>::new();
     let mut located = Vec::new();
     let mut output = Vec::new();
+    let as_written = AS_WRITTEN.with(|written| written.get());
+    if as_written {
+        for function in program.functions.iter().filter(|function| !function.type_params.is_empty()) {
+            specialize_as_written(function, &mut signatures, &mut cache, &mut generated);
+        }
+    }
     for function in &program.functions {
         if !function.type_params.is_empty() {
             continue;
@@ -700,7 +809,8 @@ fn monomorphize(program: &Program, layouts: &HashMap<String, StructLayout>) -> R
         function.body = body;
         output.push(function);
     }
-    if located.is_empty() {
+    // As written, a call may have types that can't be found. The rest is still of use.
+    if located.is_empty() || as_written {
         let mut program = program.clone();
         program.functions = output;
         Ok(program)
@@ -1312,6 +1422,7 @@ fn specialize_call(
         concrete.iter().map(type_key).collect::<Vec<_>>().join("_")
     );
     cache.insert(key, mangled.clone());
+    super::hints::specialized(&mangled, template.type_params.iter().cloned().zip(concrete.iter().cloned()).collect());
     let mut specialized = template.clone();
     specialized.name = mangled;
     specialized.type_params.clear();
@@ -1408,6 +1519,7 @@ fn specialize_function_value(
     }
     let mangled = format!("{}__generic__{}", name, key_text);
     cache.insert(key, mangled.clone());
+    super::hints::specialized(&mangled, template.type_params.iter().cloned().zip(concrete.iter().cloned()).collect());
     let mut specialized = template.clone();
     specialized.name = mangled.clone();
     specialized.type_params.clear();
@@ -1594,6 +1706,7 @@ fn specialize_statements(
                 mutable,
                 ty,
                 value,
+                span,
             } => {
                 let value = if let (Expr::Name(generic_name), Some(expected)) =
                     (unlocated(value), ty)
@@ -1629,6 +1742,7 @@ fn specialize_statements(
                     mutable: *mutable,
                     ty: ty.clone(),
                     value,
+                    span: *span,
                 }
             }
             Stmt::Assign { name, value, span } => {
@@ -1727,6 +1841,7 @@ fn specialize_statements(
             },
             Stmt::ForIn {
                 names,
+                spans,
                 iterable,
                 body,
             } => {
@@ -1743,6 +1858,7 @@ fn specialize_statements(
                 inside.extend(names.iter().cloned().zip(types));
                 Stmt::ForIn {
                     names: names.clone(),
+                    spans: spans.clone(),
                     iterable,
                     body: specialize_statements(body, &mut inside, generic, signatures, cache, generated, errors),
                 }
@@ -3024,6 +3140,20 @@ pub(super) fn conversion(name: &str) -> Option<Type> {
     }
 }
 
+/// Keeps the type found for a name that was written without one, for an editor to show.
+fn remember_binding(function: &Function, span: Span, written: &Option<Type>, found: &Option<Type>) {
+    if let (None, Some(found)) = (written, found) {
+        super::hints::remember(function, span, found);
+    }
+}
+
+/// `remember_binding` for the names of a `for (name in ...)`.
+fn remember_bindings(function: &Function, spans: &[Span], found: &[&Type]) {
+    for (span, found) in spans.iter().zip(found) {
+        super::hints::remember(function, *span, found);
+    }
+}
+
 fn check_function(
     function: &Function,
     signatures: &HashMap<String, FunctionSignature>,
@@ -3046,6 +3176,7 @@ fn check_function(
         }
     }
     if !function.external {
+        super::hints::enter(function);
         check_body(function, &function.body, names, signatures, layouts, errors);
     }
 }
@@ -3067,6 +3198,7 @@ fn check_body(
         match statement {
             Stmt::ForIn {
                 names: bindings,
+                spans,
                 iterable,
                 body,
             } => {
@@ -3074,12 +3206,15 @@ fn check_body(
                 let mut loop_names = names.clone();
                 match (bindings.as_slice(), iterable_type) {
                     ([binding], Some(Type::List(element))) => {
+                        remember_bindings(function, spans, &[&element]);
                         loop_names.insert(binding.clone(), (*element, false));
                     }
                     ([binding], Some(Type::Map(key, _))) => {
+                        remember_bindings(function, spans, &[&key]);
                         loop_names.insert(binding.clone(), (*key, false));
                     }
                     ([key, value], Some(Type::Map(key_ty, value_ty))) => {
+                        remember_bindings(function, spans, &[&key_ty, &value_ty]);
                         loop_names.insert(key.clone(), (*key_ty, false));
                         loop_names.insert(value.clone(), (*value_ty, false));
                     }
@@ -3102,10 +3237,12 @@ fn check_body(
                     mutable,
                     ty,
                     value,
+                    span,
                 } = init.as_ref()
                 {
                     let value_type =
                         typed_literal(value, ty, &loop_names, signatures, layouts, errors);
+                    remember_binding(function, *span, ty, &value_type);
                     if let Some(annotation) = ty {
                         validate_type(annotation, layouts, errors);
                     }
@@ -3176,6 +3313,7 @@ fn check_body(
                 mutable,
                 ty,
                 value,
+                span,
             } => {
                 let duplicate = !declared.insert(name.clone());
                 if duplicate {
@@ -3188,6 +3326,7 @@ fn check_body(
                     validate_type(ty, layouts, errors);
                 }
                 let value_type = typed_literal(value, ty, &names, signatures, layouts, errors);
+                remember_binding(function, *span, ty, &value_type);
                 if let (Some(annotation), Some(inferred)) = (ty, value_type.clone()) {
                     if *annotation != inferred {
                         errors.push(Diagnostic {
@@ -3391,6 +3530,7 @@ fn check_block(
         match statement {
             Stmt::ForIn {
                 names: bindings,
+                spans,
                 iterable,
                 body,
             } => {
@@ -3398,12 +3538,15 @@ fn check_block(
                 let mut loop_names = names.clone();
                 match (bindings.as_slice(), iterable_type) {
                     ([binding], Some(Type::List(element))) => {
+                        remember_bindings(function, spans, &[&element]);
                         loop_names.insert(binding.clone(), (*element, false));
                     }
                     ([binding], Some(Type::Map(key, _))) => {
+                        remember_bindings(function, spans, &[&key]);
                         loop_names.insert(binding.clone(), (*key, false));
                     }
                     ([key, value], Some(Type::Map(key_ty, value_ty))) => {
+                        remember_bindings(function, spans, &[&key_ty, &value_ty]);
                         loop_names.insert(key.clone(), (*key_ty, false));
                         loop_names.insert(value.clone(), (*value_ty, false));
                     }
@@ -3434,10 +3577,12 @@ fn check_block(
                     mutable,
                     ty,
                     value,
+                    span,
                 } = init.as_ref()
                 {
                     let value_type =
                         typed_literal(value, ty, &loop_names, signatures, layouts, errors);
+                    remember_binding(function, *span, ty, &value_type);
                     if let Some(annotation) = ty {
                         validate_type(annotation, layouts, errors);
                     }
@@ -3487,6 +3632,7 @@ fn check_block(
                 mutable,
                 ty,
                 value,
+                span,
             } => {
                 let duplicate = !declared.insert(name.clone());
                 if duplicate {
@@ -3499,6 +3645,7 @@ fn check_block(
                     validate_type(ty, layouts, errors);
                 }
                 let value_type = typed_literal(value, ty, &names, signatures, layouts, errors);
+                remember_binding(function, *span, ty, &value_type);
                 if let (Some(annotation), Some(inferred)) = (ty, value_type.clone()) {
                     if *annotation != inferred {
                         errors.push(Diagnostic {
@@ -4014,7 +4161,7 @@ fn expr(
             method,
             type_arguments,
             arguments,
-            ..
+            span,
         } => {
             if let Some(ty) = check_task_call(expression, names, signatures, layouts, errors) {
                 return ty;
@@ -4056,6 +4203,9 @@ fn expr(
             } else {
                 name
             };
+            if !names.contains_key(name) {
+                super::hints::call(*span, name, *method);
+            }
             // Those of generic functions are gone by now.
             if !type_arguments.is_empty() && (Decoder::named(name).is_none() || signatures.contains_key(name)) {
                 errors.push(Diagnostic {
@@ -6971,7 +7121,7 @@ fn collect_statement_names(statements: &[Stmt], names: &mut HashSet<String>) {
                 collect_statement_names(std::slice::from_ref(init), &mut used);
                 used.extend(inside);
             }
-            Stmt::ForIn { names: bindings, iterable, body } => {
+            Stmt::ForIn { names: bindings, iterable, body, .. } => {
                 collect_expr_names(iterable, &mut used);
                 used.extend(nested(body, &bindings.iter().collect::<Vec<_>>()));
             }

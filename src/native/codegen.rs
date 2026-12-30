@@ -857,6 +857,7 @@ fn emit(
                     names,
                     iterable,
                     body,
+                    ..
                 } => {
                     let _ = lower_for_in(
                         &mut b,
@@ -2823,6 +2824,7 @@ fn lower_branch(
                 names,
                 iterable,
                 body,
+                ..
             } => {
                 let flow = lower_for_in(
                     b,
@@ -2941,6 +2943,7 @@ fn lower_for_range(
         mutable: false,
         ty: Some(ty),
         value: *count(),
+        span: Span::new(0, 0),
     }];
     lowered_body.extend_from_slice(body);
     let flow = lower_while(
@@ -3094,6 +3097,7 @@ fn lower_for_in(
         mutable: false,
         ty: Some(binding_type),
         value: binding_expr,
+        span: Span::new(0, 0),
     }];
     if let (Some(name), Some(_)) = (names.get(1), &value_type) {
         lowered_body.push(Stmt::Let {
@@ -3105,6 +3109,7 @@ fn lower_for_in(
                 index: Box::new(Expr::Name(names[0].clone())),
                 span: Span::new(0, 0),
             },
+            span: Span::new(0, 0),
         });
     }
     lowered_body.extend_from_slice(body);

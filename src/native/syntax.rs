@@ -149,6 +149,8 @@ pub enum Stmt {
     },
     ForIn {
         names: Vec<String>,
+        /// Where each name is written.
+        spans: Vec<Span>,
         iterable: Expr,
         body: Vec<Stmt>,
     },
@@ -162,6 +164,8 @@ pub enum Stmt {
         mutable: bool,
         ty: Option<Type>,
         value: Expr,
+        /// Where the name is written. Empty in a statement that the compiler made.
+        span: Span,
     },
     Assign {
         name: String,
@@ -649,6 +653,7 @@ pub fn start_task(result: &Type, work: Expr) -> Vec<Stmt> {
             mutable: false,
             ty: Some(Type::Task(Box::new(result.clone()))),
             value: internal_call(NEW_TASK, vec![result.clone()], vec![]),
+            span: Span::new(0, 0),
         },
         Stmt::Expr(internal_call(RUN_TASK, vec![], vec![task(), run])),
         Stmt::Return(task()),
@@ -688,6 +693,7 @@ fn async_closure(params: Vec<Parameter>, result: Type, body: Expr, span: Span) -
         mutable: false,
         ty: None,
         value: work,
+        span: Span::new(0, 0),
     }];
     statements.extend(start_task(&result, internal_call(TASK_BODY, vec![], vec![])));
     Expr::Closure {
@@ -1473,9 +1479,11 @@ impl Parser {
                 let after = |offset: usize| self.tokens.get(self.i + offset).map(String::as_str);
                 let iterates = after(1) == Some("in") || after(1) == Some(",") && after(3) == Some("in");
                 if self.peek().is_some_and(is_identifier) && iterates {
+                    let mut spans = vec![self.location()];
                     let mut names = vec![self.identifier("iteration binding")?];
                     if self.peek() == Some(",") {
                         self.take();
+                        spans.push(self.location());
                         names.push(self.identifier("iteration binding")?);
                     }
                     self.need("in")?;
@@ -1484,6 +1492,7 @@ impl Parser {
                     let body = self.body()?;
                     return Ok(Stmt::ForIn {
                         names,
+                        spans,
                         iterable,
                         body,
                     });
@@ -1530,6 +1539,7 @@ impl Parser {
                 } else {
                     false
                 };
+                let span = self.location();
                 let name = self.identifier("binding name")?;
                 let ty = if self.tokens.get(self.i).map(String::as_str) == Some(":") {
                     self.take();
@@ -1543,6 +1553,7 @@ impl Parser {
                     mutable,
                     ty,
                     value: self.expr()?,
+                    span,
                 })
             }
             Some("return") => {
@@ -1830,6 +1841,7 @@ impl Parser {
                     Vec::new()
                 };
                 if self.peek() == Some("(") {
+                    let span = self.location();
                     self.take();
                     let mut arguments = vec![left];
                     while self.peek() != Some(")") {
@@ -1846,7 +1858,7 @@ impl Parser {
                         method: true,
                         type_arguments,
                         arguments,
-                        span: Span::new(0, 0),
+                        span,
                     };
                 } else {
                     left = Expr::Field {

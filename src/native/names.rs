@@ -947,7 +947,7 @@ impl Resolver<'_> {
                 self.statement(step);
                 self.locals.truncate(outside);
             }
-            Stmt::ForIn { names, iterable, body } => {
+            Stmt::ForIn { names, iterable, body, .. } => {
                 self.expression(iterable);
                 let outside = self.locals.len();
                 self.locals.extend(names.iter().cloned());

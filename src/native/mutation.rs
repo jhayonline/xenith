@@ -171,7 +171,7 @@ impl Checker<'_> {
                     }
                     self.block(body, inside);
                 }
-                Stmt::ForIn { names: bindings, iterable, body } => {
+                Stmt::ForIn { names: bindings, iterable, body, .. } => {
                     self.nested(iterable, &names);
                     let mut inside = names.clone();
                     inside.extend(bindings.iter().map(|name| (name.clone(), false)));
@@ -391,9 +391,9 @@ impl Writer<'_> {
 
     fn statement(&mut self, statement: Stmt, out: &mut Vec<Stmt>) {
         let statement = match statement {
-            Stmt::Let { name, mutable, ty, value } => {
+            Stmt::Let { name, mutable, ty, value, span } => {
                 let value = self.call(value, out);
-                Stmt::Let { name, mutable, ty, value }
+                Stmt::Let { name, mutable, ty, value, span }
             }
             Stmt::Assign { name, value, span } => {
                 let value = self.call(value, out);
@@ -430,8 +430,9 @@ impl Writer<'_> {
                 step,
                 body: self.block(body),
             },
-            Stmt::ForIn { names, iterable, body } => Stmt::ForIn {
+            Stmt::ForIn { names, spans, iterable, body } => Stmt::ForIn {
                 names,
+                spans,
                 iterable,
                 body: self.block(body),
             },
@@ -471,6 +472,7 @@ impl Writer<'_> {
             mutable: false,
             ty: None,
             value: result,
+            span: Span::new(0, 0),
         });
         let element = |index: usize| Expr::Index {
             base: Box::new(Expr::Name(temporary.clone())),

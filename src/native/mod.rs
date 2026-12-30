@@ -8,6 +8,7 @@ pub mod doctor;
 pub mod error;
 mod frames;
 mod generics;
+pub mod hints;
 pub mod interface;
 mod mutation;
 mod names;

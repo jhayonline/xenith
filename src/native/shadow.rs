@@ -104,6 +104,7 @@ impl Scope {
                 names,
                 iterable,
                 body,
+                ..
             } => {
                 self.expression(iterable, count);
                 let mut inside = self.clone();
