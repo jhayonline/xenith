@@ -1,4 +1,4 @@
-//! `serialize(value)` and `std::json` `encode`: any value whose type has a
+//! `serialize(value)`: any value whose type has a
 //! JSON form becomes a JSON document, with field names as keys.
 
 use std::{fs, path::Path, process::Command};
@@ -105,31 +105,6 @@ fn types_without_a_json_form_are_reported() {
     assert!(found.iter().any(|m| m.contains("JSON object keys are strings")), "{found:?}");
     let found = errors("enum Shape { Rect(i32, i32) } fn main() -> i32 { echo(serialize(Shape::Rect(1, 2))); return 0; }");
     assert!(found.iter().any(|m| m.contains("variant `Rect` holds several values")), "{found:?}");
-}
-
-#[test]
-fn std_json_encode_works_through_grab() {
-    let directory = tempfile::tempdir().unwrap();
-    let main = directory.path().join("main.xen");
-    fs::write(
-        &main,
-        r#"grab { encode } from "std::json";
-struct Gaps { inner: i32 = 4, outer: i32 = 8 }
-function main() -> i32 {
-    echo(encode(Gaps { outer: 10 }));
-    return 0;
-}
-"#,
-    )
-    .unwrap();
-    let (program, _) = xenith::native::project::load_program(&main).unwrap();
-    let typed = check(&program).unwrap();
-    let object = directory.path().join("main.o");
-    let executable = directory.path().join("main");
-    emit_object(&typed, &object).unwrap();
-    link_host(&object, &executable).unwrap();
-    let output = Command::new(executable).output().unwrap();
-    assert_eq!(String::from_utf8_lossy(&output.stdout), "{\"inner\":4,\"outer\":10}\n");
 }
 
 #[test]

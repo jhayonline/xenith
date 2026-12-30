@@ -395,18 +395,10 @@ function files(folder: string) -> null {
 }
 function json() -> null {
     let source = "{{\"name\": \"ann\", \"tags\": [\"x\", 2, 1.5, true]}}";
-    let fields = json_object(source)[0];
-    for (key, value in fields) echo("{key} {json_kind(value)[0]}");
-    let tags = json_get(source, "tags")[0];
-    echo(json_string(json_at(tags, 0i64)[0])[0]);
-    let changed = json_object_set(source, "name", "null")[0];
-    echo(json_get(changed, "name")[0]);
-    echo(json_array_append(tags, "5")[0]);
-    echo(json_array_remove(json_array_set(tags, 0i64, "0")[0], 1i64)[0]);
-    echo("{len(json_format(source)[0]) > len(source)} {len(json_keys(source)[0])}");
-    echo(json_get("[broken", "name")[1]);
-    echo(json_object("[1]")[1]);
-    echo(json_float_text(json_float("2.5")[0])[0]);
+    echo("{len(json_format(source)[0]) > len(source)}");
+    echo(json_format("[broken")[1]);
+    echo(json_validate("[1,]"));
+    echo(json_escape("a\"b"));
 }
 function database(path: string) -> null {
     let db = db_open(path);
@@ -452,10 +444,8 @@ function main() -> i32 {
     .replace("FOLDER", directory.path().to_str().unwrap()));
     assert_eq!(
         output,
-        "first 1, second\nunable to open file\n1 15\nname string\ntags array\nx\nnull\n\
-         [\"x\",2,1.5,true,5]\n[0,1.5,true]\ntrue 15\n\
-         invalid JSON: expected a complete JSON value\ninvalid JSON object: expected `{`\n\
-         2.5\nname 0 name 2\nno such table: nowhere\nset 1\nfalse true 1 true\n\
+        "first 1, second\nunable to open file\n1 15\ntrue\ninvalid JSON: expected a complete JSON value\ninvalid JSON: expected a complete JSON value\n\"a\\\"b\"\n\
+         name 0 name 2\nno such table: nowhere\nset 1\nfalse true 1 true\n\
          0 ran 1\n\none\n"
     );
 }

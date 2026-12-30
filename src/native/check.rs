@@ -3020,95 +3020,10 @@ fn signatures(
         ("random_bytes", vec![Type::I64], Type::Bytes),
         ("json_validate", vec![Type::String], Type::String),
         ("json_escape", vec![Type::String], Type::String),
-        ("json_object_new", vec![], Type::String),
-        ("json_array_new", vec![], Type::String),
-        (
-            "json_object_set",
-            vec![Type::String, Type::String, Type::String],
-            Type::Tuple(vec![Type::String, Type::String]),
-        ),
-        (
-            "json_object_remove",
-            vec![Type::String, Type::String],
-            Type::Tuple(vec![Type::String, Type::String]),
-        ),
-        (
-            "json_array_append",
-            vec![Type::String, Type::String],
-            Type::Tuple(vec![Type::String, Type::String]),
-        ),
-        (
-            "json_array_set",
-            vec![Type::String, Type::I64, Type::String],
-            Type::Tuple(vec![Type::String, Type::String]),
-        ),
-        (
-            "json_array_remove",
-            vec![Type::String, Type::I64],
-            Type::Tuple(vec![Type::String, Type::String]),
-        ),
-        (
-            "json_size",
-            vec![Type::String],
-            Type::Tuple(vec![Type::I64, Type::String]),
-        ),
-        (
-            "json_keys",
-            vec![Type::String],
-            Type::Tuple(vec![Type::String, Type::String]),
-        ),
-        (
-            "json_float",
-            vec![Type::String],
-            Type::Tuple(vec![Type::F64, Type::String]),
-        ),
-        (
-            "json_float_text",
-            vec![Type::F64],
-            Type::Tuple(vec![Type::String, Type::String]),
-        ),
-        (
-            "json_kind",
-            vec![Type::String],
-            Type::Tuple(vec![Type::String, Type::String]),
-        ),
-        (
-            "json_get",
-            vec![Type::String, Type::String],
-            Type::Tuple(vec![Type::String, Type::String]),
-        ),
-        (
-            "json_at",
-            vec![Type::String, Type::I64],
-            Type::Tuple(vec![Type::String, Type::String]),
-        ),
         (
             "json_format",
             vec![Type::String],
             Type::Tuple(vec![Type::String, Type::String]),
-        ),
-        (
-            "json_object",
-            vec![Type::String],
-            Type::Tuple(vec![
-                Type::Map(Box::new(Type::String), Box::new(Type::String)),
-                Type::String,
-            ]),
-        ),
-        (
-            "json_string",
-            vec![Type::String],
-            Type::Tuple(vec![Type::String, Type::String]),
-        ),
-        (
-            "json_i64",
-            vec![Type::String],
-            Type::Tuple(vec![Type::I64, Type::String]),
-        ),
-        (
-            "json_bool",
-            vec![Type::String],
-            Type::Tuple(vec![Type::Bool, Type::String]),
         ),
     ] {
         signatures.insert(name.into(), FunctionSignature { parameters, result });
