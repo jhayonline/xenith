@@ -6,7 +6,7 @@ use std::{
 
 use tokio::sync::RwLock;
 use tower_lsp::{Client, LanguageServer, LspService, Server, jsonrpc::Result, lsp_types::*};
-use xenith::native::{NativeError, analyzer, check, project, syntax};
+use xenith::native::{NativeError, analyzer, check, hints, project, syntax};
 
 #[derive(Clone)]
 struct Document {
@@ -20,6 +20,16 @@ struct Backend {
     workspace_roots: Arc<RwLock<Vec<PathBuf>>>,
     checked_projects: Arc<RwLock<HashMap<PathBuf, check::TypedProgram>>>,
     workspace: Arc<RwLock<analyzer::WorkspaceIndex>>,
+    hints: Arc<RwLock<HashMap<PathBuf, ProjectHints>>>,
+}
+
+/// The types the checker found for the names of a project.
+#[derive(Default)]
+struct ProjectHints {
+    /// From the last check that passed: what a later check reuses.
+    checked: hints::Hints,
+    /// From the last check that came to the bodies of functions, passed or not.
+    shown: hints::Hints,
 }
 
 impl Backend {
@@ -113,13 +123,17 @@ impl Backend {
         let previous = self.checked_projects.read().await.get(&cache_key).cloned();
         let diagnostic_uri_for_check = diagnostic_uri.clone();
         let diagnostic_overlays = overlays.clone();
-        let (mut diagnostic_sets, checked) = tokio::task::spawn_blocking(move || {
-            diagnostics(
+        let known = self.hints.read().await.get(&cache_key).map(|hints| hints.checked.clone());
+        let ((mut diagnostic_sets, checked), found) = tokio::task::spawn_blocking(move || {
+            let mut found = hints::Hints::default();
+            let checked = diagnostics(
                 &diagnostic_uri_for_check,
                 &main_source,
                 &diagnostic_overlays,
                 previous.as_ref(),
-            )
+                Some((known.as_ref(), &mut found)),
+            );
+            (checked, found)
         })
         .await
         .unwrap_or_default();
@@ -133,6 +147,14 @@ impl Backend {
             {
                 diagnostic_sets.push((path.clone(), source.clone(), Vec::new()));
             }
+        }
+        if checked.is_some() || !found.is_empty() {
+            let mut hints = self.hints.write().await;
+            let project = hints.entry(cache_key.clone()).or_default();
+            if checked.is_some() {
+                project.checked = found.clone();
+            }
+            project.shown = found;
         }
         if let Some(checked) = checked {
             self.checked_projects
@@ -162,6 +184,9 @@ impl Backend {
                 .publish_diagnostics(target_uri, items, target_version)
                 .await;
         }
+        drop(documents);
+        // The types beside the names are those of this check.
+        let _ = self.client.inlay_hint_refresh().await;
     }
 }
 
@@ -170,6 +195,7 @@ fn diagnostics(
     source: &str,
     overlays: &HashMap<PathBuf, String>,
     previous: Option<&check::TypedProgram>,
+    hints: Option<(Option<&hints::Hints>, &mut hints::Hints)>,
 ) -> (
     Vec<(PathBuf, String, Vec<Diagnostic>)>,
     Option<check::TypedProgram>,
@@ -221,7 +247,15 @@ fn diagnostics(
             );
         }
     };
-    match check::check_incremental_with_files(&program, previous) {
+    let checked = check::check_incremental_with_files(&program, previous);
+    // What the check found for the editor to show beside the code, and then the same for
+    // generic functions as they are written, which a check of the program leaves out.
+    if let Some((known, found)) = hints {
+        let of_program = hints::take(known);
+        check::check_generic_bodies(&program);
+        *found = of_program.with(hints::take(None));
+    }
+    match checked {
         Ok(typed) => (
             paths
                 .into_iter()
@@ -665,6 +699,86 @@ fn import_fix(
     })
 }
 
+/// What to show after the name at `index`, which has the type `ty`: nothing if the name
+/// is no longer one without a type, or if what it is given says the type already.
+fn type_hint(tokens: &[analyzer::NameToken], index: usize, span: syntax::Span, ty: &str) -> Option<String> {
+    let name = tokens.get(index).filter(|token| token.span == span && analyzer::is_identifier(&token.text))?;
+    let next = tokens.get(index + 1)?.text.as_str();
+    if !matches!(next, "=" | "in" | "," | ")") || name.text.starts_with('_') {
+        return None;
+    }
+    // A name the compiler made up for a type has no place in source.
+    if ty.contains(['@', '$', '~']) || ty.contains("__") {
+        return None;
+    }
+    if next == "=" {
+        let waits = tokens.get(index + 2)?.text == "await";
+        let value = tokens.get(index + 2 + usize::from(waits))?.text.as_str();
+        let after = tokens.get(index + 3).map(|token| token.text.as_str());
+        let literal = value.starts_with('"') || matches!(value, "true" | "false");
+        // `let user = User { ... }`, `let router = Router::new()` and `let run = fn(...)`
+        // say what they are, and so does `let name = "Ada";`.
+        if value == ty || value == "fn" || literal && after == Some(";") {
+            return None;
+        }
+    }
+    const LONGEST: usize = 48;
+    if ty.chars().count() > LONGEST {
+        let start: String = ty.chars().take(LONGEST - 1).collect();
+        return Some(format!(": {start}…"));
+    }
+    Some(format!(": {ty}"))
+}
+
+/// Where to write the name of each parameter in the call whose `(` is at `open`: before
+/// the argument it takes. An argument that says the name itself gets none.
+fn parameter_hints<'a>(tokens: &[analyzer::NameToken], open: usize, parameters: &'a [String]) -> Vec<(usize, &'a str)> {
+    let Ok(open) = tokens.binary_search_by_key(&open, |token| token.span.start) else {
+        return Vec::new();
+    };
+    if tokens[open].text != "(" || open == 0 {
+        return Vec::new();
+    }
+    // Each argument, from its first token to its last.
+    let mut arguments: Vec<(usize, usize)> = Vec::new();
+    let (mut depth, mut first, mut closed) = (0usize, open + 1, false);
+    for (index, token) in tokens.iter().enumerate().skip(open + 1) {
+        match token.text.as_str() {
+            "(" | "[" | "{" => depth += 1,
+            ")" | "," if depth == 0 => {
+                if first < index {
+                    arguments.push((first, index - 1));
+                }
+                first = index + 1;
+                if token.text == ")" {
+                    closed = true;
+                    break;
+                }
+            }
+            ")" | "]" | "}" => depth -= 1,
+            _ => {}
+        }
+    }
+    // One argument alone is rarely in doubt, and a name before each would be in the way.
+    if !closed || arguments.len() != parameters.len() || arguments.len() < 2 {
+        return Vec::new();
+    }
+    let plain = |name: &str| name.replace('_', "").to_lowercase();
+    // `set_status(201, text)` says what the first is, and `rename(user, name)` both.
+    let function = tokens[..open].iter().rev().find(|token| analyzer::is_identifier(&token.text));
+    let function = function.map(|token| plain(&token.text)).unwrap_or_default();
+    arguments
+        .into_iter()
+        .zip(parameters)
+        .filter(|((_, last), parameter)| {
+            let parameter = plain(parameter);
+            let said = analyzer::is_identifier(&tokens[*last].text) && plain(&tokens[*last].text).ends_with(&parameter);
+            !said && !function.ends_with(&parameter)
+        })
+        .map(|((first, _), parameter)| (tokens[first].span.start, parameter.as_str()))
+        .collect()
+}
+
 fn normalize_path(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
@@ -713,6 +827,7 @@ impl LanguageServer for Backend {
                 document_symbol_provider: Some(OneOf::Left(true)),
                 workspace_symbol_provider: Some(OneOf::Left(true)),
                 code_action_provider: Some(CodeActionProviderCapability::Simple(true)),
+                inlay_hint_provider: Some(OneOf::Left(true)),
                 semantic_tokens_provider: Some(
                     SemanticTokensServerCapabilities::SemanticTokensOptions(
                         SemanticTokensOptions {
@@ -1352,6 +1467,85 @@ impl LanguageServer for Backend {
         ))
     }
 
+    async fn inlay_hint(&self, params: InlayHintParams) -> Result<Option<Vec<InlayHint>>> {
+        let uri = params.text_document.uri;
+        let Some(source) = self.source(&uri).await else {
+            return Ok(None);
+        };
+        let path = uri.to_file_path().unwrap_or_default();
+        let project = normalize_path(&project_main_path(&path));
+        let file = normalize_path(&path);
+        let found = match self.hints.read().await.get(&project) {
+            Some(hints) => hints.shown.in_file(|other| normalize_path(other) == file, &source),
+            None => return Ok(None),
+        };
+        let hints::InFile { types: found, calls } = found;
+        let tokens = analyzer::lex(&source);
+        self.ensure_workspace().await;
+        let workspace = self.workspace.read().await;
+        let (from, to) = (
+            analyzer::position_offset(&source, params.range.start),
+            analyzer::position_offset(&source, params.range.end),
+        );
+        let mut items = Vec::new();
+        for (span, shown) in found {
+            if span.end < from || span.start > to {
+                continue;
+            }
+            let Ok(index) = tokens.binary_search_by_key(&span.start, |token| token.span.start) else {
+                continue;
+            };
+            let ty = match shown {
+                hints::Shown::Sure(ty) => ty,
+                hints::Shown::Either(found, general) => {
+                    let name = &tokens[index].text;
+                    let Some(read) = workspace.member_type(&path, name, span.end) else {
+                        continue;
+                    };
+                    let read = analyzer::display_type(&read);
+                    if read == analyzer::display_type(&general) {
+                        general
+                    } else if read == analyzer::display_type(&found) {
+                        found
+                    } else {
+                        continue;
+                    }
+                }
+            };
+            let Some(label) = type_hint(&tokens, index, span, &hints::written(&ty)) else {
+                continue;
+            };
+            items.push(InlayHint {
+                position: analyzer::offset_position(&source, span.end),
+                label: InlayHintLabel::String(label),
+                kind: Some(InlayHintKind::TYPE),
+                text_edits: None,
+                tooltip: None,
+                padding_left: None,
+                padding_right: None,
+                data: None,
+            });
+        }
+        for (open, parameters) in calls {
+            if open < from || open > to {
+                continue;
+            }
+            for (at, name) in parameter_hints(&tokens, open, &parameters) {
+                items.push(InlayHint {
+                    position: analyzer::offset_position(&source, at),
+                    label: InlayHintLabel::String(format!("{name}:")),
+                    kind: Some(InlayHintKind::PARAMETER),
+                    text_edits: None,
+                    tooltip: None,
+                    padding_left: None,
+                    padding_right: Some(true),
+                    data: None,
+                });
+            }
+        }
+        Ok(Some(items))
+    }
+
     async fn code_action(&self, params: CodeActionParams) -> Result<Option<CodeActionResponse>> {
         let uri = params.text_document.uri;
         let Some(source) = self.source(&uri).await else {
@@ -1422,6 +1616,7 @@ async fn main() {
         workspace_roots: Arc::new(RwLock::new(Vec::new())),
         checked_projects: Arc::new(RwLock::new(HashMap::new())),
         workspace: Arc::new(RwLock::new(analyzer::WorkspaceIndex::default())),
+        hints: Arc::new(RwLock::new(HashMap::new())),
     })
     .finish();
     Server::new(tokio::io::stdin(), tokio::io::stdout(), socket)
@@ -1432,6 +1627,44 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_type_is_shown_only_where_the_code_does_not_say_it() {
+        let shown = |source: &str, ty: &str| {
+            let tokens = analyzer::lex(source);
+            let index = tokens.iter().position(|token| token.text == "name").unwrap();
+            type_hint(&tokens, index, tokens[index].span, ty)
+        };
+
+        assert_eq!(shown("let name = lower(text);", "string"), Some(": string".into()));
+        assert_eq!(shown("for (name in names) echo(name);", "string"), Some(": string".into()));
+        // The type is written already, or the value says it.
+        assert_eq!(shown("let name: string = lower(text);", "string"), None);
+        assert_eq!(shown("let name = \"Ada\";", "string"), None);
+        assert_eq!(shown("let name = User { id: 1 };", "User"), None);
+        assert_eq!(shown("let name = await User::find(db);", "User"), None);
+        assert_eq!(shown("let name = fn(n: i32) -> i32 => n;", "fn(i32) -> i32"), None);
+        // Text between values is no surer than the values.
+        assert_eq!(shown("let name = \"Ada\" + last;", "string"), Some(": string".into()));
+    }
+
+    #[test]
+    fn parameters_are_named_where_the_arguments_do_not_say_them() {
+        let named = |source: &str, parameters: &[&str]| {
+            let tokens = analyzer::lex(source);
+            let parameters: Vec<String> = parameters.iter().map(|name| name.to_string()).collect();
+            let hints = parameter_hints(&tokens, source.find('(').unwrap(), &parameters);
+            hints.into_iter().map(|(at, name)| format!("{name}: {}", &source[at..at + 1])).collect::<Vec<_>>()
+        };
+
+        assert_eq!(named("fail(404, \"no such order\");", &["status", "message"]), ["status: 4", "message: \""]);
+        assert_eq!(named("slice(text, 0, len(text));", &["text", "start", "end"]), ["start: 0", "end: l"]);
+        assert_eq!(named("place(tx, order.user_id, [1, 2]);", &["db", "user_id", "items"]), ["db: t", "items: ["]);
+        assert_eq!(named("set_status(201, reply);", &["status", "response"]), ["response: r"]);
+        // One argument, or a number of them that the function does not take.
+        assert!(named("trim(given);", &["text"]).is_empty());
+        assert!(named("fail(404);", &["status", "message"]).is_empty());
+    }
 
     #[test]
     fn project_type_errors_keep_the_imported_file_location() {
@@ -1479,7 +1712,7 @@ mod tests {
             std::fs::write(&library, source).unwrap();
             assert_eq!(project_main_path(&library), library);
             let uri = Url::from_file_path(&library).unwrap();
-            let (sets, _) = diagnostics(&uri, source, &HashMap::new(), None);
+            let (sets, _) = diagnostics(&uri, source, &HashMap::new(), None, None);
             let found = sets.into_iter().flat_map(|(_, _, found)| found);
             found.map(|found| found.message).collect::<Vec<_>>()
         };
