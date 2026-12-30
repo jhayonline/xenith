@@ -18,6 +18,9 @@ local defaults = {
   -- on_attach, and so on).
   server = {},
   keymaps = true,
+  -- Show the type of each name written without one, and the names of parameters at
+  -- calls, beside the code. Set false to leave that to your own configuration.
+  inlay_hints = true,
   -- Set false to handle the server registration yourself.
   enable = true,
 }
@@ -109,6 +112,9 @@ function M.setup(opts)
   server_opts.on_attach = function(client, bufnr)
     if user_on_attach then
       user_on_attach(client, bufnr)
+    end
+    if opts.inlay_hints and vim.lsp.inlay_hint and client:supports_method("textDocument/inlayHint") then
+      vim.lsp.inlay_hint.enable(true, { bufnr = bufnr })
     end
     if not opts.keymaps then
       return

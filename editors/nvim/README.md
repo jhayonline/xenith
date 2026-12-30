@@ -54,6 +54,7 @@ require("xenith").setup({
   cmd = { "xenith-analyzer" },   -- server command
   root_markers = { "xenith.toml", ".git" }, -- project root detection
   enable = true,            -- false to skip the server entirely
+  inlay_hints = true,       -- false to hide types and parameter names beside the code
   server = {                -- merged into vim.lsp.config
     capabilities = require("cmp_nvim_lsp").default_capabilities(),
   },
@@ -74,14 +75,19 @@ with the language as it was before the build.
 ## What the server does
 
 `xenith-analyzer` provides compiler-backed diagnostics with Xenith error codes,
-help text and typo quick fixes; completion, hover, signature help, semantic
-tokens, go to definition, references, rename, code actions, document symbols,
+help text and typo quick fixes; completion, hover, signature help, inlay hints,
+semantic tokens, go to definition, references, rename, code actions, document symbols,
 and workspace symbol search. Workspace symbols index `.xen` files under the
 project root, with open buffers taking precedence over disk contents.
 
 Completion offers names that the file has not imported yet, with the module beside each
 one, and choosing one adds its `grab`. Inside a `grab` statement it offers the names of
 the module between the braces and the modules between the quotes.
+
+Inlay hints show the type of each name that is written without one, and the names of
+the parameters at a call with two or more arguments. They come from the checker, and
+the plugin turns them on for Xenith buffers. `:lua vim.lsp.inlay_hint.enable(false)`
+hides them for a while, and `inlay_hints = false` in `setup()` for good.
 
 Completions understand explicitly annotated struct receivers. Symbol resolution
 respects function and brace-delimited local scopes. Cross-file references and
