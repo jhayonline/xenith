@@ -3021,6 +3021,12 @@ fn signatures(
         ("json_validate", vec![Type::String], Type::String),
         ("json_escape", vec![Type::String], Type::String),
         (
+            "json_members",
+            vec![Type::String],
+            Type::Tuple(vec![Type::Map(Box::new(Type::String), Box::new(Type::String)), Type::String]),
+        ),
+        ("json_items", vec![Type::String], Type::Tuple(vec![Type::List(Box::new(Type::String)), Type::String])),
+        (
             "json_format",
             vec![Type::String],
             Type::Tuple(vec![Type::String, Type::String]),

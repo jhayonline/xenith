@@ -469,6 +469,8 @@ fn standard_native_source(name: &str) -> Option<&'static str> {
              grab { Outcome } from \"std::outcome\";\n\
              export function validate(value: string) -> Outcome<null, JsonError> { let error: string = json_validate(value); if (len(error) != 0) { return Outcome<null, JsonError>::Fail(JsonError { code: \"XEN-JSON\", message: error, help: \"check the JSON syntax and ensure there is only one complete value\" }); } return Outcome<null, JsonError>::Pass(null); }\n\
              export function escape(value: string) -> string { return json_escape(value); }\n\
+             export function members(text: string) -> map<string, string> { let result = json_members(text); if (len(result[1]) != 0) panic(result[1]); return result[0]; }\n\
+             export function items(text: string) -> list<string> { let result = json_items(text); if (len(result[1]) != 0) panic(result[1]); return result[0]; }\n\
              export function format(value: string) -> Outcome<string, JsonError> { let result: tuple<string, string> = json_format(value); if (len(result[1]) != 0) { return Outcome<string, JsonError>::Fail(JsonError { code: \"XEN-JSON\", message: result[1], help: \"check that the input is one complete valid JSON value\" }); } return Outcome<string, JsonError>::Pass(result[0]); }",
         ),
         "time" => Some(

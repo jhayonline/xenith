@@ -4612,7 +4612,7 @@ fn lower_inner(
                     Type::String,
                 );
             }
-            if name == "fs_list" {
+            if name == "fs_list" || name == "json_items" || name == "json_members" {
                 let path = lower_operand(b, &arguments[0], v, ids, m, l).0;
                 let data_ptr = b.create_sized_stack_slot(StackSlotData::new(
                     StackSlotKind::ExplicitSlot,
@@ -4639,7 +4639,11 @@ fn lower_inner(
                 let _ = runtime_call(
                     b,
                     m,
-                    "xenith_fs_list",
+                    match name.as_str() {
+                        "json_items" => "xenith_json_items",
+                        "json_members" => "xenith_json_members",
+                        _ => "xenith_fs_list",
+                    },
                     vec![AbiParam::new(types::I64); 5],
                     vec![],
                     &args,
@@ -4650,7 +4654,14 @@ fn lower_inner(
                         b.ins().load(types::I64, MemFlags::new(), args[3], 0),
                         b.ins().load(types::I64, MemFlags::new(), args[4], 0),
                     ],
-                    Type::Tuple(vec![Type::List(Box::new(Type::String)), Type::String]),
+                    Type::Tuple(vec![
+                        if name == "json_members" {
+                            Type::Map(Box::new(Type::String), Box::new(Type::String))
+                        } else {
+                            Type::List(Box::new(Type::String))
+                        },
+                        Type::String,
+                    ]),
                 );
             }
             if name == "fs_exists" || name == "fs_is_file" || name == "fs_is_dir" {

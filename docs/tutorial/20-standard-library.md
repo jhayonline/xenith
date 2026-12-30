@@ -4,7 +4,7 @@ Import only the names a program uses:
 
 ```xenith
 grab { Outcome } from "std::outcome";
-grab { JsonError, validate, format, escape } from "std::json";
+grab { JsonError, validate, format, escape, members, items } from "std::json";
 grab { connect, read, write, close } from "std::net";
 grab { unix_millis, monotonic_millis, sleep_millis } from "std::time";
 grab { integer, byte_array } from "std::random";
@@ -98,6 +98,12 @@ function main() -> i32 {
   complete JSON value, `format(text)` lays any JSON out over several indented lines, and
   `escape(text)` returns a text as a quoted JSON string. `validate` and `format` return an
   `Outcome` with a `JsonError`.
+  For code that works on a type it doesn't know, such as a library that reads one field of
+  any struct, `members(text)` splits a JSON object into a `map<string, string>` of its
+  fields, and `items(text)` splits an array into a `list<string>`. Each piece is the JSON
+  of that value as it was written, so `deserialize<string>(piece)` reads a text and
+  `members(piece)` goes one level down. Both stop with an error that `try` can catch if
+  the text is not an object or an array. In a program of your own, write a struct.
 - **`std::db`** works with SQLite connections, SQL execution, transactions,
   table queries, and typed row helpers. `prepare` creates a reusable SQLite
   statement; bind values by 1-based parameter index with `bind_i64`,

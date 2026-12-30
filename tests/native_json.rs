@@ -104,6 +104,56 @@ function main() -> i32 {
 }
 
 #[test]
+fn std_json_members_and_items_split_json_into_its_pieces() {
+    let source = r#"
+grab { members, items } from "std::json";
+
+struct Point {
+    x: i32,
+    tags: list<string>,
+    note: Option<string>,
+}
+
+function failure(text: string, array: bool) -> string {
+    try {
+        if (array) return "{len(items(text))}";
+
+        return "{len(members(text))}";
+    } catch (error) {
+        return error.message;
+    }
+
+    return "";
+}
+
+function main() -> i32 {
+    let point = Point {
+        x: 3,
+        tags: ["a", "b c"],
+        note: None,
+    };
+    let fields = members(serialize(point));
+    if (len(fields) != 2 || fields["x"] != "3" || fields["tags"] != "[\"a\",\"b c\"]") return 1;
+
+    let tags = items(fields["tags"]);
+    if (len(tags) != 2 || deserialize<string>(tags[1]) != "b c") return 2;
+    if (len(items(" [ ] ")) != 0 || len(members("{{}}")) != 0) return 3;
+
+    let nested = items("[{{\"a\": [1, 2]}}, null, 1.5, \"x,y\"]");
+    if (len(nested) != 4 || nested[0] != "{{\"a\": [1, 2]}}" || nested[3] != "\"x,y\"") return 4;
+    if (members(nested[0])["a"] != "[1, 2]") return 5;
+
+    if (failure("[1]", false) != "the JSON is not an object") return 6;
+    if (failure("3", true) != "the JSON is not an array") return 7;
+    if (failure("[1,", true) != "invalid JSON: expected a complete JSON value") return 8;
+
+    return 0;
+}
+"#;
+    assert_eq!(run_json_program(source), 0);
+}
+
+#[test]
 fn the_old_way_with_values_is_gone() {
     let directory = tempfile::tempdir().unwrap();
     let main = directory.path().join("main.xen");
