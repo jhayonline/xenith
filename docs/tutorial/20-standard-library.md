@@ -4,7 +4,7 @@ Import only the names a program uses:
 
 ```xenith
 grab { Outcome } from "std::outcome";
-grab { Value, JsonError, parse, get, at, kind, as_string, as_i64, stringify } from "std::json";
+grab { JsonError, validate, format, escape } from "std::json";
 grab { connect, read, write, close } from "std::net";
 grab { unix_millis, monotonic_millis, sleep_millis } from "std::time";
 grab { integer, byte_array } from "std::random";
@@ -27,21 +27,17 @@ are implemented in the generated native runtime.
 
 ## Error handling conventions
 
-`std::json.parse`, `get`, `at`, `set`, `remove`, `append`, `set_at`,
-`remove_at`, `length`, `keys`, `kind`, `is_null`, `stringify`, `format`,
-`object`, `f64_value`, scalar decoders, and `validate` return an `Outcome`.
-Match `Pass(value)` for success and `Fail(error)` for invalid JSON, missing
-keys, invalid array access, or invalid conversions; `JsonError` provides a
-stable code, message, and help text. Other standard-library calls are still
+`std::json` `validate` and `format` return an `Outcome`. Match `Pass(value)` for
+success and `Fail(error)` for text that isn't JSON; `JsonError` provides a stable
+code, message, and help text. Other standard-library calls are still
 being migrated to `Outcome`; their current error behavior is documented with
 each module.
 Tuples remain appropriate for ordinary multi-part data such as `(value, found)`
 or `(status, stdout, stderr)`.
 
 ```xenith
-let parsed = parse(input);
-match (parsed) {
-    Pass(value) => echo("JSON is valid")
+match (format(input)) {
+    Pass(lines) => echo(lines)
     Fail(error) => echo("{error.code}: {error.message} — {error.help}")
 }
 ```
@@ -89,35 +85,19 @@ function main() -> i32 {
 
 ## Data and storage
 
-- **`std::json`** `encode(value)` turns any value into a JSON string: a struct
-  becomes an object keyed by field name, leaving out `None` fields; lists and
-  tuples become arrays; `map<string, V>` becomes an object; `Some(x)` encodes
-  `x` and `None` is `null`. An enum variant without a value is its name as a
-  string, and one with a value is `{"Name": value}`. Bytes, functions, maps
+- **JSON** is read and written through your own types. `serialize(value)` turns any
+  value into a JSON string: a struct becomes an object keyed by field name, leaving out
+  `None` fields; lists and tuples become arrays; `map<string, V>` becomes an object;
+  `Some(x)` is written as `x` and `None` is `null`. An enum variant without a value is its
+  name as a string, and one with a value is `{"Name": value}`. Bytes, functions, maps
   with non-string keys and variants with several values have no JSON form.
-  `serialize(value)` is the same without the import, and
-  [`deserialize(text)`](#structs-and-json) goes the other way. Beyond encoding,
-  `std::json` validates JSON, pretty-prints arbitrary JSON with `format`,
-  returns a quoted JSON string from `escape`, decodes objects, and converts
-  string, integer, floating-point, and boolean scalar values. `parse`, `get`,
-  `at`, `set`, `remove`, `append`, `set_at`, `remove_at`, `length`, `keys`,
-  `kind`, `is_null`, `stringify`, `format`, `object`, `f64_value`, scalar decoders, and `validate` return
-  `Outcome` values; on success, `Value` is an immutable view. `get` and `at`
-  traverse object fields and array elements recursively. Create objects and
-  arrays with `create_object` and `create_array`; update them with `set`, object
-  `remove`, `append`, `set_at`, and array `remove_at`. `length` counts object
-  fields or array elements, and `keys` returns an array `Value` that can be traversed
-  with `at`. Create scalar values with `string_value`, `integer`,
-  `f64_value`, `boolean_value`, and `null_value`. Use `kind`, `is_null`,
-  `as_string`, `as_i64`, `as_f64`, and `as_boolean` to inspect and read
-  values. `stringify` and `format` produce formatted JSON, and `object` decodes
-  a JSON object into a string map. Successful mutations return new immutable
-  values, leaving the original intact. `_or_panic` names are temporary
-  compatibility wrappers for existing programs.
-  Parsing and traversal validate nested containers iteratively, without a fixed
-  nesting-depth limit. `Value` remains an immutable source-text view, so each
-  traversal scans the source text; this keeps the representation simple and
-  avoids allocating a second tree for small CLI and data programs.
+  [`deserialize(text)`](#structs-and-json) goes the other way. Neither needs an import, and
+  there is no other way to read JSON: say what the text holds with a struct, a list or a
+  map, and the fields come out typed.
+- **`std::json`** is for JSON text itself. `validate(text)` says whether a text is one
+  complete JSON value, `format(text)` lays any JSON out over several indented lines, and
+  `escape(text)` returns a text as a quoted JSON string. `validate` and `format` return an
+  `Outcome` with a `JsonError`.
 - **`std::db`** works with SQLite connections, SQL execution, transactions,
   table queries, and typed row helpers. `prepare` creates a reusable SQLite
   statement; bind values by 1-based parameter index with `bind_i64`,
