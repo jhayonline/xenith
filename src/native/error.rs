@@ -582,6 +582,11 @@ pub fn diagnostic_help(message: &str) -> Option<(&'static str, Option<&'static s
                 "pass a typed list or bytes value and a predicate with the required input type and `bool` result",
             ),
         ))
+    } else if message.starts_with("match on `") && message.contains("add a `_` case") {
+        Some((
+            "the cases don't cover every value of the type",
+            Some("end the match with `_ => ...` for the values that no case names"),
+        ))
     } else if message.starts_with("reduce expects") {
         Some((
             "`reduce` combines list items into one accumulator value",
@@ -618,9 +623,9 @@ pub fn diagnostic_help(message: &str) -> Option<(&'static str, Option<&'static s
             "native closures copy captured values when they are created, so mutable captures would become stale",
             Some("capture an immutable value, or pass the changing value as a function argument"),
         ))
-    } else if message == super::syntax::MATCH_ON_VALUE {
+    } else if message == super::syntax::MATCH_CASE {
         Some((
-            "each case of a `match` names a variant, or is `_`",
+            "a value that is worked out, or a name, can't be a case",
             Some("compare with `if` and `else if`, or look the value up in a map"),
         ))
     } else if message == "division by zero" {

@@ -80,7 +80,7 @@ syn match xenithCharacter "'\%(\\u{\x\+}\|\\.\|[^\\']\)'" contains=xenithEscape
 syn region xenithRawString start=+\%(\%(\.\|::\)\@<!\<raw(\)\@<="+ end=+"+
 
 " --- Operators and punctuation -------------------------------------------
-syn match xenithOperator "\.\.\|++\|--\|+=\|-=\|\*=\|/=\|==\|!=\|<=\|>=\|&&\|||\|[-+*/%^<>=!?]"
+syn match xenithOperator "\.\.\|++\|--\|+=\|-=\|\*=\|/=\|==\|!=\|<=\|>=\|&&\|||\|[-+*/%^<>=!?|]"
 syn match xenithDelimiter "[,;:]\|::"
 " Last, so the arrows win over the single-character operator rule: where two
 " matches start together Vim keeps the one defined later.

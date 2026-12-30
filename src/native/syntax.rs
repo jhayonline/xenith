@@ -427,6 +427,9 @@ pub struct MatchArm {
     pub enum_name: Option<String>,
     pub variant: Option<String>,
     pub binding: Option<String>,
+    /// The numbers, chars, texts or bools that the case is for, as in `'a' | 'e' => 1`.
+    /// Empty in a case that names a variant, and in `_`.
+    pub values: Vec<Expr>,
     pub body: Box<Expr>,
 }
 #[derive(Debug, Clone)]
@@ -735,7 +738,8 @@ struct Parser {
     waits: bool,
 }
 /// What is wrong when a statement or declaration has no `;`.
-pub const MATCH_ON_VALUE: &str = "`match` is for the variants of an enum, not for texts, chars, numbers or bools";
+/// What is wrong with a case of a `match` that is neither a variant nor a plain value.
+pub const MATCH_CASE: &str = "a case of a `match` is a variant, `_`, or plain values such as `1`, `'a'` or `\"on\"`";
 /// A text, a number or a bool, as opposed to a name.
 fn is_plain_value(token: &str) -> bool {
     matches!(token, "true" | "false" | "-") || token.starts_with(|first: char| first == '"' || first == '\'' || first.is_ascii_digit())
@@ -2171,13 +2175,26 @@ impl Parser {
             self.need("{")?;
             let mut arms = Vec::new();
             while self.peek() != Some("}") {
+                let mut values = Vec::new();
                 let (enum_name, variant, binding) = if self.peek() == Some("_") {
                     self.take();
                     (None, None, None)
-                } else {
-                    if self.peek().is_some_and(is_plain_value) {
-                        return Err(vec![Diagnostic::at(MATCH_ON_VALUE, self.location())]);
+                } else if self.peek().is_some_and(is_plain_value) {
+                    loop {
+                        let place = self.location();
+                        let value = self.atom()?;
+                        let plain = matches!(value, Expr::Int(..) | Expr::Float(..) | Expr::Bool(_) | Expr::String(_));
+                        if !plain {
+                            return Err(vec![Diagnostic::at(MATCH_CASE, place)]);
+                        }
+                        values.push(Expr::Located(Box::new(value), place));
+                        if self.peek() != Some("|") {
+                            break;
+                        }
+                        self.take();
                     }
+                    (None, None, None)
+                } else {
                     let mut enum_name = self.identifier("enum name")?;
                     let mut type_arguments = Vec::new();
                     if self.peek() == Some("<") {
@@ -2221,6 +2238,7 @@ impl Parser {
                     enum_name,
                     variant,
                     binding,
+                    values,
                     body: Box::new(body),
                 });
             }

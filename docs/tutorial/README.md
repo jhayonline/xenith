@@ -522,8 +522,30 @@ let title = named ? Some("Notes") : None;     # Option<string>
 A `None` alone doesn't say what could be there, so write the type:
 `let mut title: Option<string> = None;`.
 
-`match` is only for the variants of an enum. Compare texts, numbers and bools with `if` and
-`else if`.
+`match` also picks by a number, a char, a string or a bool. Each case is one or more
+plain values with `|` between them, and `_` takes every other value:
+
+```xenith
+function kind(letter: char) -> string {
+    return match letter {
+        'a' | 'e' | 'i' | 'o' | 'u' => "vowel"
+        ' ' | '\n' => "space"
+        _ => "other"
+    };
+}
+
+function size(count: u8) -> string {
+    return match count {
+        0 => "none"
+        1 | 2 | 3 => "few"
+        _ => "many"
+    };
+}
+```
+
+The cases are of the type that is matched, so `300` is not a case of a `u8`. `_` comes
+last and is always needed, except for a bool with both `true` and `false`. A case is a
+value that is written out: for a range or a name, compare with `if` and `else if`.
 
 ## Error handling
 

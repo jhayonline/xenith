@@ -3683,6 +3683,54 @@ fn lower_inner(
             }
             (values, Type::Named(enum_name.clone()))
         }
+        Expr::Match { subject, arms } if arms.iter().any(|arm| !arm.values.is_empty()) => {
+            // The value matched is worked out once, and then compared with each case in turn.
+            let (subject_values, subject_type) = lower_operand(b, subject, v, ids, m, l);
+            let mut with_subject = v.clone();
+            with_subject.insert(MATCHED.into(), (subject_values, subject_type));
+            let merge = b.create_block();
+            let mut result_type = None;
+            for (index, arm) in arms.iter().enumerate() {
+                let body = b.create_block();
+                let next = b.create_block();
+                if arm.values.is_empty() || index + 1 == arms.len() {
+                    b.ins().jump(body, &[]);
+                } else {
+                    let mut matches = None;
+                    for value in &arm.values {
+                        let same = Expr::Compare(
+                            Box::new(Expr::Name(MATCHED.into())),
+                            "==".into(),
+                            Box::new(value.clone()),
+                        );
+                        let same = lower(b, &same, &with_subject, ids, m, l).0[0];
+                        matches = Some(match matches {
+                            Some(other) => b.ins().bor(other, same),
+                            None => same,
+                        });
+                    }
+                    b.ins().brif(matches.expect("a case has a value"), body, &[], next, &[]);
+                }
+                b.switch_to_block(body);
+                b.seal_block(body);
+                let (values, body_type) = lower(b, &arm.body, v, ids, m, l);
+                emit_retain_borrowed(b, &arm.body, &values, &body_type, m, l);
+                if result_type.is_none() {
+                    for lane in flat(&body_type, l) {
+                        b.append_block_param(merge, lane);
+                    }
+                    result_type = Some(body_type);
+                }
+                b.ins().jump(merge, &values);
+                b.switch_to_block(next);
+                b.seal_block(next);
+            }
+            // After the last case, which takes every value that is left.
+            b.ins().trap(TrapCode::unwrap_user(1));
+            b.seal_block(merge);
+            b.switch_to_block(merge);
+            (b.block_params(merge).to_vec(), result_type.expect("a match has cases"))
+        }
         Expr::Match { subject, arms } => {
             let (subject_values, Type::Named(enum_name)) = lower_operand(b, subject, v, ids, m, l)
             else {
@@ -7871,6 +7919,9 @@ fn convert(
     }
     vec![wide]
 }
+
+/// The name that the value of a `match` on plain values has while its cases are compared.
+const MATCHED: &str = "match subject";
 
 /// Runtime functions that can't raise an error, or that report one.
 const NEVER_RAISE: &[&str] = &[

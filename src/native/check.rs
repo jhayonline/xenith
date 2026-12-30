@@ -2264,6 +2264,7 @@ fn specialize_wanted(
                             enum_name: arm.enum_name.clone(),
                             variant: arm.variant.clone(),
                             binding: arm.binding.clone(),
+                            values: arm.values.clone(),
                             body: Box::new(specialize_wanted(
                                 &arm.body, wanted, &env, generic, signatures, cache, generated, errors,
                             )),
@@ -5449,9 +5450,12 @@ fn match_type(
     errors: &mut Vec<Diagnostic>,
 ) -> Option<Type> {
     let subject_type = expr(subject, names, signatures, layouts, errors);
+    if arms.iter().any(|arm| !arm.values.is_empty()) {
+        return value_match_type(subject_type?, arms, expected, names, signatures, layouts, errors);
+    }
     let Some(Type::Named(enum_name)) = subject_type else {
         errors.push(Diagnostic {
-            message: "match subject must be an enum".into(),
+            message: "match subject must be an enum, or its cases plain values such as `1`, `'a'` or `\"on\"`".into(),
             span: None,
         });
         return None;
@@ -5540,6 +5544,88 @@ fn match_type(
             message: format!("match on `{enum_name}` is not exhaustive"),
             span: None,
         });
+    }
+    result
+}
+
+/// A `match` whose cases are plain values: `match letter { 'a' | 'e' => 1  _ => 0 }`. The
+/// subject is a number, a char, a text or a bool, and every case is of its type.
+fn value_match_type(
+    subject: Type,
+    arms: &[MatchArm],
+    expected: Option<&Type>,
+    names: &HashMap<String, (Type, bool)>,
+    signatures: &HashMap<String, FunctionSignature>,
+    layouts: &HashMap<String, StructLayout>,
+    errors: &mut Vec<Diagnostic>,
+) -> Option<Type> {
+    let shown = super::analyzer::display_type(&subject);
+    if !(subject.is_number() || matches!(subject, Type::Char | Type::String | Type::Bool)) {
+        errors.push(Diagnostic {
+            message: format!(
+                "the cases of this match are plain values, but the value matched is `{shown}`: only a number, a char, a string or a bool is matched this way"
+            ),
+            span: None,
+        });
+        return None;
+    }
+    let mut seen = HashSet::new();
+    for (index, arm) in arms.iter().enumerate() {
+        if arm.variant.is_some() {
+            errors.push(Diagnostic {
+                message: format!("a case of a match on `{shown}` is a value of it, or `_`"),
+                span: None,
+            });
+        }
+        if arm.values.is_empty() && arm.variant.is_none() && index + 1 != arms.len() {
+            errors.push(Diagnostic {
+                message: "`_` is for every other value, so it is the last case of a match".into(),
+                span: None,
+            });
+        }
+        for value in &arm.values {
+            let found = expect_type(value, Some(&subject), names, signatures, layouts, errors);
+            if found.as_ref().is_some_and(|found| *found != subject) {
+                errors.push(Diagnostic {
+                    message: format!(
+                        "a case is `{}`, but the value matched is `{shown}`",
+                        display_optional_type(found.as_ref())
+                    ),
+                    span: expression_span(value),
+                });
+            }
+            if !seen.insert(format!("{:?}", unlocated(value))) {
+                errors.push(Diagnostic {
+                    message: "this value is a case of the match twice".into(),
+                    span: expression_span(value),
+                });
+            }
+        }
+    }
+    // Only the two values of a bool can all be written.
+    let both = subject == Type::Bool && seen.len() == 2;
+    if !both && !arms.iter().any(|arm| arm.values.is_empty() && arm.variant.is_none()) {
+        errors.push(Diagnostic {
+            message: format!("match on `{shown}` is not exhaustive: add a `_` case for the other values"),
+            span: None,
+        });
+    }
+    let mut result: Option<Type> = None;
+    // As in a match on an enum, the plain numbers among the results are typed last.
+    let (plain, typed): (Vec<_>, Vec<_>) = arms.iter().partition(|arm| needs_context(&arm.body, names, signatures));
+    for arm in typed.into_iter().chain(plain) {
+        let wanted = expected.or(result.as_ref());
+        let arm_type = expect_type(&arm.body, wanted, names, signatures, layouts, errors);
+        if let Some(previous) = &result {
+            if Some(previous.clone()) != arm_type {
+                errors.push(Diagnostic {
+                    message: "match arms must have the same type".into(),
+                    span: None,
+                });
+            }
+        } else {
+            result = arm_type;
+        }
     }
     result
 }
@@ -6240,7 +6326,7 @@ pub(super) fn children_mut(expression: &mut Expr) -> Vec<&mut Expr> {
             .flat_map(|(key, value)| [key, value])
             .collect(),
         Expr::Match { subject, arms } => std::iter::once(&mut **subject)
-            .chain(arms.iter_mut().map(|arm| &mut *arm.body))
+            .chain(arms.iter_mut().flat_map(|arm| arm.values.iter_mut().chain(std::iter::once(&mut *arm.body))))
             .collect(),
         Expr::StructLiteral { fields, .. } => fields.iter_mut().map(|(_, value)| value).collect(),
         Expr::Index { base, index, .. } => vec![&mut **base, &mut **index],
